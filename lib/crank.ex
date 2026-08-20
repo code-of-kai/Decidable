@@ -8,13 +8,14 @@ defmodule Crank do
   alias Crank.Domain.Pure
   alias Crank.Typing
 
-  @typedoc "A machine. Five fields: `module`, `state`, `memory`, `wants`, `engine`."
+  @typedoc "A machine. Six fields: `module`, `state`, `memory`, `wants`, `engine`, `visit_seq`."
   @type t :: %__MODULE__{
           module: module(),
           state: term(),
           memory: term(),
           wants: [want()],
-          engine: :running | {:off, term()}
+          engine: :running | {:off, term()},
+          visit_seq: non_neg_integer()
         }
 
   @typedoc "A side effect a state declares on entry. Interpreted by `Crank.Server`; inert data in pure mode."
@@ -33,10 +34,19 @@ defmodule Crank do
           | :stay
           | {:stop, reason :: term(), new_memory :: term()}
 
-  @typedoc "A portable snapshot: module, state, memory. Plain map, serializable."
-  @type snapshot :: %{module: module(), state: term(), memory: term()}
+  @typedoc """
+  A portable snapshot: module, state, memory, and visit sequence. Plain map,
+  serializable. `visit_seq` is omitted from snapshots written before it existed;
+  `resume/1` treats a missing value as `0`.
+  """
+  @type snapshot :: %{
+          module: module(),
+          state: term(),
+          memory: term(),
+          visit_seq: non_neg_integer()
+        }
 
-  defstruct [:module, :state, :memory, wants: [], engine: :running]
+  defstruct [:module, :state, :memory, wants: [], engine: :running, visit_seq: 0]
 
   # ──────────────────────────────────────────────────────────────────────────
   # Behaviour callbacks
@@ -88,7 +98,18 @@ defmodule Crank do
   """
   @callback reading(state :: term(), memory :: term()) :: term()
 
-  @optional_callbacks wants: 2, reading: 2
+  @doc """
+  Declares the machine's transitions as data. Optional.
+
+  Each entry is `{state, event_pattern, next_state}` with plain terms (no
+  structs required to read the table). Event patterns are atoms, literals, or
+  tuples using `:_` as a wildcard (`{:coin, :_}`). Declared-versus-actual
+  consistency is enforced by `Crank.Transitions.assert_consistent/2`, not by
+  the compiler.
+  """
+  @callback transitions() :: [Crank.Transitions.entry()]
+
+  @optional_callbacks wants: 2, reading: 2, transitions: 0
 
   # ──────────────────────────────────────────────────────────────────────────
   # Using macro — child_spec for supervision trees
@@ -311,29 +332,37 @@ defmodule Crank do
   end
 
   @doc """
-  Captures a snapshot of the machine: module, state, memory. Plain map,
-  serializable, portable across `from_snapshot`-style rebuilds.
+  Captures a snapshot of the machine: module, state, memory, visit sequence.
+  Plain map, serializable, portable across `from_snapshot`-style rebuilds.
 
       iex> machine = Crank.Examples.Door |> Crank.new() |> Crank.turn(:unlock)
       iex> Crank.snapshot(machine)
-      %{module: Crank.Examples.Door, state: :unlocked, memory: %{}}
+      %{module: Crank.Examples.Door, state: :unlocked, memory: %{}, visit_seq: 1}
   """
   @spec snapshot(t()) :: snapshot()
-  def snapshot(%__MODULE__{module: module, state: state, memory: memory}) do
-    %{module: module, state: state, memory: memory}
+  def snapshot(%__MODULE__{} = machine) do
+    %{
+      module: machine.module,
+      state: machine.state,
+      memory: machine.memory,
+      visit_seq: machine.visit_seq
+    }
   end
 
   @doc """
-  Rebuilds a machine from a snapshot. Does not call `c:start/1` or
-  `c:wants/2` — the machine is resuming, not entering. Emits `[:crank, :resume]`.
+  Rebuilds a machine from a snapshot. Does not call `c:start/1` — the
+  machine is resuming, not entering. Populates the `wants` cache (the
+  invariant) but executes nothing. Emits `[:crank, :resume]`.
+
+  A snapshot written before `visit_seq` existed loads with `visit_seq: 0`.
 
       iex> snap = %{module: Crank.Examples.Door, state: :unlocked, memory: %{}}
       iex> Crank.resume(snap).state
       :unlocked
   """
   @spec resume(snapshot()) :: t()
-  def resume(%{module: module, state: state, memory: memory}) do
-    validate_module!(module)
+  def resume(%{module: module, state: state, memory: memory} = snap) do
+    machine = hydrate(snap)
 
     :telemetry.execute(
       [:crank, :resume],
@@ -341,12 +370,7 @@ defmodule Crank do
       %{module: module, state: state, memory: memory}
     )
 
-    %__MODULE__{
-      module: module,
-      state: state,
-      memory: memory,
-      wants: wants_for(module, state, memory)
-    }
+    machine
   end
 
   def resume(other) do
@@ -354,12 +378,63 @@ defmodule Crank do
           "Crank.resume/1 expected a snapshot map with :module, :state, :memory keys, got: #{inspect(other)}"
   end
 
+  @doc """
+  Rebuilds a machine by folding `events` through `turn/2`.
+
+  This is the blessed event-sourcing fold: the same function you would have
+  written as `Enum.reduce(events, Crank.new(module), &Crank.turn/2)`. It is
+  pure. It fires nothing. Replaying the same events twice yields identical
+  machines, including `visit_seq`.
+
+  Options:
+
+    * `:start` — args passed to `c:start/1` when no `:from` snapshot is given.
+      Defaults to `[]`.
+    * `:from` — a snapshot to hydrate instead of calling `c:start/1`. The
+      snapshot's module must match `module`. Replay of the event tail after
+      a snapshot is the production recovery shape: load the snapshot, replay
+      events that happened after it, and hand `Crank.Journal` the same
+      boundary so replayed visits are suppressed.
+
+      iex> m1 = Crank.replay(Crank.Examples.Door, [:unlock, :open])
+      iex> m2 = Crank.replay(Crank.Examples.Door, [:unlock, :open])
+      iex> {m1.state, m1.visit_seq} == {m2.state, m2.visit_seq}
+      true
+  """
+  @spec replay(module(), [term()], keyword()) :: t()
+  def replay(module, events, opts \\ []) when is_list(events) and is_list(opts) do
+    machine =
+      case Keyword.fetch(opts, :from) do
+        {:ok, snap} ->
+          hydrated = hydrate(snap)
+
+          if hydrated.module != module do
+            raise ArgumentError,
+                  "Crank.replay/3 :from snapshot module #{inspect(hydrated.module)} " <>
+                    "does not match #{inspect(module)}"
+          end
+
+          hydrated
+
+        :error ->
+          new(module, Keyword.get(opts, :start, []))
+      end
+
+    Enum.reduce(events, machine, &turn(&2, &1))
+  end
+
   # ──────────────────────────────────────────────────────────────────────────
   # Private
   # ──────────────────────────────────────────────────────────────────────────
 
   defp apply_turn({:next, state, memory}, machine) do
-    %{machine | state: state, memory: memory, wants: wants_for(machine.module, state, memory)}
+    %{
+      machine
+      | state: state,
+        memory: memory,
+        visit_seq: machine.visit_seq + 1,
+        wants: wants_for(machine.module, state, memory)
+    }
   end
 
   defp apply_turn({:stay, memory}, machine) do
@@ -383,6 +458,20 @@ defmodule Crank do
     raise ArgumentError,
           "#{inspect(module)}.turn/3 in state #{inspect(state)} " <>
             "returned invalid result: #{inspect(invalid)}"
+  end
+
+  # Rebuilds a `%Crank{}` from a snapshot without emitting telemetry.
+  # `resume/1` wraps this and emits; `replay/3` uses it so the fold stays pure.
+  defp hydrate(%{module: module, state: state, memory: memory} = snap) do
+    validate_module!(module)
+
+    %__MODULE__{
+      module: module,
+      state: state,
+      memory: memory,
+      visit_seq: Map.get(snap, :visit_seq, 0),
+      wants: wants_for(module, state, memory)
+    }
   end
 
   defp wants_for(module, state, memory) do

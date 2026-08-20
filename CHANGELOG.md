@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Effect journal.** `Crank.Journal` is the outbox behaviour (`record_fired/2`, `fired?/2`, deadline persist, prune). `Crank.Journal.ETS` is the in-memory reference implementation. `Crank.Server` accepts `journal:`, `id:`, and `delivery:` (`:at_least_once` default, fire-then-record; `:at_most_once` is record-then-fire). Effect identity is `{machine_id, visit_seq, digest(want)}`. Duplicate wants in one visit raise.
+- **`visit_seq`.** Incremented in the pure core on every `:next`. Snapshots include it; `resume/1` of a pre-visit-seq map loads at `0`.
+- **`Crank.replay/3`.** Blessed event-sourcing fold. Pure, fires nothing, visit sequence identical across replays. `:from` hydrates a snapshot and replays the event tail.
+- **`Crank.Snapshot`.** Versioned `dump` / `load` / `migrate` (the `code_change` / Ecto-migration analogue). `Crank.Snapshot.Plain` is the default format; `Crank.Snapshot.ETS` stores dumped terms for tests.
+- **Deadline timers.** The shell converts `{:after, ms, event}` to a monotonic deadline at first interpretation and persists it on the journal. Resume re-arms remaining time; an expired deadline delivers immediately and once. `Crank.Clock.Native` is production; `Crank.Clock.Manual` plus `Crank.Server.sync_clock/1` is the test clock.
+- **`transitions/0`.** Optional callback returning `[{state, event_pattern, next_state}]`. `Crank.Transitions.assert_consistent/2` checks declared-versus-actual by driving `turn/3`. `Crank.Transitions.mermaid/1` emits `stateDiagram-v2`. `Crank.Transitions.event_generator/2` and `event_sequence_generator/2` derive StreamData generators from the table.
+- **Registry naming.** `name:` is forwarded to `:gen_statem.start_link/4` untouched: atoms become `{:local, name}`; `{:via, Registry, {reg, id}}`, `{:global, _}`, and `{:local, _}` pass through.
+- **Transition telemetry.** `[:crank, :transition]` now includes `visit_seq`, `old_state`, and `new_state` (aliases of `from`/`to`). Pure `Crank.turn/2` still emits nothing.
+- **Guides.** [Recovery](guides/recovery.md), [Moore](guides/moore.md) (`entered_via:` convention), [Hierarchy](guides/hierarchy.md) (fallthrough idiom; first-class HSM when a consumer exceeds roughly fifteen flat states with duplicated handlers).
+
 ## [2.0.0] - 2026-05-04 — Layered purity enforcement
 
 This release operationalises the pure-core discipline through a layered enforcement system: compile-time call-site checks, post-compile topology checks delegated to [Boundary](https://github.com/sasa1977/boundary), runtime tracing under property tests, and type-level guards. Every violation has a stable code in `Crank.Errors.Catalog` and a per-code doc page under `guides/violations/`.

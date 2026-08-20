@@ -16,6 +16,26 @@ The first two are static. They miss everything that depends on values computed a
 
 The third closes that gap *for tested execution paths*. Property tests dramatically expand "tested" — generating hundreds or thousands of event sequences from a small generator definition. Combine the two and you get high-coverage runtime verification with little additional code.
 
+## Generators from `transitions/0`
+
+If the module declares `c:Crank.transitions/0`, you do not have to hand-write the event generator. `Crank.Transitions.event_sequence_generator/2` derives a StreamData generator of legal event sequences from that table, and `Crank.Transitions.assert_consistent/2` checks the table against `turn/3`.
+
+```elixir
+property "vending machine stays pure under declared events" do
+  check all events <- Crank.Transitions.event_sequence_generator(MyApp.VendingMachine,
+                   max_length: 50,
+                   samples: %{
+                     {:coin, :_} => {:coin, 25},
+                     {:select, :_} => {:select, "A3"}
+                   }) do
+    machine = Crank.new(MyApp.VendingMachine, price: 75)
+    Crank.PropertyTest.assert_pure_turn(machine, events)
+  end
+end
+```
+
+Wildcards in the table (`{:coin, :_}`) need `:samples` so the generator has a concrete event to emit. Declared-versus-actual consistency is a test, not a compiler check.
+
 ## The canonical pattern
 
 ```elixir

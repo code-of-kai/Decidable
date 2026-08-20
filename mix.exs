@@ -21,7 +21,8 @@ defmodule Crank.MixProject do
       # the full rationale.
       deps: deps(),
       name: "Crank",
-      description: "Moore-style pure finite state machines (FSM) for Elixir — testable data structures first, optional gen_statem process adapter",
+      description:
+        "Moore-style pure finite state machines (FSM) for Elixir — testable data structures first, optional gen_statem process adapter",
       source_url: @source_url,
       package: package(),
       docs: docs(),
@@ -80,6 +81,9 @@ defmodule Crank.MixProject do
         "guides/composing-work.md",
         "guides/hexagonal-architecture.md",
         "guides/transitions-and-guards.md",
+        "guides/recovery.md",
+        "guides/moore.md",
+        "guides/hierarchy.md",
         "guides/typing-state-and-memory.md",
         "guides/property-testing.md",
         "guides/boundary-setup.md",

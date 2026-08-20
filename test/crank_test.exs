@@ -62,6 +62,7 @@ defmodule Crank.PureTest do
       assert m.state == :unlocked
       assert m.memory == %{}
       assert m.wants == []
+      assert m.visit_seq == 1
     end
 
     test "{:stay, memory}" do
@@ -69,6 +70,7 @@ defmodule Crank.PureTest do
       assert m.state == :pending
       assert m.memory.notes == 1
       assert m.wants == []
+      assert m.visit_seq == 0
     end
 
     test ":stay" do
@@ -306,9 +308,9 @@ defmodule Crank.PureTest do
   # ──────────────────────────────────────────────────────────────────────────
 
   describe "snapshot/1" do
-    test "returns a map of module, state, memory" do
+    test "returns a map of module, state, memory, visit_seq" do
       m = Door |> Crank.new() |> Crank.turn(:unlock)
-      assert Crank.snapshot(m) == %{module: Door, state: :unlocked, memory: %{}}
+      assert Crank.snapshot(m) == %{module: Door, state: :unlocked, memory: %{}, visit_seq: 1}
     end
 
     test "captures memory accumulated across turns" do
@@ -338,6 +340,7 @@ defmodule Crank.PureTest do
       assert resumed.module == original.module
       assert resumed.state == original.state
       assert resumed.memory == original.memory
+      assert resumed.visit_seq == original.visit_seq
     end
 
     test "resumed machine accepts further events" do
@@ -401,6 +404,121 @@ defmodule Crank.PureTest do
     test "raises ArgumentError when snapshot is not a valid map" do
       assert_raise ArgumentError, ~r/expected a snapshot map/, fn ->
         Crank.resume(:not_a_map)
+      end
+    end
+
+    test "a snapshot written before visit_seq existed loads at visit_seq 0" do
+      snap = %{module: Door, state: :unlocked, memory: %{}}
+      resumed = Crank.resume(snap)
+      assert resumed.visit_seq == 0
+      assert resumed.state == :unlocked
+    end
+  end
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # visit_seq — incremented on every :next
+  # ──────────────────────────────────────────────────────────────────────────
+
+  describe "visit_seq" do
+    test "starts at 0 on new/2" do
+      assert Crank.new(Door).visit_seq == 0
+    end
+
+    test "increments on {:next, ...} and not on :stay" do
+      m = Crank.new(Door)
+      assert m.visit_seq == 0
+
+      m = Crank.turn(m, :unlock)
+      assert m.state == :unlocked
+      assert m.visit_seq == 1
+
+      m = Crank.turn(m, :lock)
+      assert m.visit_seq == 2
+    end
+
+    test "survives snapshot/resume" do
+      m = Door |> Crank.new() |> Crank.turn(:unlock) |> Crank.turn(:open)
+      assert m.visit_seq == 2
+      assert Crank.resume(Crank.snapshot(m)).visit_seq == 2
+    end
+  end
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # replay/3 — blessed event-sourcing fold
+  # ──────────────────────────────────────────────────────────────────────────
+
+  describe "replay/3" do
+    test "rebuilds the same machine as folding turn/2" do
+      events = [:unlock, :open, :close]
+      folded = Enum.reduce(events, Crank.new(Door), &Crank.turn(&2, &1))
+      replayed = Crank.replay(Door, events)
+
+      assert replayed.state == folded.state
+      assert replayed.memory == folded.memory
+      assert replayed.visit_seq == folded.visit_seq
+      assert replayed.wants == folded.wants
+    end
+
+    test "is deterministic: two replays of the same events are identical including visit_seq" do
+      events = [:unlock, :lock, :unlock, :open]
+      a = Crank.replay(Door, events)
+      b = Crank.replay(Door, events)
+
+      assert a.state == b.state
+      assert a.memory == b.memory
+      assert a.visit_seq == b.visit_seq
+      assert a.wants == b.wants
+    end
+
+    test "fires nothing — wants stay data" do
+      parent = self()
+
+      defmodule ReplaySend do
+        use Crank
+        def start(opts), do: {:ok, :idle, %{dest: opts[:dest]}}
+        def turn(:go, :idle, m), do: {:next, :work, m}
+        def wants(:work, %{dest: dest}), do: [{:send, dest, :should_not_fire}]
+        def wants(_, _), do: []
+      end
+
+      m = Crank.replay(ReplaySend, [:go], start: [dest: parent])
+      assert m.state == :work
+      assert m.wants == [{:send, parent, :should_not_fire}]
+      refute_received :should_not_fire
+    end
+
+    test "does not emit [:crank, :transition] or [:crank, :resume]" do
+      ref = make_ref()
+      parent = self()
+      handler_id = "test-replay-silent-#{inspect(ref)}"
+
+      :telemetry.attach_many(
+        handler_id,
+        [[:crank, :transition], [:crank, :resume]],
+        fn event, _m, _meta, _ -> send(parent, {ref, event}) end,
+        nil
+      )
+
+      _ = Crank.replay(Door, [:unlock])
+      refute_received {^ref, _}
+
+      :telemetry.detach(handler_id)
+    end
+
+    test "replays an event tail from a snapshot" do
+      prefix = Door |> Crank.new() |> Crank.turn(:unlock)
+      snap = Crank.snapshot(prefix)
+      replayed = Crank.replay(Door, [:open], from: snap)
+
+      assert replayed.state == :opened
+      assert replayed.visit_seq == 2
+    end
+
+    test "raises when :from snapshot module does not match" do
+      snap = Crank.snapshot(Crank.new(Door))
+
+      assert_raise ArgumentError, ~r/does not match/, fn ->
+        Crank.replay(Order, [], from: snap)
       end
     end
   end

@@ -35,6 +35,20 @@ defmodule Crank.MachineInvariantsTest do
       assert is_map(machine.memory)
       assert is_list(machine.wants)
       assert machine.engine == :running
+      assert is_integer(machine.visit_seq) and machine.visit_seq >= 0
+    end
+  end
+
+  property "visit_seq equals the number of state-changing turns" do
+    check all(events <- turnstile_event_sequence(50), max_runs: 200) do
+      {machine, changes} =
+        Enum.reduce(events, {Crank.new(Crank.Examples.Turnstile), 0}, fn event, {m, n} ->
+          next = Crank.turn(m, event)
+          bump = if next.state != m.state, do: 1, else: 0
+          {next, n + bump}
+        end)
+
+      assert machine.visit_seq == changes
     end
   end
 
@@ -120,7 +134,8 @@ defmodule Crank.MachineInvariantsTest do
   property "once stopped, every subsequent turn raises StoppedError" do
     check all(
             pre_events <- list_of(constant(:tick), min_length: 0, max_length: 100),
-            post_events <- list_of(member_of([:tick, :die, :anything]), min_length: 1, max_length: 20),
+            post_events <-
+              list_of(member_of([:tick, :die, :anything]), min_length: 1, max_length: 20),
             max_runs: @runs
           ) do
       machine =
@@ -203,11 +218,14 @@ defmodule Crank.MachineInvariantsTest do
       Enum.each(events, &Crank.Server.cast(pid, &1))
 
       # :sys.get_state synchronizes — mailbox is drained before it returns.
-      {process_state, %Crank.Server.Adapter{memory: process_memory}} = :sys.get_state(pid)
+      {process_state, %Crank.Server.Adapter{memory: process_memory, visit_seq: process_seq}} =
+        :sys.get_state(pid)
+
       Crank.Server.stop(pid)
 
       assert pure.state == process_state
       assert pure.memory == process_memory
+      assert pure.visit_seq == process_seq
     end
   end
 
@@ -438,7 +456,8 @@ defmodule Crank.MachineInvariantsTest do
   property "Submission Bound is absorbing — no escape once bound" do
     check all(events <- submission_event_sequence(@seq), max_runs: @runs) do
       {_final, saw_bound_escape} =
-        Enum.reduce(events, {Crank.new(Crank.Examples.Submission), false}, fn event, {m, escaped} ->
+        Enum.reduce(events, {Crank.new(Crank.Examples.Submission), false}, fn event,
+                                                                              {m, escaped} ->
           was_bound = match?(%Bound{}, m.state)
           new_m = Crank.turn(m, event)
           now_not_bound = not match?(%Bound{}, new_m.state)

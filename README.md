@@ -87,6 +87,15 @@ Crank.Server.reading(pid)
 
 `Crank.Server.turn/2` advances the machine and replies with the new reading. `Crank.Server.reading/1` projects without advancing. Same module, different caller.
 
+Name the process with `:via` exactly as `:gen_statem` does; Crank forwards `name:` untouched:
+
+```elixir
+name = {:via, Registry, {MyApp.MachineRegistry, "vm-001"}}
+{:ok, _} = Crank.Server.start_link(MyApp.VendingMachine, [price: 75], name: name)
+Crank.Server.turn(name, {:coin, 25})
+Crank.Server.reading(name)
+```
+
 ## The vocabulary
 
 | Term | Meaning |
@@ -102,15 +111,16 @@ The user's verb is `turn` in both modes — `Crank.turn/2` in pure mode, `Crank.
 
 ## The struct
 
-After each `turn/2`, the returned `%Crank{}` has five fields:
+After each `turn/2`, the returned `%Crank{}` has six fields:
 
 - `module` — the callback module.
 - `state` — the current state.
 - `memory` — data carried across states.
 - `wants` — what the current state declares, stored as inert data.
 - `engine` — `:running` or `{:off, reason}`.
+- `visit_seq` — monotonic visit count, incremented on every `:next`. Replaying the same events reproduces the same numbers; a later re-entry of the same state is a new visit.
 
-`machine.wants` is a materialised cache of the `wants/2` callback. The library guarantees the invariant `machine.wants == module.wants(machine.state, machine.memory)` after `new/2`, after every `turn/2` (regardless of `:next`, `:stay`, or `:stop`), and after `resume/1`. The pure core never executes wants; `Crank.Server` interprets the declared list on every `{:next, ...}` arrival.
+`machine.wants` is a materialised cache of the `wants/2` callback. The library guarantees the invariant `machine.wants == module.wants(machine.state, machine.memory)` after `new/2`, after every `turn/2` (regardless of `:next`, `:stay`, or `:stop`), and after `resume/1`. The pure core never executes wants; `Crank.Server` interprets the declared list on every `{:next, ...}` arrival. Pass a `Crank.Journal` to the Server so a restarted process does not fire a visit's wants twice.
 
 ## Return values from `turn/3`
 
@@ -203,11 +213,11 @@ State-specific data lives in the struct. Cross-cutting concerns live in `memory`
 
 ## Telemetry
 
-`Crank.Server` emits four events automatically:
+`Crank.Server` emits four events automatically. Pure-mode `Crank.turn/2` emits none of them: the channel observes the adapter, it is not part of the machine's semantics. See the [Moore guide](guides/moore.md).
 
 - **`[:crank, :start]`** when a fresh machine boots, with `%{module, state, memory}`.
 - **`[:crank, :resume]`** when a machine is restored from a snapshot, with `%{module, state, memory}`.
-- **`[:crank, :transition]`** on every state change, with `%{module, from, to, event, memory}`.
+- **`[:crank, :transition]`** on every state change, with `%{module, from, to, old_state, new_state, event, memory, visit_seq}`. `from`/`to` are the historical keys; `old_state`/`new_state` are the same values.
 - **`[:crank, :exception]`** when `turn/3` raises, throws, or exits, with `%{module, state, event, memory, kind, reason, stacktrace}`. Emitted before the error re-raises and terminates the process.
 
 Wants can also emit user-defined telemetry via `{:telemetry, name, measurements, metadata}`.
@@ -219,18 +229,25 @@ Wants can also emit user-defined telemetry via `{:telemetry, name, measurements,
 ```elixir
 # Capture
 snapshot = Crank.snapshot(machine)
-#=> %{module: MyApp.VendingMachine, state: :accepting, memory: %{...}}
+#=> %{module: MyApp.VendingMachine, state: :accepting, memory: %{...}, visit_seq: 1}
 
 # Restore (pure)
 machine = Crank.resume(snapshot)
+
+# Rebuild from an event list (pure, fires nothing, visit_seq identical)
+machine = Crank.replay(MyApp.VendingMachine, events)
 
 # Restore (supervised process)
 {:ok, pid} = Crank.Server.resume(snapshot)
 ```
 
-Snapshots are plain maps — portable across serialization boundaries. Pure `resume/1` populates the `wants` cache per the invariant but executes nothing. `Crank.Server.resume/2` additionally re-executes wants, re-arming timers and re-emitting sends; recipients should be idempotent or the effect belongs in a saga with durable delivery state. Both emit `[:crank, :resume]` telemetry.
+Snapshots are plain maps, portable across serialization boundaries. Pure `resume/1` populates the `wants` cache per the invariant but executes nothing. `Crank.replay/3` is the blessed event-sourcing fold: the same as `Enum.reduce(events, machine, &Crank.turn/2)`, named so recovery code does not invent it.
 
-Event-sourcing works the same as snapshot-per-transition: attach a telemetry handler to `[:crank, :transition]`, write the event, and fold events through `Crank.turn/2` on restore.
+`Crank.Snapshot` versions that map (`dump` / `load` / `migrate`) so a machine saved under version 1 loads under version 3 by folding migrations, the same idea as `:gen_statem`'s `code_change` and Ecto migrations. `Crank.Snapshot.Plain` ships as the default format; `Crank.Snapshot.ETS` is the in-memory store for tests. The library does not choose a durable engine.
+
+`Crank.Server.resume/2` re-executes wants. Pass a `Crank.Journal` (ETS ships as the reference implementation) and a stable `id:` so already-fired visits are suppressed and a later re-entry of the same state still fires. Default delivery is at-least-once (fire then record); `delivery: :at_most_once` records first. Timeouts convert to monotonic deadlines on first interpretation and re-arm remaining time on resume, so a refund window does not stretch across a crash.
+
+Production shape: load the snapshot, `Crank.replay/3` the events after it, hand the journal the same boundary. See the [Recovery guide](guides/recovery.md).
 
 ## Coordinating multiple machines
 
@@ -259,6 +276,8 @@ end
 ```
 
 Two machines. One test. No processes, no mailboxes, no `start_link`, no sleeping, no `eventually` helpers.
+
+Declare `transitions/0` on the module and Crank will fuzz it for you. `Crank.Transitions.event_sequence_generator/2` is a StreamData generator of legal event sequences derived from that table. `Crank.Transitions.assert_consistent/2` drives `turn/3` and flags declared transitions that cannot be exercised, plus reachable undeclared ones. Consistency is a test, not a compiler check. See the [property testing guide](guides/property-testing.md).
 
 ## Composing work
 
@@ -318,8 +337,11 @@ end
 **To use Crank** (in order):
 
 - [Transitions and guards](guides/transitions-and-guards.md) — how UML statechart transitions map to `turn/3` clauses and `when` guards.
+- [Recovery](guides/recovery.md) — journal, snapshots, replay, deadlines.
 - [Composing Work](guides/composing-work.md) — `Crank.Wants`, `Crank.Turns`, multi-machine work.
 - [Hexagonal Architecture](guides/hexagonal-architecture.md) — wiring persistence, notifications, audit logging.
+- [Moore discipline](guides/moore.md) — `entered_via:` when a want seems to need the edge; telemetry as observation, not semantics.
+- [Hierarchy](guides/hierarchy.md) — shared handlers as fallthrough, not a nested-state engine.
 
 **To understand Crank** (the why):
 

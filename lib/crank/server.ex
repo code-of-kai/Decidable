@@ -22,19 +22,42 @@ defmodule Crank.Server do
 
   - `[:crank, :start]` — on `start_link/3` boot; `%{module, state, memory}`.
   - `[:crank, :resume]` — on `resume/2`; `%{module, state, memory}`.
-  - `[:crank, :transition]` — on every state change; `%{module, from, to, event, memory}`.
+  - `[:crank, :transition]` — on every state change; `%{module, from, to,
+    old_state, new_state, event, memory, visit_seq}`. `from`/`to` are the
+    historical keys; `old_state`/`new_state` are the same values. Pure-mode
+    `Crank.turn/2` emits nothing: this channel is the adapter's observation
+    of edges, not part of the machine's semantics.
   - `[:crank, :exception]` — when `c:Crank.turn/3` raises, throws, or exits;
     `%{module, state, event, memory, kind, reason, stacktrace}`. Emitted before
     the exception is re-raised and the process terminates.
 
-  ## `resume/2` and at-least-once effects
+  ## Journal, delivery, and `resume/2`
 
-  `resume/2` re-fires the resumed state's `c:Crank.wants/2`. Timers are
-  re-armed; `{:send, dest, msg}` wants re-deliver their messages. If a state's
-  wants include sends with real-world effects (charging a card, dispatching a
-  shipment), recovery from a crash may trigger them a second time. Design
-  those side-effect recipients to be idempotent, or move the effect out of
-  `wants/2` into a saga/process-manager that persists delivery state.
+  Without a journal, `resume/2` re-fires the resumed state's `c:Crank.wants/2`
+  (historical at-least-once: timers re-arm for the full duration; sends
+  re-deliver). Recipients of those sends must be idempotent, or the effect
+  belongs in a saga with durable delivery state.
+
+  Pass `journal:` (a `Crank.Journal` impl, typically `Crank.Journal.ETS`) and
+  a stable `id:` so the server consults the outbox before interpreting each
+  want and records after firing. Replayed visits are suppressed; a later
+  genuine re-entry of the same state is a new `visit_seq` and fires again.
+
+  `:delivery` chooses record-then-fire (`:at_most_once`) versus
+  fire-then-record (`:at_least_once`, the default). Silent loss is worse than
+  a detectable duplicate, which is why at-least-once is the default.
+
+  Timeouts are converted to monotonic deadlines at first interpretation and
+  persisted on the journal. On resume the server re-arms
+  `max(deadline - now, 0)`; an already-expired deadline delivers immediately.
+  The duration is measured from first arrival in the state (the visit), not
+  from process start. Pass `clock:` to inject a `Crank.Clock` for tests.
+
+  ## Naming
+
+  Pass `:name` in `opts` and it is forwarded to `:gen_statem.start_link/4`
+  untouched: atoms become `{:local, name}`; `{:via, Registry, {reg, id}}`,
+  `{:global, term}`, and `{:local, atom}` are used as-is.
   """
 
   @typedoc "A pid, registered name, or `{name, node}` tuple."
@@ -70,20 +93,38 @@ defmodule Crank.Server do
 
   @spec start_link(module(), term(), keyword()) :: on_start()
   def start_link(module, args \\ [], opts \\ []) do
-    {name, opts} = Keyword.pop(opts, :name)
-    {resource_limits, gen_opts} = Keyword.pop(opts, :resource_limits, [])
-    do_start({:start, module, args, resource_limits}, name, gen_opts)
+    {name, extras, gen_opts} = split_opts(opts, module)
+    do_start({:start, module, args, extras}, name, gen_opts)
   end
 
   @doc """
   Starts a supervised process from a snapshot. Skips `c:Crank.start/1`,
-  re-arms the resumed state's wants, emits `[:crank, :resume]` telemetry.
+  re-arms the resumed state's wants (consulting the journal when one is
+  given), emits `[:crank, :resume]` telemetry.
   """
   @spec resume(Crank.snapshot(), keyword()) :: on_start()
-  def resume(%{module: _, state: _, memory: _} = snapshot, opts \\ []) do
-    {name, opts} = Keyword.pop(opts, :name)
-    {resource_limits, gen_opts} = Keyword.pop(opts, :resource_limits, [])
-    do_start({:resume, snapshot, resource_limits}, name, gen_opts)
+  def resume(%{module: module, state: _, memory: _} = snapshot, opts \\ []) do
+    {name, extras, gen_opts} = split_opts(opts, module)
+    do_start({:resume, snapshot, extras}, name, gen_opts)
+  end
+
+  @doc """
+  Returns the running machine as a snapshot map: module, state, memory,
+  visit_seq. Does not call `c:Crank.turn/3`.
+  """
+  @spec snapshot(server(), timeout()) :: Crank.snapshot()
+  def snapshot(server, timeout \\ 5_000) do
+    :gen_statem.call(server, :"$crank_snapshot", timeout)
+  end
+
+  @doc """
+  Delivers pending timeouts whose deadline is at or before the injected
+  clock. Used with `Crank.Clock.Manual` so tests can advance time without
+  sleeping. A no-op when nothing is expired.
+  """
+  @spec sync_clock(server(), timeout()) :: :ok
+  def sync_clock(server, timeout \\ 5_000) do
+    :gen_statem.call(server, :"$crank_sync_clock", timeout)
   end
 
   @doc """
@@ -116,17 +157,54 @@ defmodule Crank.Server do
     :gen_statem.stop(server, reason, timeout)
   end
 
+  defp split_opts(opts, default_id) do
+    {name, opts} = Keyword.pop(opts, :name)
+    {resource_limits, opts} = Keyword.pop(opts, :resource_limits, [])
+    {journal, opts} = Keyword.pop(opts, :journal)
+    {id, opts} = Keyword.pop(opts, :id, default_id)
+    {delivery, opts} = Keyword.pop(opts, :delivery, :at_least_once)
+    {clock, opts} = Keyword.pop(opts, :clock, {Crank.Clock.Native, nil})
+
+    extras = %{
+      resource_limits: resource_limits,
+      journal: journal,
+      id: id,
+      delivery: delivery,
+      clock: normalize_clock(clock)
+    }
+
+    {name, extras, opts}
+  end
+
+  defp normalize_clock({mod, state}) when is_atom(mod), do: {mod, state}
+  defp normalize_clock(Crank.Clock.Native), do: {Crank.Clock.Native, nil}
+  defp normalize_clock(pid) when is_pid(pid), do: {Crank.Clock.Manual, pid}
+
   defp do_start(init_arg, nil, gen_opts) do
     :gen_statem.start_link(Crank.Server.Adapter, init_arg, gen_opts)
   end
 
-  defp do_start(init_arg, name, gen_opts) do
+  defp do_start(init_arg, {:via, _, _} = name, gen_opts) do
+    :gen_statem.start_link(name, Crank.Server.Adapter, init_arg, gen_opts)
+  end
+
+  defp do_start(init_arg, {:global, _} = name, gen_opts) do
+    :gen_statem.start_link(name, Crank.Server.Adapter, init_arg, gen_opts)
+  end
+
+  defp do_start(init_arg, {:local, _} = name, gen_opts) do
+    :gen_statem.start_link(name, Crank.Server.Adapter, init_arg, gen_opts)
+  end
+
+  defp do_start(init_arg, name, gen_opts) when is_atom(name) do
     :gen_statem.start_link({:local, name}, Crank.Server.Adapter, init_arg, gen_opts)
   end
 end
 
 defmodule Crank.Server.Adapter do
   @moduledoc false
+  alias Crank.Server.Effects
+
   # The gen_statem implementation. Users interact via `Crank.Server`.
   #
   # callback_mode is plain :handle_event_function — not :state_enter. All
@@ -144,11 +222,27 @@ defmodule Crank.Server.Adapter do
   @type t :: %__MODULE__{
           module: module(),
           memory: term(),
-          resource_limits: keyword()
+          resource_limits: keyword(),
+          visit_seq: non_neg_integer(),
+          journal: Crank.Journal.t() | nil,
+          id: term(),
+          delivery: :at_least_once | :at_most_once,
+          clock: Crank.Clock.t(),
+          pending: map()
         }
 
   @enforce_keys [:module, :memory]
-  defstruct [:module, :memory, resource_limits: []]
+  defstruct [
+    :module,
+    :memory,
+    resource_limits: [],
+    visit_seq: 0,
+    journal: nil,
+    id: nil,
+    delivery: :at_least_once,
+    clock: {Crank.Clock.Native, nil},
+    pending: %{}
+  ]
 
   @impl :gen_statem
   def callback_mode, do: :handle_event_function
@@ -158,22 +252,28 @@ defmodule Crank.Server.Adapter do
   # ──────────────────────────────────────────────────────────────────────────
 
   @impl :gen_statem
-  def init({:start, module, args, resource_limits}) do
-    apply_mode_a_heap_cap!(resource_limits)
+  def init({:start, module, args, extras}) do
+    extras = normalize_extras(extras, module)
+    apply_mode_a_heap_cap!(extras.resource_limits)
     Code.ensure_loaded(module)
 
     if function_exported?(module, :turn, 3) do
       case module.start(args) do
         {:ok, state, memory} ->
           emit(:start, %{module: module, state: state, memory: memory})
-          actions = wants_actions(module, state, memory)
 
           data = %__MODULE__{
             module: module,
             memory: memory,
-            resource_limits: resource_limits
+            resource_limits: extras.resource_limits,
+            visit_seq: 0,
+            journal: extras.journal,
+            id: extras.id,
+            delivery: extras.delivery,
+            clock: extras.clock
           }
 
+          {actions, data} = arm_wants(data, state)
           {:ok, state, data, actions}
 
         {:stop, reason} ->
@@ -187,31 +287,51 @@ defmodule Crank.Server.Adapter do
     end
   end
 
-  # Backwards-compatible 3-element shape (no resource_limits).
-  def init({:start, module, args}), do: init({:start, module, args, []})
+  # Backwards-compatible 3-element shape (no extras).
+  def init({:start, module, args}), do: init({:start, module, args, %{}})
 
-  def init({:resume, %{module: module, state: state, memory: memory}, resource_limits}) do
-    apply_mode_a_heap_cap!(resource_limits)
+  def init({:resume, %{module: module, state: state, memory: memory} = snapshot, extras}) do
+    extras = normalize_extras(extras, module)
+    apply_mode_a_heap_cap!(extras.resource_limits)
     Code.ensure_loaded(module)
 
     if function_exported?(module, :turn, 3) do
       emit(:resume, %{module: module, state: state, memory: memory})
-      actions = wants_actions(module, state, memory)
 
       data = %__MODULE__{
         module: module,
         memory: memory,
-        resource_limits: resource_limits
+        resource_limits: extras.resource_limits,
+        visit_seq: Map.get(snapshot, :visit_seq, 0),
+        journal: extras.journal,
+        id: extras.id,
+        delivery: extras.delivery,
+        clock: extras.clock
       }
 
+      {actions, data} = arm_wants(data, state)
       {:ok, state, data, actions}
     else
       {:stop, {:bad_module, module}}
     end
   end
 
-  # Backwards-compatible 2-element shape (no resource_limits).
-  def init({:resume, snapshot}), do: init({:resume, snapshot, []})
+  # Backwards-compatible 2-element shape (no extras).
+  def init({:resume, snapshot}), do: init({:resume, snapshot, %{}})
+
+  defp normalize_extras(resource_limits, default_id) when is_list(resource_limits) do
+    normalize_extras(%{resource_limits: resource_limits}, default_id)
+  end
+
+  defp normalize_extras(extras, default_id) when is_map(extras) do
+    %{
+      resource_limits: Map.get(extras, :resource_limits, []),
+      journal: Map.get(extras, :journal),
+      id: Map.get(extras, :id, default_id),
+      delivery: Map.get(extras, :delivery, :at_least_once),
+      clock: Map.get(extras, :clock, {Crank.Clock.Native, nil})
+    }
+  end
 
   # Mode A only: heap cap applies to gen_statem itself when `turn_timeout`
   # is not set. In Mode B the cap is applied to the worker task at spawn
@@ -232,7 +352,12 @@ defmodule Crank.Server.Adapter do
         :ok
 
       heap = Keyword.get(resource_limits, :max_heap_size) ->
-        Process.flag(:max_heap_size, %{size: heap_size_words(heap), kill: true, error_logger: false})
+        Process.flag(:max_heap_size, %{
+          size: heap_size_words(heap),
+          kill: true,
+          error_logger: false
+        })
+
         :ok
 
       true ->
@@ -248,15 +373,17 @@ defmodule Crank.Server.Adapter do
   def handle_event({:call, from}, {:"$crank_turn", event}, state, data) do
     case call_turn_with_limits(data, event, state) do
       {:next, new_state, new_memory} ->
-        emit_transition(data.module, state, new_state, event, new_memory)
+        data = advance_visit(data, new_memory)
+        emit_transition(data, state, new_state, event)
         reply = reading_of(data.module, new_state, new_memory)
+        {want_actions, data} = arm_wants(data, new_state)
 
         actions =
           [{:reply, from, reply}] ++
             cancel_stale_timeout(state, new_state) ++
-            wants_actions(data.module, new_state, new_memory)
+            want_actions
 
-        {:next_state, new_state, %{data | memory: new_memory}, actions}
+        {:next_state, new_state, data, actions}
 
       {:stay, new_memory} ->
         reply = reading_of(data.module, state, new_memory)
@@ -281,17 +408,77 @@ defmodule Crank.Server.Adapter do
     {:keep_state_and_data, [{:reply, from, reply}]}
   end
 
+  def handle_event({:call, from}, :"$crank_snapshot", state, data) do
+    snap = %{
+      module: data.module,
+      state: state,
+      memory: data.memory,
+      visit_seq: data.visit_seq
+    }
+
+    {:keep_state_and_data, [{:reply, from, snap}]}
+  end
+
+  def handle_event({:call, from}, :"$crank_sync_clock", _state, data) do
+    {expired, kept} =
+      Enum.split_with(data.pending, fn
+        {_key, %{deadline: deadline}} -> deadline <= Crank.Clock.monotonic(data.clock)
+        _ -> false
+      end)
+
+    rekeyed =
+      Map.new(expired, fn {_key, entry} ->
+        {{:internal, entry.event}, entry}
+      end)
+
+    actions =
+      [{:reply, from, :ok}] ++
+        Enum.map(expired, fn {_key, %{event: event}} ->
+          {:next_event, :internal, event}
+        end)
+
+    {:keep_state, %{data | pending: Map.merge(Map.new(kept), rekeyed)}, actions}
+  end
+
   # ──────────────────────────────────────────────────────────────────────────
   # Cast, info, timeout, internal — route to turn/3, arm wants on transition
   # ──────────────────────────────────────────────────────────────────────────
 
   def handle_event(:cast, event, state, data), do: route_turn(event, state, data)
   def handle_event(:info, msg, state, data), do: route_turn(msg, state, data)
-  def handle_event(:state_timeout, event, state, data), do: route_turn(event, state, data)
-  def handle_event(:internal, event, state, data), do: route_turn(event, state, data)
+
+  def handle_event(:state_timeout, event, state, data) do
+    data = %{
+      data
+      | pending: Effects.note_delivered(data.pending, {:state_timeout, event}, data.journal)
+    }
+
+    route_turn(event, state, data)
+  end
+
+  def handle_event(:internal, event, state, data) do
+    data = %{
+      data
+      | pending: Effects.note_delivered(data.pending, {:internal, event}, data.journal)
+    }
+
+    route_turn(event, state, data)
+  end
 
   # Named generic timeout fired by `{:after, name, ms, event}` want.
-  def handle_event({:timeout, _name}, event, state, data), do: route_turn(event, state, data)
+  def handle_event({:timeout, name}, event, state, data) do
+    data = %{
+      data
+      | pending:
+          Effects.note_delivered(
+            data.pending,
+            {:named_timeout, name, event},
+            data.journal
+          )
+    }
+
+    route_turn(event, state, data)
+  end
 
   # ──────────────────────────────────────────────────────────────────────────
   # Helpers
@@ -300,13 +487,12 @@ defmodule Crank.Server.Adapter do
   defp route_turn(event, state, data) do
     case call_turn_with_limits(data, event, state) do
       {:next, new_state, new_memory} ->
-        emit_transition(data.module, state, new_state, event, new_memory)
+        data = advance_visit(data, new_memory)
+        emit_transition(data, state, new_state, event)
+        {want_actions, data} = arm_wants(data, new_state)
 
-        actions =
-          cancel_stale_timeout(state, new_state) ++
-            wants_actions(data.module, new_state, new_memory)
-
-        {:next_state, new_state, %{data | memory: new_memory}, actions}
+        actions = cancel_stale_timeout(state, new_state) ++ want_actions
+        {:next_state, new_state, data, actions}
 
       {:stay, new_memory} ->
         {:keep_state, %{data | memory: new_memory}}
@@ -399,18 +585,34 @@ defmodule Crank.Server.Adapter do
         :ok
 
       bytes when is_integer(bytes) ->
-        Process.flag(:max_heap_size, %{size: heap_size_words(bytes), kill: true, error_logger: false})
+        Process.flag(:max_heap_size, %{
+          size: heap_size_words(bytes),
+          kill: true,
+          error_logger: false
+        })
     end
   end
 
   defp handle_worker_outcome({:ok, {:ok, result}}, _data, _event, _state, _timeout), do: result
 
-  defp handle_worker_outcome({:ok, {:raised, :error, exception, stacktrace}}, data, event, state, _timeout) do
+  defp handle_worker_outcome(
+         {:ok, {:raised, :error, exception, stacktrace}},
+         data,
+         event,
+         state,
+         _timeout
+       ) do
     emit_worker_exception(data, event, state, :error, exception, stacktrace)
     reraise exception, stacktrace
   end
 
-  defp handle_worker_outcome({:ok, {:raised, kind, reason, stacktrace}}, data, event, state, _timeout)
+  defp handle_worker_outcome(
+         {:ok, {:raised, kind, reason, stacktrace}},
+         data,
+         event,
+         state,
+         _timeout
+       )
        when kind in [:exit, :throw] do
     emit_worker_exception(data, event, state, kind, reason, stacktrace)
     :erlang.raise(kind, reason, stacktrace)
@@ -438,10 +640,24 @@ defmodule Crank.Server.Adapter do
   # `{:exit, :killed}`, `{:exit, other}`) does not change the verdict:
   # the user's turn missed its deadline.
   defp handle_worker_timeout(data, event, state, timeout) do
-    handle_resource_violation(self(), data, event, state, "CRANK_RUNTIME_002", {:turn_timeout, timeout})
+    handle_resource_violation(
+      self(),
+      data,
+      event,
+      state,
+      "CRANK_RUNTIME_002",
+      {:turn_timeout, timeout}
+    )
   end
 
-  defp emit_worker_exception(%{module: module, memory: memory}, event, state, kind, reason, stacktrace) do
+  defp emit_worker_exception(
+         %{module: module, memory: memory},
+         event,
+         state,
+         kind,
+         reason,
+         stacktrace
+       ) do
     emit(:exception, %{
       module: module,
       state: state,
@@ -462,8 +678,13 @@ defmodule Crank.Server.Adapter do
     %Task{} = task = Task.Supervisor.async_nolink(Crank.TaskSupervisor, fun)
     {:ok, task}
   catch
-    :exit, {:noproc, _} -> :supervisor_down
-    :exit, reason -> if saturation_exit?(reason), do: :saturated, else: :erlang.raise(:exit, reason, __STACKTRACE__)
+    :exit, {:noproc, _} ->
+      :supervisor_down
+
+    :exit, reason ->
+      if saturation_exit?(reason),
+        do: :saturated,
+        else: :erlang.raise(:exit, reason, __STACKTRACE__)
   end
 
   defp saturation_exit?(reason) do
@@ -500,6 +721,7 @@ defmodule Crank.Server.Adapter do
   rescue
     e ->
       stacktrace = __STACKTRACE__
+
       emit(:exception, %{
         module: module,
         state: state,
@@ -514,6 +736,7 @@ defmodule Crank.Server.Adapter do
   catch
     kind, reason when kind in [:exit, :throw] ->
       stacktrace = __STACKTRACE__
+
       emit(:exception, %{
         module: module,
         state: state,
@@ -540,46 +763,37 @@ defmodule Crank.Server.Adapter do
     end
   end
 
-  defp wants_actions(module, state, memory) do
-    if function_exported?(module, :wants, 2) do
-      module.wants(state, memory) |> Enum.flat_map(&interpret_want/1)
-    else
-      []
-    end
+  defp advance_visit(data, new_memory) do
+    pending =
+      data.pending
+      |> Enum.reject(fn
+        {{:state_timeout, _}, _} -> true
+        {{:internal, _}, _} -> true
+        _ -> false
+      end)
+      |> Map.new()
+
+    %{data | memory: new_memory, visit_seq: data.visit_seq + 1, pending: pending}
   end
 
-  # Anonymous state timeout — auto-cancels on state-value change; only one per state.
-  defp interpret_want({:after, ms, event}) when is_integer(ms) and ms >= 0 do
-    [{:state_timeout, ms, event}]
-  end
+  defp arm_wants(data, state) do
+    wants =
+      if function_exported?(data.module, :wants, 2) do
+        data.module.wants(state, data.memory)
+      else
+        []
+      end
 
-  # Named generic timeout — multiple can run concurrently; cancelled explicitly.
-  defp interpret_want({:after, name, ms, event}) when is_integer(ms) and ms >= 0 do
-    [{{:timeout, name}, ms, event}]
-  end
+    ctx = %{
+      journal: data.journal,
+      id: data.id,
+      visit_seq: data.visit_seq,
+      delivery: data.delivery,
+      clock: data.clock
+    }
 
-  # Explicit cancellation of a named timeout. No-op if no such timer is active.
-  defp interpret_want({:cancel, name}) do
-    [{{:timeout, name}, :cancel}]
-  end
-
-  defp interpret_want({:next, event}) do
-    [{:next_event, :internal, event}]
-  end
-
-  defp interpret_want({:send, dest, msg}) do
-    send(dest, msg)
-    []
-  end
-
-  defp interpret_want({:telemetry, name, measurements, metadata})
-       when is_list(name) and is_map(measurements) and is_map(metadata) do
-    :telemetry.execute(name, measurements, metadata)
-    []
-  end
-
-  defp interpret_want(other) do
-    raise ArgumentError, "unknown want: #{inspect(other)}"
+    {actions, pending} = Effects.interpret(wants, ctx)
+    {actions, %{data | pending: Map.merge(data.pending, pending)}}
   end
 
   defp reading_of(module, state, memory) do
@@ -590,8 +804,17 @@ defmodule Crank.Server.Adapter do
     end
   end
 
-  defp emit_transition(module, from, to, event, memory) do
-    emit(:transition, %{module: module, from: from, to: to, event: event, memory: memory})
+  defp emit_transition(data, from, to, event) do
+    emit(:transition, %{
+      module: data.module,
+      from: from,
+      to: to,
+      old_state: from,
+      new_state: to,
+      event: event,
+      memory: data.memory,
+      visit_seq: data.visit_seq
+    })
   end
 
   defp emit(name, metadata) do

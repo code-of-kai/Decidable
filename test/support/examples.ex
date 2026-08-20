@@ -100,6 +100,17 @@ defmodule Crank.Examples.VendingMachine do
   def reading(:idle, _memory), do: %{status: :idle}
   def reading(:accepting, memory), do: %{status: :accepting, balance: memory.balance}
   def reading(:dispensing, memory), do: %{status: :dispensing, item: memory.selection}
+
+  @impl true
+  def transitions do
+    [
+      {:idle, {:coin, :_}, :accepting},
+      {:accepting, {:coin, :_}, :accepting},
+      {:accepting, {:select, :_}, :dispensing},
+      {:accepting, :refund, :idle},
+      {:dispensing, :dispensed, :idle}
+    ]
+  end
 end
 
 defmodule Crank.Examples.Order do

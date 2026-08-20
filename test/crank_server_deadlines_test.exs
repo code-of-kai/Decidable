@@ -1,0 +1,124 @@
+defmodule Crank.ServerDeadlinesTest do
+  use ExUnit.Case, async: true
+
+  alias Crank.Clock.Manual
+  alias Crank.Journal.ETS
+
+  defmodule Timed do
+    @moduledoc false
+    use Crank
+
+    @impl true
+    def start(_), do: {:ok, :idle, %{}}
+
+    @impl true
+    def turn(:arm, :idle, m), do: {:next, :waiting, m}
+    def turn(:timeout, :waiting, m), do: {:next, :expired, m}
+    def turn(:timeout, :expired, m), do: {:stay, m}
+
+    @impl true
+    def wants(:waiting, _), do: [{:after, 60_000, :timeout}]
+    def wants(_, _), do: []
+  end
+
+  setup do
+    {:ok, clock} = Manual.start_link(0)
+    journal = ETS.new()
+    {:ok, clock: clock, journal: journal}
+  end
+
+  test "kill and restore mid-timeout: remaining time matches the original duration", %{
+    clock: clock,
+    journal: journal
+  } do
+    {:ok, pid} =
+      Crank.Server.start_link(Timed, [],
+        journal: journal,
+        id: :timed,
+        clock: clock
+      )
+
+    Crank.Server.turn(pid, :arm)
+    assert Crank.Server.reading(pid) == :waiting
+
+    # 55 of 60 seconds have elapsed. Snapshot and kill.
+    Manual.advance(clock, 55_000)
+    snap = Crank.Server.snapshot(pid)
+    Crank.Server.stop(pid)
+
+    {:ok, pid2} =
+      Crank.Server.resume(snap, journal: journal, id: :timed, clock: clock)
+
+    assert Crank.Server.reading(pid2) == :waiting
+
+    # 5 seconds remain. Advance to the original deadline and sync.
+    Manual.advance(clock, 5_000)
+    Crank.Server.sync_clock(pid2)
+    assert Crank.Server.reading(pid2) == :expired
+
+    # Total elapsed on the clock is 60_000, matching the declared duration.
+    assert Manual.monotonic(clock) == 60_000
+    Crank.Server.stop(pid2)
+  end
+
+  test "restore after the deadline passed delivers the event immediately and once", %{
+    clock: clock,
+    journal: journal
+  } do
+    {:ok, pid} =
+      Crank.Server.start_link(Timed, [],
+        journal: journal,
+        id: :timed,
+        clock: clock
+      )
+
+    Crank.Server.turn(pid, :arm)
+    snap = Crank.Server.snapshot(pid)
+    Crank.Server.stop(pid)
+
+    Manual.advance(clock, 70_000)
+
+    {:ok, pid2} =
+      Crank.Server.resume(snap, journal: journal, id: :timed, clock: clock)
+
+    # remaining is 0, so the timeout is injected as an internal event during init.
+    assert Crank.Server.reading(pid2) == :expired
+
+    # A second sync must not deliver it again (would stay in :expired anyway,
+    # but visit_seq would bump if it were a :next). Confirm visit_seq is 2:
+    # idle(0) --arm--> waiting(1) --timeout--> expired(2).
+    snap2 = Crank.Server.snapshot(pid2)
+    assert snap2.visit_seq == 2
+    assert snap2.state == :expired
+
+    Crank.Server.sync_clock(pid2)
+    snap3 = Crank.Server.snapshot(pid2)
+    assert snap3.visit_seq == 2
+    Crank.Server.stop(pid2)
+  end
+
+  test "duration is measured from first arrival in the state, not from process start", %{
+    clock: clock,
+    journal: journal
+  } do
+    Manual.advance(clock, 10_000)
+
+    {:ok, pid} =
+      Crank.Server.start_link(Timed, [],
+        journal: journal,
+        id: :timed,
+        clock: clock
+      )
+
+    Crank.Server.turn(pid, :arm)
+    # Deadline is 10_000 + 60_000 = 70_000, not 60_000 from process boot.
+    Manual.advance(clock, 59_000)
+    Crank.Server.sync_clock(pid)
+    assert Crank.Server.reading(pid) == :waiting
+
+    Manual.advance(clock, 1_000)
+    Crank.Server.sync_clock(pid)
+    assert Crank.Server.reading(pid) == :expired
+    Crank.Server.stop(pid)
+  end
+end
