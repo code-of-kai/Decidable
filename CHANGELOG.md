@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Property suite is opt-in.** `mix test` excludes `:property`. `mix test.prop` (alias for `mix test --include property`, `MIX_ENV=test` via `cli/0`) runs it. Iteration count is `CRANK_PROP_RUNS` (default `100`), compiled into `@runs` in the property modules. `Crank.MachineInvariantsTest` and `Crank.Property.ExamplesPurityTest` use `timeout: :infinity`. The purity module is `async: false` so cases do not queue on `Crank.PurityTrace.Coordinator`.
+
 ### Added
 
 - **Effect journal.** `Crank.Journal` is the outbox behaviour (`record_fired/2`, `fired?/2`, deadline persist, prune). `Crank.Journal.ETS` is the in-memory reference implementation. `Crank.Server` accepts `journal:`, `id:`, and `delivery:` (`:at_least_once` default, fire-then-record; `:at_most_once` is record-then-fire). Effect identity is `{machine_id, visit_seq, digest(want)}`. Duplicate wants in one visit raise.

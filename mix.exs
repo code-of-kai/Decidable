@@ -20,6 +20,7 @@ defmodule Crank.MixProject do
       # staged consumer projects. See `Mix.Tasks.Crank.Check`'s moduledoc for
       # the full rationale.
       deps: deps(),
+      aliases: aliases(),
       name: "Crank",
       description:
         "Moore-style pure finite state machines (FSM) for Elixir — testable data structures first, optional gen_statem process adapter",
@@ -27,6 +28,12 @@ defmodule Crank.MixProject do
       package: package(),
       docs: docs(),
       dialyzer: dialyzer()
+    ]
+  end
+
+  def cli do
+    [
+      preferred_envs: ["test.prop": :test]
     ]
   end
 
@@ -47,6 +54,12 @@ defmodule Crank.MixProject do
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
+
+  defp aliases do
+    [
+      "test.prop": ["test --include property"]
+    ]
+  end
 
   defp deps do
     [

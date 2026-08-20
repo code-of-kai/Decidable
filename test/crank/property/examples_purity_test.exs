@@ -8,30 +8,30 @@ defmodule Crank.Property.ExamplesPurityTest do
   exhibit no transitive impurity. Negative fixtures (impure variants
   expected to fail) live alongside the per-code violation tests.
   """
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
   use ExUnitProperties
 
   import Crank.Generators
   import Crank.PropertyTest
 
   @moduletag :property
-  # Each iteration goes through the BEAM trace API (serialised by
-  # `Crank.PurityTrace.Coordinator` for thread-safety). Slow CI
-  # runners need more headroom than ExUnit's default 60s; bumping
-  # to 180s avoids spurious flakes. Local typically completes well
-  # under the default.
-  @moduletag timeout: 180_000
+  # Each iteration goes through the BEAM trace API, serialised by
+  # `Crank.PurityTrace.Coordinator` because the OTP 27+ `:trace` API
+  # is not thread-safe across concurrent callers. Parallel ExUnit
+  # cases therefore queue on one GenServer and trip a finite timeout
+  # even at small `@runs`. Run this module serially, and do not cap
+  # it: tracing cost is proportional to `@runs * sequence length`.
+  @moduletag timeout: :infinity
 
-  # Property runs deliberately small — runtime tracing is heavy. The static
-  # layer + the unit tests in property_test_test.exs already give us deep
-  # coverage of the trace machinery; here we want each example exercised
-  # once per property iteration.
-  @max_runs 30
+  # Run count is env-gated so a default `mix test` stays cheap and
+  # `CRANK_PROP_RUNS=N mix test.prop` can raise it. Runtime tracing is
+  # still heavy; keep sequences short.
+  @runs String.to_integer(System.get_env("CRANK_PROP_RUNS", "100"))
   @max_seq 20
 
   describe "Crank.Examples.Door" do
     property "every event sequence is pure" do
-      check all(events <- door_event_sequence(@max_seq), max_runs: @max_runs) do
+      check all(events <- door_event_sequence(@max_seq), max_runs: @runs) do
         machine = Crank.new(Crank.Examples.Door)
         # Door raises FunctionClauseError on unhandled events; filter to
         # reachable sequences before tracing.
@@ -46,7 +46,7 @@ defmodule Crank.Property.ExamplesPurityTest do
 
   describe "Crank.Examples.Turnstile" do
     property "every event sequence is pure" do
-      check all(events <- turnstile_event_sequence(@max_seq), max_runs: @max_runs) do
+      check all(events <- turnstile_event_sequence(@max_seq), max_runs: @runs) do
         machine = Crank.new(Crank.Examples.Turnstile)
         assert %Crank{} = assert_pure_turn(machine, events, timeout: 2_000)
       end
@@ -55,7 +55,7 @@ defmodule Crank.Property.ExamplesPurityTest do
 
   describe "Crank.Examples.VendingMachine" do
     property "every event sequence is pure" do
-      check all(events <- vending_machine_event_sequence(@max_seq), max_runs: @max_runs) do
+      check all(events <- vending_machine_event_sequence(@max_seq), max_runs: @runs) do
         machine = Crank.new(Crank.Examples.VendingMachine, price: 100)
         safe = filter_vending_reachable(events, machine)
 
@@ -68,7 +68,7 @@ defmodule Crank.Property.ExamplesPurityTest do
 
   describe "Crank.Examples.Order" do
     property "every event sequence is pure" do
-      check all(events <- order_event_sequence(@max_seq), max_runs: @max_runs) do
+      check all(events <- order_event_sequence(@max_seq), max_runs: @runs) do
         machine = Crank.new(Crank.Examples.Order)
         assert %Crank{} = assert_pure_turn(machine, events, timeout: 2_000)
       end
@@ -77,7 +77,7 @@ defmodule Crank.Property.ExamplesPurityTest do
 
   describe "Crank.Examples.Submission" do
     property "every event sequence is pure" do
-      check all(events <- submission_event_sequence(@max_seq), max_runs: @max_runs) do
+      check all(events <- submission_event_sequence(@max_seq), max_runs: @runs) do
         machine = Crank.new(Crank.Examples.Submission)
         assert %Crank{} = assert_pure_turn(machine, events, timeout: 2_000)
       end

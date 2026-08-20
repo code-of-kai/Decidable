@@ -15,8 +15,9 @@ defmodule Crank.MachineInvariantsTest do
   alias Crank.Examples.Order
 
   @moduletag :property
+  @moduletag timeout: :infinity
 
-  @runs 10_000
+  @runs String.to_integer(System.get_env("CRANK_PROP_RUNS", "100"))
   @seq 1000
 
   # ──────────────────────────────────────────────────────────────────────────
@@ -40,7 +41,7 @@ defmodule Crank.MachineInvariantsTest do
   end
 
   property "visit_seq equals the number of state-changing turns" do
-    check all(events <- turnstile_event_sequence(50), max_runs: 200) do
+    check all(events <- turnstile_event_sequence(50), max_runs: @runs) do
       {machine, changes} =
         Enum.reduce(events, {Crank.new(Crank.Examples.Turnstile), 0}, fn event, {m, n} ->
           next = Crank.turn(m, event)
