@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`Crank.Server.Adapter` drives `Crank.new/2`, `Crank.resume/1`, and `Crank.turn/2`.** The shell does not call the user module's `turn/3`. Snapshot is `Crank.snapshot/1` plus shell `pending`. Mode B runs `Crank.turn/2` on a `%Crank{}`.
 - **`Crank.Recovery.Snapshot.ETS`** is the in-memory bag of dumped snapshot terms. It left the codec namespace (`Crank.Snapshot.ETS`); `Snapshot.Plain` remains the dump/load format. No compatibility alias.
 - **Persisted deadlines are unix milliseconds**, not monotonic time. `Clock.unix_ms/1` is `System.system_time/1` on Native and the test counter on Manual.
 - **`{:cancel, name}` tombstones the named pending row** (journal `record_fired` + `delete_deadline`) so a manual `sync_clock` cannot deliver it. `Crank.Server.Turns` no longer waits 25ms per live step for `:DOWN`; domain stop is in the `turn_with_engine/3` reply.

@@ -219,7 +219,8 @@ defmodule Crank.MachineInvariantsTest do
       Enum.each(events, &Crank.Server.cast(pid, &1))
 
       # :sys.get_state synchronizes — mailbox is drained before it returns.
-      {process_state, %Crank.Server.Adapter{memory: process_memory, visit_seq: process_seq}} =
+      {process_state,
+       %Crank.Server.Adapter{machine: %{memory: process_memory, visit_seq: process_seq}}} =
         :sys.get_state(pid)
 
       Crank.Server.stop(pid)
@@ -254,7 +255,7 @@ defmodule Crank.MachineInvariantsTest do
 
       all_events = Task.await_many(senders) |> List.flatten()
 
-      {_state, %Crank.Server.Adapter{memory: memory}} = :sys.get_state(pid)
+      {_state, %Crank.Server.Adapter{machine: %{memory: memory}}} = :sys.get_state(pid)
       Crank.Server.stop(pid)
 
       total_coins = Enum.count(all_events, &(&1 == :coin))
@@ -284,7 +285,9 @@ defmodule Crank.MachineInvariantsTest do
       {:ok, fresh_pid} = Crank.Server.start_link(Crank.Examples.Turnstile, [])
       Enum.each(post_events, &Crank.Server.cast(fresh_pid, &1))
 
-      {fresh_state, %Crank.Server.Adapter{memory: fresh_memory}} = :sys.get_state(fresh_pid)
+      {fresh_state, %Crank.Server.Adapter{machine: %{memory: fresh_memory}}} =
+        :sys.get_state(fresh_pid)
+
       Crank.Server.stop(fresh_pid)
 
       pure =
@@ -357,7 +360,9 @@ defmodule Crank.MachineInvariantsTest do
       {:ok, pid} = Crank.Server.start_link(Order, [])
       Enum.each(events, &Crank.Server.cast(pid, &1))
 
-      {process_state, %Crank.Server.Adapter{memory: process_memory}} = :sys.get_state(pid)
+      {process_state, %Crank.Server.Adapter{machine: %{memory: process_memory}}} =
+        :sys.get_state(pid)
+
       Crank.Server.stop(pid)
 
       assert pure.state == process_state
@@ -495,7 +500,9 @@ defmodule Crank.MachineInvariantsTest do
       {:ok, pid} = Crank.Server.start_link(Crank.Examples.Submission, [])
       Enum.each(events, &Crank.Server.cast(pid, &1))
 
-      {process_state, %Crank.Server.Adapter{memory: process_memory}} = :sys.get_state(pid)
+      {process_state, %Crank.Server.Adapter{machine: %{memory: process_memory}}} =
+        :sys.get_state(pid)
+
       Crank.Server.stop(pid)
 
       assert pure.state == process_state

@@ -145,9 +145,8 @@ defmodule Crank.Server do
   end
 
   @doc """
-  Returns the running machine as a snapshot map: module, state, memory,
-  visit_seq, engine, and `pending`. Does not call `c:Crank.turn/3`. A live
-  server is `:running`.
+  Returns `Crank.snapshot/1` plus shell `pending`. Does not call
+  `Crank.turn/2`. A live server is `:running`.
 
   `pending` is shell timer state (effect id, event, kind, unix-ms deadline).
   Named timeouts that outlive the arming state's `wants/2` live here.
@@ -274,10 +273,8 @@ defmodule Crank.Server.Adapter do
   @behaviour :gen_statem
 
   @type t :: %__MODULE__{
-          module: module(),
-          memory: term(),
+          machine: Crank.t(),
           resource_limits: keyword(),
-          visit_seq: non_neg_integer(),
           journal: Crank.Journal.t() | nil,
           id: term(),
           delivery: :at_least_once | :at_most_once,
@@ -285,12 +282,10 @@ defmodule Crank.Server.Adapter do
           pending: map()
         }
 
-  @enforce_keys [:module, :memory]
+  @enforce_keys [:machine]
   defstruct [
-    :module,
-    :memory,
+    :machine,
     resource_limits: [],
-    visit_seq: 0,
     journal: nil,
     id: nil,
     delivery: :at_least_once,
@@ -312,29 +307,24 @@ defmodule Crank.Server.Adapter do
     Code.ensure_loaded(module)
 
     if function_exported?(module, :turn, 3) do
-      case module.start(args) do
-        {:ok, state, memory} ->
-          emit(:start, %{module: module, state: state, memory: memory})
+      case construct_new(module, args) do
+        {:ok, machine} ->
+          emit(:start, %{module: module, state: machine.state, memory: machine.memory})
 
           data = %__MODULE__{
-            module: module,
-            memory: memory,
+            machine: machine,
             resource_limits: extras.resource_limits,
-            visit_seq: 0,
             journal: extras.journal,
             id: extras.id,
             delivery: extras.delivery,
             clock: extras.clock
           }
 
-          {actions, data} = arm_wants(data, state)
-          {:ok, state, data, actions}
+          {actions, data} = arm_wants(data)
+          {:ok, machine.state, data, actions}
 
         {:stop, reason} ->
           {:stop, reason}
-
-        other ->
-          {:stop, {:bad_start_result, other}}
       end
     else
       {:stop, {:bad_module, module}}
@@ -350,15 +340,14 @@ defmodule Crank.Server.Adapter do
     Code.ensure_loaded(module)
 
     if function_exported?(module, :turn, 3) do
+      machine = Crank.resume(snapshot)
       emit(:resume, %{module: module, state: state, memory: memory})
 
       pending = restore_pending(snapshot)
 
       data = %__MODULE__{
-        module: module,
-        memory: memory,
+        machine: machine,
         resource_limits: extras.resource_limits,
-        visit_seq: Map.get(snapshot, :visit_seq, 0),
         journal: extras.journal,
         id: extras.id,
         delivery: extras.delivery,
@@ -366,17 +355,8 @@ defmodule Crank.Server.Adapter do
         pending: pending
       }
 
-      ctx = %{
-        journal: data.journal,
-        id: data.id,
-        visit_seq: data.visit_seq,
-        delivery: data.delivery,
-        clock: data.clock
-      }
-
-      wants = module_wants(module, state, memory)
-      {actions, pending} = Effects.plan_resume(pending, wants, ctx)
-      {:ok, state, %{data | pending: pending}, actions}
+      {actions, pending} = Effects.plan_resume(pending, machine.wants, effect_ctx(data))
+      {:ok, machine.state, %{data | pending: pending}, actions}
     else
       {:stop, {:bad_module, module}}
     end
@@ -384,6 +364,12 @@ defmodule Crank.Server.Adapter do
 
   # Backwards-compatible 2-element shape (no extras).
   def init({:resume, snapshot}), do: init({:resume, snapshot, %{}})
+
+  defp construct_new(module, args) do
+    {:ok, Crank.new(module, args)}
+  rescue
+    e in ArgumentError -> {:stop, {:bad_start_result, e}}
+  end
 
   defp normalize_extras(resource_limits, default_id) when is_list(resource_limits) do
     normalize_extras(%{resource_limits: resource_limits}, default_id)
@@ -447,22 +433,13 @@ defmodule Crank.Server.Adapter do
     handle_turn_call(from, event, state, data, :with_engine)
   end
 
-  # Read-only projection — no turn/3, no state change, no telemetry
-  def handle_event({:call, from}, :"$crank_reading", state, data) do
-    reply = reading_of(data.module, state, data.memory)
-    {:keep_state_and_data, [{:reply, from, reply}]}
+  # Read-only projection — no Crank.turn/2, no state change, no telemetry
+  def handle_event({:call, from}, :"$crank_reading", _state, data) do
+    {:keep_state_and_data, [{:reply, from, Crank.reading(data.machine)}]}
   end
 
-  def handle_event({:call, from}, :"$crank_snapshot", state, data) do
-    snap = %{
-      module: data.module,
-      state: state,
-      memory: data.memory,
-      visit_seq: data.visit_seq,
-      engine: :running,
-      pending: data.pending
-    }
-
+  def handle_event({:call, from}, :"$crank_snapshot", _state, data) do
+    snap = Map.put(Crank.snapshot(data.machine), :pending, data.pending)
     {:keep_state_and_data, [{:reply, from, snap}]}
   end
 
@@ -515,43 +492,31 @@ defmodule Crank.Server.Adapter do
   # ──────────────────────────────────────────────────────────────────────────
 
   defp handle_turn_call(from, event, state, data, reply_mode) do
-    case call_turn_with_limits(data, event, state) do
-      {:next, new_state, new_memory} ->
-        data = advance_visit(data, new_memory)
-        emit_transition(data, state, new_state, event)
+    case call_turn_with_limits(data, event) do
+      %Crank{engine: {:off, reason}} = new ->
+        data = %{data | machine: new}
+        reply = wrap_turn_reply(reply_mode, Crank.reading(new), {:off, reason})
+        {:stop_and_reply, reason, [{:reply, from, reply}], data}
 
-        reply =
-          wrap_turn_reply(reply_mode, reading_of(data.module, new_state, new_memory), :running)
+      %Crank{} = new ->
+        old = data.machine
+        data = %{data | machine: new}
+        reply = wrap_turn_reply(reply_mode, Crank.reading(new), :running)
 
-        {want_actions, data} = arm_wants(data, new_state)
+        if new.visit_seq != old.visit_seq do
+          data = drop_state_kind_pending(data)
+          emit_transition(data, old.state, new.state, event)
+          {want_actions, data} = arm_wants(data)
 
-        actions =
-          [{:reply, from, reply}] ++
-            cancel_stale_timeout(state, new_state) ++
-            want_actions
+          actions =
+            [{:reply, from, reply}] ++
+              cancel_stale_timeout(state, new.state) ++
+              want_actions
 
-        {:next_state, new_state, data, actions}
-
-      {:stay, new_memory} ->
-        reply = wrap_turn_reply(reply_mode, reading_of(data.module, state, new_memory), :running)
-        {:keep_state, %{data | memory: new_memory}, [{:reply, from, reply}]}
-
-      :stay ->
-        reply = wrap_turn_reply(reply_mode, reading_of(data.module, state, data.memory), :running)
-        {:keep_state_and_data, [{:reply, from, reply}]}
-
-      {:stop, reason, new_memory} ->
-        reply =
-          wrap_turn_reply(
-            reply_mode,
-            reading_of(data.module, state, new_memory),
-            {:off, reason}
-          )
-
-        {:stop_and_reply, reason, [{:reply, from, reply}], %{data | memory: new_memory}}
-
-      other ->
-        raise_bad_turn(data.module, state, other)
+          {:next_state, new.state, data, actions}
+        else
+          {:keep_state, data, [{:reply, from, reply}]}
+        end
     end
   end
 
@@ -559,26 +524,23 @@ defmodule Crank.Server.Adapter do
   defp wrap_turn_reply(:with_engine, reading, engine), do: {reading, engine}
 
   defp route_turn(event, state, data) do
-    case call_turn_with_limits(data, event, state) do
-      {:next, new_state, new_memory} ->
-        data = advance_visit(data, new_memory)
-        emit_transition(data, state, new_state, event)
-        {want_actions, data} = arm_wants(data, new_state)
+    case call_turn_with_limits(data, event) do
+      %Crank{engine: {:off, reason}} = new ->
+        {:stop, reason, %{data | machine: new}}
 
-        actions = cancel_stale_timeout(state, new_state) ++ want_actions
-        {:next_state, new_state, data, actions}
+      %Crank{} = new ->
+        old = data.machine
+        data = %{data | machine: new}
 
-      {:stay, new_memory} ->
-        {:keep_state, %{data | memory: new_memory}}
-
-      :stay ->
-        :keep_state_and_data
-
-      {:stop, reason, new_memory} ->
-        {:stop, reason, %{data | memory: new_memory}}
-
-      other ->
-        raise_bad_turn(data.module, state, other)
+        if new.visit_seq != old.visit_seq do
+          data = drop_state_kind_pending(data)
+          emit_transition(data, old.state, new.state, event)
+          {want_actions, data} = arm_wants(data)
+          actions = cancel_stale_timeout(state, new.state) ++ want_actions
+          {:next_state, new.state, data, actions}
+        else
+          {:keep_state, data}
+        end
     end
   end
 
@@ -586,23 +548,18 @@ defmodule Crank.Server.Adapter do
   # based on resource_limits. Mode A is the default behaviour preserved
   # for backwards compatibility; Mode B engages only when `turn_timeout`
   # is explicitly configured on `start_link`.
-  defp call_turn_with_limits(data, event, state) do
+  defp call_turn_with_limits(data, event) do
     case Keyword.get(data.resource_limits, :turn_timeout) do
       nil ->
-        # Mode A: direct in-process call. Heap cap (if any) was applied
-        # in init/1 and is enforced by the BEAM on the gen_statem itself.
-        call_turn(data.module, event, state, data.memory)
+        call_turn(data, event)
 
       timeout when is_integer(timeout) and timeout > 0 ->
-        # Mode B: spawn a worker under Crank.TaskSupervisor that runs
-        # turn/3, set the worker's heap cap before invoking, then await
-        # with Task.yield/2 + Task.shutdown(:brutal_kill) on timeout.
-        call_turn_in_worker(data, event, state, timeout)
+        call_turn_in_worker(data, event, timeout)
     end
   end
 
-  defp call_turn_in_worker(data, event, state, timeout) do
-    fun = build_worker_fun(data, event, state)
+  defp call_turn_in_worker(data, event, timeout) do
+    fun = build_worker_fun(data, event)
 
     case start_worker_task(fun) do
       {:ok, task} ->
@@ -619,31 +576,26 @@ defmodule Crank.Server.Adapter do
         case Task.yield(task, timeout) do
           nil ->
             _ = Task.shutdown(task, :brutal_kill)
-            handle_worker_timeout(data, event, state, timeout)
+            handle_worker_timeout(data, event, timeout)
 
           yield_result ->
-            handle_worker_outcome(yield_result, data, event, state, timeout)
+            handle_worker_outcome(yield_result, data, event, timeout)
         end
 
       :saturated ->
-        # Crank.TaskSupervisor has reached max_children. This is a
-        # system-health failure, not a purity violation. Stop the
-        # gen_statem with a distinct reason so supervision restarts it.
-        exit({:crank_supervisor_saturated, data.module})
+        exit({:crank_supervisor_saturated, data.machine.module})
 
       :supervisor_down ->
-        exit({:crank_supervisor_unavailable, data.module})
+        exit({:crank_supervisor_unavailable, data.machine.module})
     end
   end
 
-  defp build_worker_fun(%{module: module, memory: memory, resource_limits: limits}, event, state) do
+  defp build_worker_fun(%{machine: machine, resource_limits: limits}, event) do
     fn ->
       apply_worker_heap_cap(limits)
 
-      # We catch and forward exceptions so the gen_statem can re-raise
-      # them with the correct context, instead of seeing them as `:exit`.
       try do
-        {:ok, module.turn(event, state, memory)}
+        {:ok, Crank.turn(machine, event)}
       rescue
         e -> {:raised, :error, e, __STACKTRACE__}
       catch
@@ -667,16 +619,15 @@ defmodule Crank.Server.Adapter do
     end
   end
 
-  defp handle_worker_outcome({:ok, {:ok, result}}, _data, _event, _state, _timeout), do: result
+  defp handle_worker_outcome({:ok, {:ok, result}}, _data, _event, _timeout), do: result
 
   defp handle_worker_outcome(
          {:ok, {:raised, :error, exception, stacktrace}},
          data,
          event,
-         state,
          _timeout
        ) do
-    emit_worker_exception(data, event, state, :error, exception, stacktrace)
+    emit_worker_exception(data, event, :error, exception, stacktrace)
     reraise exception, stacktrace
   end
 
@@ -684,27 +635,23 @@ defmodule Crank.Server.Adapter do
          {:ok, {:raised, kind, reason, stacktrace}},
          data,
          event,
-         state,
          _timeout
        )
        when kind in [:exit, :throw] do
-    emit_worker_exception(data, event, state, kind, reason, stacktrace)
+    emit_worker_exception(data, event, kind, reason, stacktrace)
     :erlang.raise(kind, reason, stacktrace)
   end
 
-  defp handle_worker_outcome({:exit, {:killed, _stack}}, data, event, state, _timeout) do
-    # Worker was killed by Process.flag(:max_heap_size, kill: true).
-    handle_resource_violation(self(), data, event, state, "CRANK_RUNTIME_001", :max_heap_exceeded)
+  defp handle_worker_outcome({:exit, {:killed, _stack}}, data, event, _timeout) do
+    handle_resource_violation(data, event, "CRANK_RUNTIME_001", :max_heap_exceeded)
   end
 
-  defp handle_worker_outcome({:exit, :killed}, data, event, state, _timeout) do
-    handle_resource_violation(self(), data, event, state, "CRANK_RUNTIME_001", :max_heap_exceeded)
+  defp handle_worker_outcome({:exit, :killed}, data, event, _timeout) do
+    handle_resource_violation(data, event, "CRANK_RUNTIME_001", :max_heap_exceeded)
   end
 
-  defp handle_worker_outcome({:exit, reason}, data, event, state, _timeout) do
-    # Other exit (e.g., supervisor ancestor died). Surface as exception
-    # telemetry and propagate.
-    emit_worker_exception(data, event, state, :exit, reason, [])
+  defp handle_worker_outcome({:exit, reason}, data, event, _timeout) do
+    emit_worker_exception(data, event, :exit, reason, [])
     exit(reason)
   end
 
@@ -713,30 +660,16 @@ defmodule Crank.Server.Adapter do
   # Whatever `Task.shutdown/2` returns afterwards (`nil`,
   # `{:exit, :killed}`, `{:exit, other}`) does not change the verdict:
   # the user's turn missed its deadline.
-  defp handle_worker_timeout(data, event, state, timeout) do
-    handle_resource_violation(
-      self(),
-      data,
-      event,
-      state,
-      "CRANK_RUNTIME_002",
-      {:turn_timeout, timeout}
-    )
+  defp handle_worker_timeout(data, event, timeout) do
+    handle_resource_violation(data, event, "CRANK_RUNTIME_002", {:turn_timeout, timeout})
   end
 
-  defp emit_worker_exception(
-         %{module: module, memory: memory},
-         event,
-         state,
-         kind,
-         reason,
-         stacktrace
-       ) do
+  defp emit_worker_exception(%{machine: machine}, event, kind, reason, stacktrace) do
     emit(:exception, %{
-      module: module,
-      state: state,
+      module: machine.module,
+      state: machine.state,
       event: event,
-      memory: memory,
+      memory: machine.memory,
       kind: kind,
       reason: reason,
       stacktrace: stacktrace
@@ -769,13 +702,15 @@ defmodule Crank.Server.Adapter do
     end
   end
 
-  @spec handle_resource_violation(pid(), term(), term(), term(), binary(), term()) :: no_return()
-  defp handle_resource_violation(_parent, data, event, state, code, reason) do
+  @spec handle_resource_violation(t(), term(), binary(), term()) :: no_return()
+  defp handle_resource_violation(data, event, code, reason) do
+    machine = data.machine
+
     emit(:exception, %{
-      module: data.module,
-      state: state,
+      module: machine.module,
+      state: machine.state,
       event: event,
-      memory: data.memory,
+      memory: machine.memory,
       kind: :error,
       reason: {code, reason},
       stacktrace: []
@@ -787,20 +722,20 @@ defmodule Crank.Server.Adapter do
     raise RuntimeError, "[#{code}] Crank turn resource limit exceeded: #{inspect(reason)}"
   end
 
-  # Wraps `module.turn/3` with exception telemetry. A raised exception becomes a
+  # Wraps `Crank.turn/2` with exception telemetry. A raised exception becomes a
   # `[:crank, :exception]` event and is then re-raised so gen_statem terminates
   # cleanly and the supervisor restarts. Matches Ecto/Phoenix observability idiom.
-  defp call_turn(module, event, state, memory) do
-    module.turn(event, state, memory)
+  defp call_turn(%{machine: machine} = _data, event) do
+    Crank.turn(machine, event)
   rescue
     e ->
       stacktrace = __STACKTRACE__
 
       emit(:exception, %{
-        module: module,
-        state: state,
+        module: machine.module,
+        state: machine.state,
         event: event,
-        memory: memory,
+        memory: machine.memory,
         kind: :error,
         reason: e,
         stacktrace: stacktrace
@@ -812,10 +747,10 @@ defmodule Crank.Server.Adapter do
       stacktrace = __STACKTRACE__
 
       emit(:exception, %{
-        module: module,
-        state: state,
+        module: machine.module,
+        state: machine.state,
         event: event,
-        memory: memory,
+        memory: machine.memory,
         kind: kind,
         reason: reason,
         stacktrace: stacktrace
@@ -837,7 +772,7 @@ defmodule Crank.Server.Adapter do
     end
   end
 
-  defp advance_visit(data, new_memory) do
+  defp drop_state_kind_pending(data) do
     pending =
       data.pending
       |> Enum.reject(fn
@@ -846,52 +781,39 @@ defmodule Crank.Server.Adapter do
       end)
       |> Map.new()
 
-    %{data | memory: new_memory, visit_seq: data.visit_seq + 1, pending: pending}
+    %{data | pending: pending}
   end
 
-  defp module_wants(module, state, memory) do
-    if function_exported?(module, :wants, 2) do
-      module.wants(state, memory)
-    else
-      []
-    end
-  end
-
-  defp arm_wants(data, state) do
-    wants = module_wants(data.module, state, data.memory)
-
-    ctx = %{
+  defp effect_ctx(data) do
+    %{
       journal: data.journal,
       id: data.id,
-      visit_seq: data.visit_seq,
+      visit_seq: data.machine.visit_seq,
       delivery: data.delivery,
       clock: data.clock
     }
+  end
 
-    {actions, pending} = Effects.interpret(wants, ctx)
+  defp arm_wants(data) do
+    ctx = effect_ctx(data)
+    {actions, pending} = Effects.interpret(data.machine.wants, ctx)
 
     {actions,
      %{data | pending: Effects.apply_pending(data.pending, actions, pending, data.journal)}}
   end
 
-  defp reading_of(module, state, memory) do
-    if function_exported?(module, :reading, 2) do
-      module.reading(state, memory)
-    else
-      state
-    end
-  end
-
   defp emit_transition(data, from, to, event) do
+    machine = data.machine
+
     emit(:transition, %{
-      module: data.module,
+      module: machine.module,
       from: from,
       to: to,
       old_state: from,
       new_state: to,
       event: event,
-      memory: data.memory,
-      visit_seq: data.visit_seq
+      memory: machine.memory,
+      visit_seq: machine.visit_seq
     })
   end
 
@@ -901,12 +823,5 @@ defmodule Crank.Server.Adapter do
       %{system_time: System.system_time()},
       metadata
     )
-  end
-
-  @spec raise_bad_turn(module(), term(), term()) :: no_return()
-  defp raise_bad_turn(module, state, result) do
-    raise ArgumentError,
-          "#{inspect(module)}.turn/3 in state #{inspect(state)} " <>
-            "returned invalid result: #{inspect(result)}"
   end
 end
