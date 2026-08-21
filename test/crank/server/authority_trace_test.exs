@@ -30,34 +30,47 @@ defmodule Crank.Server.AuthorityTraceTest do
     :ok
   end
 
-  test "Mode A start calls Crank.instantiate/2, not Crank.new/2" do
+  test "Mode A start: one instantiate call/return matching the stored machine" do
     with_session(fn session ->
       {pid, events} =
         traced_start(session, fn -> Crank.Server.start_link(Probe, []) end)
 
       on_exit(fn -> if Process.alive?(pid), do: Crank.Server.stop(pid) end)
 
-      assert instantiate_call?(events, pid)
-      refute new_call?(events)
+      {:ok, returned} =
+        assert_paired(events, pid, {Crank, :instantiate, 2}, fn
+          {Crank, :instantiate, [Probe, _]} -> true
+          _ -> false
+        end)
+
+      assert returned == stored_machine(pid)
+      refute_mfa(events, {Crank, :new, 2})
       Crank.Server.stop(pid)
     end)
   end
 
-  test "Mode A turn calls Crank.turn/2 on the server pid" do
+  test "Mode A turn: one Crank.turn/2 call/return on the server pid" do
     {:ok, pid} = Crank.Server.start_link(Probe, [])
     on_exit(fn -> if Process.alive?(pid), do: Crank.Server.stop(pid) end)
 
     with_session(fn session ->
       Coordinator.exec(fn -> :trace.process(session, pid, true, [:call]) end)
       assert Crank.Server.turn(pid, :go) == :done
-      events = drain_traces(session)
-      assert turn_call?(events, pid, :go)
+      events = flush_pids(session, [pid])
+
+      returned =
+        assert_paired(events, pid, {Crank, :turn, 2}, fn
+          {Crank, :turn, [%Crank{module: Probe}, :go]} -> true
+          _ -> false
+        end)
+
+      assert returned == stored_machine(pid)
     end)
 
     Crank.Server.stop(pid)
   end
 
-  test "Mode B turn calls Crank.turn/2 on a TaskSupervisor worker" do
+  test "Mode B turn: one Crank.turn/2 call/return on a TaskSupervisor child" do
     {:ok, pid} =
       Crank.Server.start_link(Probe, [], resource_limits: [turn_timeout: 1_000])
 
@@ -67,19 +80,26 @@ defmodule Crank.Server.AuthorityTraceTest do
 
     with_session(fn session ->
       Coordinator.exec(fn ->
-        :trace.process(session, sup, true, [:call, :set_on_spawn])
+        :trace.process(session, sup, true, [:call, :set_on_spawn, :procs])
       end)
 
       assert Crank.Server.turn(pid, :go) == :done
-      events = drain_traces(session)
-      assert turn_call_from_other?(events, pid, :go)
-      refute turn_call?(events, pid, :go)
+      {events, worker} = flush_supervisor_child(session, sup, pid)
+
+      returned =
+        assert_paired(events, worker, {Crank, :turn, 2}, fn
+          {Crank, :turn, [%Crank{module: Probe}, :go]} -> true
+          _ -> false
+        end)
+
+      assert returned == stored_machine(pid)
+      assert mfa_call_count(events, pid, {Crank, :turn, 2}) == 0
     end)
 
     Crank.Server.stop(pid)
   end
 
-  test "resume calls Crank.resume/1 on the spawned adapter" do
+  test "resume: one Crank.resume/1 call/return matching the stored machine" do
     snap = Probe |> Crank.new() |> Crank.snapshot()
 
     with_session(fn session ->
@@ -88,9 +108,21 @@ defmodule Crank.Server.AuthorityTraceTest do
 
       on_exit(fn -> if Process.alive?(pid), do: Crank.Server.stop(pid) end)
 
-      assert resume_call?(events, pid)
+      returned =
+        assert_paired(events, pid, {Crank, :resume, 1}, fn
+          {Crank, :resume, [%{module: Probe} | _]} -> true
+          _ -> false
+        end)
+
+      assert returned == stored_machine(pid)
       Crank.Server.stop(pid)
     end)
+  end
+
+  defp stored_machine(pid) do
+    {state, %Crank.Server.Adapter{machine: machine}} = :sys.get_state(pid)
+    assert state == machine.state
+    machine
   end
 
   defp with_session(fun) do
@@ -139,83 +171,144 @@ defmodule Crank.Server.AuthorityTraceTest do
         2_000 -> flunk("server did not start")
       end
 
-    events = drain_traces(session)
+    events = flush_pids(session, [helper, pid])
     {pid, events}
   end
 
-  defp drain_traces(session) do
-    flush_ref = :trace.delivered(session, :all)
-    collect_until_delivered(flush_ref, [])
+  defp flush_pids(session, pids) do
+    refs =
+      Map.new(Enum.uniq(pids), fn pid ->
+        {pid, :trace.delivered(session, pid)}
+      end)
+
+    collect_flushes(refs, MapSet.new(Map.keys(refs)), [])
   end
 
-  defp collect_until_delivered(flush_ref, acc) do
-    receive do
-      {:trace_delivered, :all, ^flush_ref} -> Enum.reverse(acc)
-      {:trace, _, _, _} = msg -> collect_until_delivered(flush_ref, [msg | acc])
-      {:trace, _, _, _, _} = msg -> collect_until_delivered(flush_ref, [msg | acc])
-    after
-      5_000 -> flunk("trace flush did not confirm")
+  defp collect_flushes(refs, pending, acc) do
+    if MapSet.size(pending) == 0 do
+      Enum.reverse(acc)
+    else
+      receive do
+        {:trace_delivered, pid, ref} ->
+          if Map.get(refs, pid) == ref do
+            collect_flushes(refs, MapSet.delete(pending, pid), acc)
+          else
+            collect_flushes(refs, pending, acc)
+          end
+
+        {:trace, _, _, _} = msg ->
+          collect_flushes(refs, pending, [msg | acc])
+
+        {:trace, _, _, _, _} = msg ->
+          collect_flushes(refs, pending, [msg | acc])
+
+        {:trace, _, _, _, _, _} = msg ->
+          collect_flushes(refs, pending, [msg | acc])
+      after
+        5_000 ->
+          flunk("trace flush did not confirm; pending=#{inspect(MapSet.to_list(pending))}")
+      end
     end
+  end
+
+  defp flush_supervisor_child(session, sup, server_pid) do
+    events = flush_pids(session, [sup])
+    workers = spawned_by(events, sup)
+    assert workers != [], "TaskSupervisor did not spawn a traced child"
+
+    child_events =
+      Enum.reduce(workers, events, fn worker, acc ->
+        acc ++ flush_pids(session, [worker])
+      end)
+
+    worker =
+      Enum.find(workers, fn w ->
+        mfa_call_count(child_events, w, {Crank, :turn, 2}) == 1
+      end)
+
+    assert worker, "no TaskSupervisor child called Crank.turn/2"
+    refute worker == server_pid
+    {child_events, worker}
+  end
+
+  defp spawned_by(events, parent) do
+    events
+    |> Enum.flat_map(fn
+      {:trace, ^parent, :spawn, child, _mfa} when is_pid(child) -> [child]
+      {:trace, ^parent, :spawn_link, child, _mfa} when is_pid(child) -> [child]
+      _ -> []
+    end)
+    |> Enum.uniq()
+  end
+
+  defp assert_paired(events, pid, {mod, fun, arity}, call_match) do
+    calls =
+      Enum.filter(events, fn
+        {:trace, ^pid, :call, mfa} -> call_match.(mfa)
+        _ -> false
+      end)
+
+    returns =
+      Enum.flat_map(events, fn
+        {:trace, ^pid, :return_from, {^mod, ^fun, ^arity}, ret} -> [ret]
+        _ -> []
+      end)
+
+    assert length(calls) == 1,
+           "expected 1 #{inspect({mod, fun, arity})} call on #{inspect(pid)}, got #{length(calls)} in #{inspect(events, limit: 20)}"
+
+    assert length(returns) == 1,
+           "expected 1 #{inspect({mod, fun, arity})} return on #{inspect(pid)}, got #{length(returns)}"
+
+    hd(returns)
+  end
+
+  defp refute_mfa(events, {mod, fun, arity}) do
+    assert mfa_call_count(events, :any, {mod, fun, arity}) == 0
+    assert mfa_return_count(events, {mod, fun, arity}) == 0
+  end
+
+  defp mfa_call_count(events, :any, {mod, fun, arity}) do
+    Enum.count(events, fn
+      {:trace, _pid, :call, {^mod, ^fun, args}} when is_list(args) and length(args) == arity ->
+        true
+
+      {:trace, _pid, :call, {^mod, ^fun, ^arity}} ->
+        true
+
+      _ ->
+        false
+    end)
+  end
+
+  defp mfa_call_count(events, pid, {mod, fun, arity}) do
+    Enum.count(events, fn
+      {:trace, ^pid, :call, {^mod, ^fun, args}} when is_list(args) and length(args) == arity ->
+        true
+
+      {:trace, ^pid, :call, {^mod, ^fun, ^arity}} ->
+        true
+
+      _ ->
+        false
+    end)
+  end
+
+  defp mfa_return_count(events, {mod, fun, arity}) do
+    Enum.count(events, fn
+      {:trace, _pid, :return_from, {^mod, ^fun, ^arity}, _} -> true
+      _ -> false
+    end)
   end
 
   defp flush_mailbox_traces do
     receive do
       {:trace, _, _, _} -> flush_mailbox_traces()
       {:trace, _, _, _, _} -> flush_mailbox_traces()
+      {:trace, _, _, _, _, _} -> flush_mailbox_traces()
+      {:trace_delivered, _, _} -> flush_mailbox_traces()
     after
       0 -> :ok
     end
-  end
-
-  defp instantiate_call?(events, server_pid) do
-    Enum.any?(events, fn
-      {:trace, ^server_pid, :call, {Crank, :instantiate, [Probe, _]}} ->
-        true
-
-      {:trace, ^server_pid, :return_from, {Crank, :instantiate, 2}, {:ok, %Crank{module: Probe}}} ->
-        true
-
-      _ ->
-        false
-    end)
-  end
-
-  defp new_call?(events) do
-    Enum.any?(events, fn
-      {:trace, _pid, :call, {Crank, :new, _}} -> true
-      {:trace, _pid, :return_from, {Crank, :new, 2}, _} -> true
-      _ -> false
-    end)
-  end
-
-  defp resume_call?(events, server_pid) do
-    Enum.any?(events, fn
-      {:trace, ^server_pid, :call, {Crank, :resume, [%{module: Probe} | _]}} -> true
-      {:trace, ^server_pid, :return_from, {Crank, :resume, 1}, %Crank{module: Probe}} -> true
-      _ -> false
-    end)
-  end
-
-  defp turn_call?(events, server_pid, event) do
-    Enum.any?(events, fn
-      {:trace, ^server_pid, :call, {Crank, :turn, [%Crank{module: Probe}, ^event]}} -> true
-      {:trace, ^server_pid, :return_from, {Crank, :turn, 2}, %Crank{module: Probe}} -> true
-      _ -> false
-    end)
-  end
-
-  defp turn_call_from_other?(events, server_pid, event) do
-    Enum.any?(events, fn
-      {:trace, pid, :call, {Crank, :turn, [%Crank{module: Probe}, ^event]}}
-      when pid != server_pid ->
-        true
-
-      {:trace, pid, :return_from, {Crank, :turn, 2}, %Crank{module: Probe}}
-      when pid != server_pid ->
-        true
-
-      _ ->
-        false
-    end)
   end
 end
