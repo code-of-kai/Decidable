@@ -111,39 +111,13 @@ defmodule Crank.Recovery.StoreTest do
       assert {:ok, 1, ^snapshot, []} = Store.load(store, :door)
     end
 
-    test "plan/2 drops Server pending from the codec snapshot and enqueues intents" do
+    test "commit drops extra keys including pending from the stored snapshot" do
       store = ETS.new()
-      want = {:after, :shot, 60_000, :fired}
-      id = Journal.effect_id(:door, 1, want)
-
-      pending = %{
-        id => %{id: id, want: want, deadline: 70_000, event: :fired, kind: {:named, :shot}}
-      }
-
-      image =
-        snap(1, state: :later)
-        |> Map.put(:pending, pending)
-        |> Map.put(:noise, :drop_me)
-
-      {snapshot, delta} = Store.plan(image, pending)
-      refute Map.has_key?(snapshot, :pending)
-      refute Map.has_key?(snapshot, :noise)
-      assert snapshot == snap(1, state: :later)
-
-      assert %{enqueue: [intent]} = delta
-      assert intent.id == id
-      assert intent.want == want
-      assert intent.status == :pending
-      assert intent.due_at == 70_000
-
-      assert {:ok, 1} == Store.commit(store, :door, 0, snapshot, delta)
-      assert {:ok, 1, ^snapshot, [^intent]} = Store.load(store, :door)
-    end
-
-    test "plan/2 with empty pending enqueues nothing" do
-      {snapshot, delta} = Store.plan(snap(0), %{})
-      assert snapshot == snap(0)
-      assert delta == %{enqueue: []}
+      dirty = Map.put(snap(0), :pending, %{})
+      assert {:ok, 1} == Store.commit(store, :door, 0, dirty, %{})
+      assert {:ok, 1, stored, []} = Store.load(store, :door)
+      refute Map.has_key?(stored, :pending)
+      assert stored == snap(0)
     end
 
     test "concurrent first commits: exactly one winner, rest conflict" do

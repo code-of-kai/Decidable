@@ -72,54 +72,22 @@ defmodule Crank.Recovery.Store do
 
   def commit(%mod{} = store, id, expected, snapshot, delta)
       when is_integer(expected) and expected >= 0 and is_map(delta) do
-    _ = required_snapshot!(snapshot)
+    snapshot = snapshot!(snapshot)
     mod.commit(store, id, expected, snapshot, delta)
   end
 
   @doc """
-  Builds a codec snapshot plus an enqueue-only delta from a machine image
-  and shell pending. Extra keys (including `pending` from
-  `Crank.Server.snapshot/1`) are dropped. Does not commit. Live `turn/2`
-  does not call this.
+  Accepts a codec snapshot (`module, state, memory, visit_seq, engine`).
+  Extra keys are not kept. Raises `ArgumentError` when required fields are
+  missing. Does not inspect pending.
   """
-  @spec plan(map(), map()) :: {snapshot(), delta()}
-  def plan(image, pending) when is_map(image) and is_map(pending) do
-    snapshot =
-      required_snapshot!(%{
-        module: image.module,
-        state: image.state,
-        memory: image.memory,
-        visit_seq: image.visit_seq,
-        engine: image.engine
-      })
-
-    enqueue =
-      Enum.flat_map(pending, fn
-        {_id, %{id: id, want: want} = entry} ->
-          [
-            %{
-              id: id,
-              want: want,
-              status: :pending,
-              due_at: Map.get(entry, :deadline)
-            }
-          ]
-
-        _ ->
-          []
-      end)
-
-    {snapshot, %{enqueue: enqueue}}
+  @spec snapshot!(map()) :: snapshot()
+  def snapshot!(%{module: _, state: _, memory: _, visit_seq: visit, engine: _} = snapshot)
+      when is_integer(visit) and visit >= 0 do
+    Map.take(snapshot, [:module, :state, :memory, :visit_seq, :engine])
   end
 
-  defp required_snapshot!(
-         %{module: _, state: _, memory: _, visit_seq: visit, engine: _} = snapshot
-       )
-       when is_integer(visit) and visit >= 0 do
-    snapshot
-  end
-
-  defp required_snapshot!(other) do
+  def snapshot!(other) do
     raise ArgumentError,
           "Recovery.Store snapshot requires module, state, memory, visit_seq (>= 0), and engine, got: #{inspect(other)}"
   end
