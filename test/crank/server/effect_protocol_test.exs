@@ -280,6 +280,18 @@ defmodule Crank.Server.EffectProtocolTest do
       refute Map.has_key?(plan, :dispatch)
     end
 
+    test "AMO recovery step is id-only; no want or intent payload" do
+      first = amo(0, {:send, :mailbox, :held})
+      {_store, row} = persist([first])
+      actions = EffectProtocol.recovery_actions(row, 0)
+      assert_immediate_step(actions, {:claim_amo, first.id})
+      assert actions.step === {:claim_amo, first.id}
+      refute match?({:claim_amo, %{want: _}}, actions.step)
+      refute match?({:claim_amo, %{id: _, want: _, due_at: _, delivery: _}}, actions.step)
+      plan = EffectProtocol.plan_claim_amo(row, first.id)
+      assert plan.execute === first
+    end
+
     test "two writers at the same version: one CAS wins, loser conflicts" do
       first = amo(0, {:send, :mailbox, :y})
       {store, row} = persist([first])
@@ -383,7 +395,10 @@ defmodule Crank.Server.EffectProtocolTest do
       telem = alo(0, {:telemetry, [:door, :off], %{count: 1}, %{}})
       {store, row} = persist([amo_send, alo_send, telem], engine: {:off, :planned})
 
-      assert_immediate_step(EffectProtocol.recovery_actions(row, 1_000), {:claim_amo, amo_send})
+      assert_immediate_step(
+        EffectProtocol.recovery_actions(row, 1_000),
+        {:claim_amo, amo_send.id}
+      )
 
       after_amo = apply_plan!(store, EffectProtocol.plan_claim_amo(row, amo_send.id))
 
@@ -482,7 +497,10 @@ defmodule Crank.Server.EffectProtocolTest do
       after_first = apply_plan!(store, EffectProtocol.plan_complete_alo(row, first.id))
       {_id, 2, _, _} = after_first
 
-      assert_immediate_step(EffectProtocol.recovery_actions(after_first, 0), {:claim_amo, second})
+      assert_immediate_step(
+        EffectProtocol.recovery_actions(after_first, 0),
+        {:claim_amo, second.id}
+      )
 
       claimed = EffectProtocol.plan_claim_amo(after_first, second.id)
       assert claimed.execute === second

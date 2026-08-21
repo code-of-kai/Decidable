@@ -20,10 +20,11 @@ defmodule Crank.Server.EffectProtocol do
   not call `Clock`, does not mint from `wants`, and does not return
   `after_commit`. Entry success does not unlock AMO.
 
-  Recovery returns one earliest-immediate step. Immediate steps carry
-  the full stored intent (`{:claim_amo, intent}` / `{:dispatch_alo, intent}`),
-  not only its id. After that claim or complete CAS, the caller loads
-  again and recomputes. Deferred timer / `{:next, _}` scheduling is
+  Recovery returns one earliest-immediate step. AMO recovery is
+  `{:claim_amo, id}` only: the executable want is `plan_claim_amo/2`'s
+  `execute`, legal after that proposal commits. ALO recovery is
+  `{:dispatch_alo, intent}` because ALO executes before completion CAS.
+  After that claim or complete CAS, the caller loads again and recomputes. Deferred timer / `{:next, _}` scheduling is
   exposed only when no immediate remains and `engine: :running`.
   `Store.load/2` already rejects timer / `:next` on `engine: {:off, _}`.
   Handing such a corrupt row in anyway is not a protocol path: this
@@ -72,7 +73,7 @@ defmodule Crank.Server.EffectProtocol do
   @type deferred_step :: {:rearm_timer, deferred_fields()} | {:queue_next, deferred_fields()}
 
   @type recovery ::
-          %{step: {:claim_amo, intent()}}
+          %{step: {:claim_amo, term()}}
           | %{step: {:dispatch_alo, intent()}}
           | %{step: :deferred, actions: [deferred_step()]}
           | %{step: :done}
@@ -122,7 +123,7 @@ defmodule Crank.Server.EffectProtocol do
   `{:after, _}` and `{:next, _}` rows, then take that one intent (`===`).
   Later immediates wait until the caller commits and recomputes.
 
-    * AMO immediate: `%{step: {:claim_amo, intent}}` (no deferred)
+    * AMO immediate: `%{step: {:claim_amo, id}}` (no want; execute is on the claim plan)
     * ALO immediate: `%{step: {:dispatch_alo, intent}}` (no deferred)
     * no immediate, `engine: :running`: `%{step: :deferred, actions: [...]}`
     * no immediate, `engine: {:off, _}`, empty pending: `%{step: :done}`
@@ -192,7 +193,7 @@ defmodule Crank.Server.EffectProtocol do
     end
   end
 
-  defp immediate_step(%{delivery: :at_most_once} = intent), do: {:claim_amo, intent}
+  defp immediate_step(%{delivery: :at_most_once, id: id}), do: {:claim_amo, id}
   defp immediate_step(%{delivery: :at_least_once} = intent), do: {:dispatch_alo, intent}
 
   defp immediate_step(intent) do
