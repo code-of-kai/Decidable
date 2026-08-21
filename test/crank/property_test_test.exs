@@ -151,13 +151,9 @@ defmodule Crank.PropertyTestTest do
           min_length: 1,
           max_length: 20
         )
+        |> StreamData.filter(&(:tick in &1))
 
-      shrunk =
-        ExUnitProperties.pick(
-          StreamData.bind(gen, fn events ->
-            if :tick in events, do: StreamData.constant(events), else: gen
-          end)
-        )
+      shrunk = ExUnitProperties.pick(gen)
 
       # Sanity check: the sample for snapshot purposes should *contain* :tick.
       # The actual shrinking of failure inputs is exercised below via a
