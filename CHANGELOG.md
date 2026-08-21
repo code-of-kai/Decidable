@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Resume emits one timer action per effect id.** `Effects.plan_resume/3` merges restored pending with current wants, keeps the restored deadline on the same id (anonymous and named), re-arms undeclared restored timers, and does not concatenate a fresh full-duration `arm_wants` action. Same name with a new id still replaces. No journal still uses the snapshot deadline.
 - **`Crank.Server.snapshot/1` includes `pending`.** Named timeouts that outlive the arming state's `wants/2` re-arm on `resume/2` from that map. `Crank.snapshot/1` stays domain-only.
 - **`Clock.unix_ms/1` loads the impl before `function_exported?/3`.** Without that, an unloaded `Clock.Native` looks like a monotonic-only clock and the first persisted deadline is monotonic milliseconds (on this VM, `abs(unix-now)` was `2363786538243`). Journal optional deadline callbacks use the same load-then-export check.
 

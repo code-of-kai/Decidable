@@ -88,20 +88,42 @@ defmodule Crank.Server.Effects do
 
   @doc """
   Drops named-timeout entries that `actions` cancel (and tombstones them
-  in the journal), then merges `new`. Re-arming the same name replaces
-  the previous pending row; gen_statem replaces the timer by name the
-  same way.
+  in the journal), then merges `new`. Same effect id keeps the old
+  deadline. Same name with a new id replaces the prior named row;
+  gen_statem replaces the timer by name the same way.
   """
   @spec apply_pending(pending(), [term()], pending(), Journal.t() | nil) :: pending()
   def apply_pending(old, actions, new, journal \\ nil) do
     old
     |> drop_cancels(actions, journal)
-    |> merge_named(new)
     |> merge_keep_deadline(new)
+    |> drop_replaced_named(new, journal)
   end
 
-  # Same effect id on resume: current wants re-declares the timer. Keep the
-  # restored deadline so remaining time is not reset to the original duration.
+  @doc """
+  Resume planning: merge restored pending with current wants, then emit
+  exactly one delivery action per remaining effect id.
+
+  Same-id redeclaration keeps the restored deadline. Timer and internal
+  actions from `interpret/2` are not kept, so they cannot double-arm.
+  Cancel actions from current wants are kept.
+  """
+  @spec plan_resume(pending(), [Crank.want()], ctx()) :: {[term()], pending()}
+  def plan_resume(restored, wants, ctx) when is_map(restored) and is_list(wants) do
+    {want_actions, declared} = interpret(wants, ctx)
+    pending = apply_pending(restored, want_actions, declared, ctx.journal)
+
+    cancels =
+      Enum.filter(want_actions, fn
+        {{:timeout, _}, :cancel} -> true
+        _ -> false
+      end)
+
+    {cancels ++ rearm(pending, ctx), pending}
+  end
+
+  # Same effect id: current wants re-declares the timer. Keep the restored
+  # deadline so remaining time is not reset to the original duration.
   defp merge_keep_deadline(old, new) do
     Map.merge(old, new, fn _id, old_e, new_e ->
       case old_e do
@@ -109,6 +131,36 @@ defmodule Crank.Server.Effects do
         _ -> new_e
       end
     end)
+  end
+
+  # Same name, new effect id: replace. Same name, same id: keep (already
+  # merged). Named rows not in `new` stay so restored undeclared timers
+  # still re-arm.
+  defp drop_replaced_named(merged, new, journal) do
+    replacements =
+      for {_id, %{kind: {:named, name}, id: id}} <- new, into: %{} do
+        {name, id}
+      end
+
+    {dropped, kept} =
+      Enum.split_with(merged, fn
+        {_id, %{kind: {:named, name}, id: id}} ->
+          case replacements do
+            %{^name => ^id} -> false
+            %{^name => _other} -> true
+            _ -> false
+          end
+
+        _ ->
+          false
+      end)
+
+    Enum.each(dropped, fn {id, _entry} ->
+      Journal.record_fired(journal, id)
+      Journal.delete_deadline(journal, id)
+    end)
+
+    Map.new(kept)
   end
 
   defp drop_cancels(pending, actions, journal) do
@@ -155,22 +207,6 @@ defmodule Crank.Server.Effects do
       _ ->
         []
     end)
-  end
-
-  defp merge_named(old, new) do
-    names =
-      MapSet.new(
-        for {_id, %{kind: {:named, name}}} <- new do
-          name
-        end
-      )
-
-    old
-    |> Enum.reject(fn
-      {_id, %{kind: {:named, name}}} -> MapSet.member?(names, name)
-      _ -> false
-    end)
-    |> Map.new()
   end
 
   defp interpret_one({:send, dest, msg} = want, ctx) do

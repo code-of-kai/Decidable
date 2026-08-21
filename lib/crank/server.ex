@@ -33,9 +33,10 @@ defmodule Crank.Server do
 
   ## Journal, delivery, and `resume/2`
 
-  Without a journal, `resume/2` re-fires the resumed state's `c:Crank.wants/2`
-  (historical at-least-once: timers re-arm for the full duration; sends
-  re-deliver). Recipients of those sends must be idempotent, or the effect
+  Without a journal, `resume/2` still re-arms timers from snapshot `pending`
+  deadlines (`max(deadline - now, 0)`), including timers current wants
+  re-declare. Sends in the resumed state's `c:Crank.wants/2` still
+  re-deliver. Recipients of those sends must be idempotent, or the effect
   belongs in a saga with durable delivery state.
 
   Pass `journal:` (a `Crank.Journal` impl, typically `Crank.Journal.ETS`) and
@@ -373,9 +374,9 @@ defmodule Crank.Server.Adapter do
         clock: data.clock
       }
 
-      rearm = Effects.rearm(pending, ctx)
-      {want_actions, data} = arm_wants(data, state)
-      {:ok, state, data, rearm ++ want_actions}
+      wants = module_wants(module, state, memory)
+      {actions, pending} = Effects.plan_resume(pending, wants, ctx)
+      {:ok, state, %{data | pending: pending}, actions}
     else
       {:stop, {:bad_module, module}}
     end
@@ -848,13 +849,16 @@ defmodule Crank.Server.Adapter do
     %{data | memory: new_memory, visit_seq: data.visit_seq + 1, pending: pending}
   end
 
+  defp module_wants(module, state, memory) do
+    if function_exported?(module, :wants, 2) do
+      module.wants(state, memory)
+    else
+      []
+    end
+  end
+
   defp arm_wants(data, state) do
-    wants =
-      if function_exported?(data.module, :wants, 2) do
-        data.module.wants(state, data.memory)
-      else
-        []
-      end
+    wants = module_wants(data.module, state, data.memory)
 
     ctx = %{
       journal: data.journal,

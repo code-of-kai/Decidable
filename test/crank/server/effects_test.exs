@@ -5,6 +5,12 @@ defmodule Crank.Server.EffectsTest do
   alias Crank.Journal.ETS
   alias Crank.Server.Effects
 
+  defmodule Fixed do
+    @moduledoc false
+    def unix_ms(n), do: n
+    def monotonic(n), do: n
+  end
+
   defp ctx(opts \\ []) do
     %{
       journal: Keyword.get(opts, :journal),
@@ -62,6 +68,17 @@ defmodule Crank.Server.EffectsTest do
       refute Map.has_key?(merged, first_id)
     end
 
+    test "same name and same id keeps the restored deadline" do
+      want = {:after, :t, 60_000, :a}
+      id = Journal.effect_id(:m, 1, want)
+      clock = {Fixed, 55_000}
+      old = %{id => %{id: id, want: want, deadline: 60_000, event: :a, kind: {:named, :t}}}
+      {_a, declared} = Effects.interpret([want], ctx(visit_seq: 1, clock: clock))
+      merged = Effects.apply_pending(old, [], declared)
+
+      assert merged[id].deadline == 60_000
+    end
+
     test "cancel drops a named pending row, records fired, and deletes deadline" do
       journal = ETS.new()
       want = {:after, :t, 1_000, :a}
@@ -76,6 +93,100 @@ defmodule Crank.Server.EffectsTest do
       assert [{{:timeout, :t}, :cancel}] == actions
       assert Journal.fired?(journal, id)
       assert :error == Journal.get_deadline(journal, id)
+    end
+  end
+
+  describe "plan_resume/3" do
+    test "same anonymous id emits one remaining-duration action and keeps the deadline" do
+      want = {:after, 60_000, :timeout}
+      id = Journal.effect_id(:m, 1, want)
+
+      restored = %{
+        id => %{id: id, want: want, deadline: 60_000, event: :timeout, kind: :state}
+      }
+
+      {actions, pending} =
+        Effects.plan_resume(restored, [want], ctx(visit_seq: 1, clock: {Fixed, 55_000}))
+
+      assert pending[id].deadline == 60_000
+      assert map_size(pending) == 1
+      assert [{:state_timeout, 5_000, {:crank_effect, ^id, :timeout}}] = actions
+    end
+
+    test "same named id emits one remaining-duration action and keeps the deadline" do
+      want = {:after, :shot, 60_000, :fired}
+      id = Journal.effect_id(:m, 1, want)
+
+      restored = %{
+        id => %{id: id, want: want, deadline: 60_000, event: :fired, kind: {:named, :shot}}
+      }
+
+      {actions, pending} =
+        Effects.plan_resume(restored, [want], ctx(visit_seq: 1, clock: {Fixed, 55_000}))
+
+      assert pending[id].deadline == 60_000
+      assert [{{:timeout, :shot}, 5_000, {:crank_effect, ^id, :fired}}] = actions
+    end
+
+    test "same name with a new effect id replaces the prior named timer" do
+      old_want = {:after, :t, 60_000, :a}
+      new_want = {:after, :t, 10_000, :b}
+      old_id = Journal.effect_id(:m, 1, old_want)
+      new_id = Journal.effect_id(:m, 2, new_want)
+
+      restored = %{
+        old_id => %{id: old_id, want: old_want, deadline: 60_000, event: :a, kind: {:named, :t}}
+      }
+
+      {actions, pending} =
+        Effects.plan_resume(restored, [new_want], ctx(visit_seq: 2, clock: {Fixed, 0}))
+
+      assert Map.has_key?(pending, new_id)
+      refute Map.has_key?(pending, old_id)
+      assert [{{:timeout, :t}, 10_000, {:crank_effect, ^new_id, :b}}] = actions
+    end
+
+    test "restored pending not in current wants still re-arms" do
+      want = {:after, 60_000, :timeout}
+      id = Journal.effect_id(:m, 1, want)
+
+      restored = %{
+        id => %{id: id, want: want, deadline: 60_000, event: :timeout, kind: :state}
+      }
+
+      {actions, pending} =
+        Effects.plan_resume(restored, [], ctx(visit_seq: 1, clock: {Fixed, 55_000}))
+
+      assert pending[id].deadline == 60_000
+      assert [{:state_timeout, 5_000, {:crank_effect, ^id, :timeout}}] = actions
+    end
+
+    test "no journal uses the restored deadline, not a fresh full duration" do
+      want = {:after, 60_000, :timeout}
+      id = Journal.effect_id(:m, 1, want)
+
+      restored = %{
+        id => %{id: id, want: want, deadline: 60_000, event: :timeout, kind: :state}
+      }
+
+      {actions, pending} =
+        Effects.plan_resume(
+          restored,
+          [want],
+          ctx(journal: nil, visit_seq: 1, clock: {Fixed, 55_000})
+        )
+
+      assert pending[id].deadline == 60_000
+
+      timeout_actions =
+        Enum.filter(actions, fn
+          {:state_timeout, _, _} -> true
+          {{:timeout, _}, _, _} -> true
+          _ -> false
+        end)
+
+      assert length(timeout_actions) == 1
+      assert {:state_timeout, 5_000, _} = hd(timeout_actions)
     end
   end
 end
