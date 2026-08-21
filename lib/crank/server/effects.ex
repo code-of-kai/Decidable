@@ -97,7 +97,18 @@ defmodule Crank.Server.Effects do
     old
     |> drop_cancels(actions, journal)
     |> merge_named(new)
-    |> Map.merge(new)
+    |> merge_keep_deadline(new)
+  end
+
+  # Same effect id on resume: current wants re-declares the timer. Keep the
+  # restored deadline so remaining time is not reset to the original duration.
+  defp merge_keep_deadline(old, new) do
+    Map.merge(old, new, fn _id, old_e, new_e ->
+      case old_e do
+        %{deadline: deadline} -> Map.put(new_e, :deadline, deadline)
+        _ -> new_e
+      end
+    end)
   end
 
   defp drop_cancels(pending, actions, journal) do

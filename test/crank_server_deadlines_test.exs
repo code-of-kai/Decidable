@@ -61,6 +61,60 @@ defmodule Crank.ServerDeadlinesTest do
     Crank.Server.stop(pid2)
   end
 
+  test "resume plus current wants does not duplicate or reset the same timer", %{
+    clock: clock,
+    journal: journal
+  } do
+    {:ok, pid} =
+      Crank.Server.start_link(Timed, [],
+        journal: journal,
+        id: :timed,
+        clock: clock
+      )
+
+    Crank.Server.turn(pid, :arm)
+    Manual.advance(clock, 55_000)
+    snap = Crank.Server.snapshot(pid)
+    assert map_size(snap.pending) == 1
+    [{id, %{deadline: deadline}}] = Map.to_list(snap.pending)
+    Crank.Server.stop(pid)
+
+    {:ok, pid2} =
+      Crank.Server.resume(snap, journal: journal, id: :timed, clock: clock)
+
+    snap2 = Crank.Server.snapshot(pid2)
+    assert map_size(snap2.pending) == 1
+    assert Map.keys(snap2.pending) == [id]
+    assert snap2.pending[id].deadline == deadline
+    Crank.Server.stop(pid2)
+
+    {:ok, pid3} =
+      Crank.Server.resume(snap2, journal: journal, id: :timed, clock: clock)
+
+    snap3 = Crank.Server.snapshot(pid3)
+    assert map_size(snap3.pending) == 1
+    assert Map.keys(snap3.pending) == [id]
+    assert snap3.pending[id].deadline == deadline
+    Crank.Server.stop(pid3)
+  end
+
+  test "resume without journal keeps restored deadline when wants re-declares the timer", %{
+    clock: clock
+  } do
+    {:ok, pid} = Crank.Server.start_link(Timed, [], id: :timed, clock: clock)
+    Crank.Server.turn(pid, :arm)
+    Manual.advance(clock, 55_000)
+    snap = Crank.Server.snapshot(pid)
+    [{id, %{deadline: deadline}}] = Map.to_list(snap.pending)
+    Crank.Server.stop(pid)
+
+    {:ok, pid2} = Crank.Server.resume(snap, id: :timed, clock: clock)
+    snap2 = Crank.Server.snapshot(pid2)
+    assert map_size(snap2.pending) == 1
+    assert snap2.pending[id].deadline == deadline
+    Crank.Server.stop(pid2)
+  end
+
   test "restore after the deadline passed delivers the event immediately and once", %{
     clock: clock,
     journal: journal
