@@ -174,6 +174,29 @@ defmodule Crank.Recovery.StoreTest do
       assert {:ok, 1, ^b, []} = Store.load(store, :b)
     end
 
+    test "complete uses === so id 1 does not drop 1.0" do
+      store = ETS.new()
+      one = %{id: 1, want: {:send, :x, :y}, due_at: nil}
+      one_dot = %{id: 1.0, want: {:send, :z, :y}, due_at: nil}
+
+      assert {:ok, 1} ==
+               Store.commit(store, :door, 0, snap(0), %{enqueue: [one, one_dot]})
+
+      assert {:ok, 2} == Store.commit(store, :door, 1, snap(0), %{complete: [1]})
+      assert {:ok, 2, _, [^one_dot]} = Store.load(store, :door)
+    end
+
+    test "machine ids 1 and 1.0 are isolated on one table" do
+      store = ETS.new()
+      a = snap(0, memory: %{k: :a})
+      b = snap(0, memory: %{k: :b})
+
+      assert {:ok, 1} == Store.commit(store, 1, 0, a, %{})
+      assert {:ok, 1} == Store.commit(store, 1.0, 0, b, %{})
+      assert {:ok, 1, ^a, []} = Store.load(store, 1)
+      assert {:ok, 1, ^b, []} = Store.load(store, 1.0)
+    end
+
     test "enqueue preserves declaration order, not id order" do
       store = ETS.new()
       first = intent(1, {:send, :a, 1}, id: {:z, 2})

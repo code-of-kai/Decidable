@@ -223,7 +223,7 @@ defmodule Crank.Recovery.Store do
 
   defp drop_one(id, {:ok, {acc, live}}) do
     if MapSet.member?(live, id) do
-      kept = Enum.reject(acc, &(&1.id == id))
+      kept = Enum.reject(acc, &(&1.id === id))
       {:cont, {:ok, {kept, MapSet.delete(live, id)}}}
     else
       {:halt, {:error, {:unknown, id}}}
