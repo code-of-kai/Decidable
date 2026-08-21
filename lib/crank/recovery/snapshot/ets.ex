@@ -1,11 +1,12 @@
-defmodule Crank.Snapshot.ETS do
+defmodule Crank.Recovery.Snapshot.ETS do
   @moduledoc """
   In-memory store for dumped `Crank.Snapshot` terms.
 
   Holds `{machine_id, {version, term}}`. The table is `:public` and owned by
-  whoever called `new/1`, so it survives `Crank.Server` crashes. Not a
-  serialization format — pair it with `Crank.Snapshot.Plain` (or your own
-  impl) for dump/load.
+  whoever called `new/1`, so it survives `Crank.Server` crashes. This is a
+  Recovery bag of dumped terms, not a dump format and not
+  `Crank.Recovery.Store` (CAS of snapshot plus effect delta). Pair it with
+  `Crank.Snapshot.Plain` (or your own impl) for dump/load.
   """
 
   defstruct [:table]

@@ -3,7 +3,7 @@ defmodule Crank.SnapshotTest do
 
   alias Crank.Examples.Door
   alias Crank.Snapshot
-  alias Crank.Snapshot.ETS
+  alias Crank.Recovery.Snapshot.ETS
 
   describe "Plain dump/load round trip" do
     test "dump then load reproduces a machine that satisfies the wants invariant" do

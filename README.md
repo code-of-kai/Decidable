@@ -246,7 +246,7 @@ machine = Crank.replay(MyApp.VendingMachine, events)
 
 Snapshots are plain maps, portable across serialization boundaries. Pure `resume/1` populates the `wants` cache per the invariant but executes nothing. `Crank.replay/3` is the blessed event-sourcing fold: the same as `Enum.reduce(events, machine, &Crank.turn/2)`, named so recovery code does not invent it.
 
-`Crank.Snapshot` versions that map (`dump` / `load` / `migrate`) so a machine saved under version 1 loads under version 3 by folding migrations, the same idea as `:gen_statem`'s `code_change` and Ecto migrations. `Crank.Snapshot.Plain` ships as the default format; `Crank.Snapshot.ETS` is the in-memory store for tests. The library does not choose a durable engine.
+`Crank.Snapshot` versions that map (`dump` / `load` / `migrate`) so a machine saved under version 1 loads under version 3 by folding migrations, the same idea as `:gen_statem`'s `code_change` and Ecto migrations. `Crank.Snapshot.Plain` ships as the default format; `Crank.Recovery.Snapshot.ETS` is the in-memory store for dumped terms. The library does not choose a durable engine.
 
 `Crank.Server.resume/2` re-executes wants. Pass a `Crank.Journal` (ETS ships as the reference implementation) and a stable `id:` so already-fired visits are suppressed and a later re-entry of the same state still fires. Default delivery is at-least-once (fire then record); `delivery: :at_most_once` records first. Timeouts convert to unix-ms deadlines on first interpretation and re-arm remaining time on resume, so a refund window does not stretch across a crash.
 

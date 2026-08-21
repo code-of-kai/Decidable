@@ -83,8 +83,8 @@ migrations: a machine saved under version 1 loads under version 3 by
 folding `migrate/2`. `Crank.Snapshot.Plain` is the default dump (version 3
 includes `engine`; version 2 migrates by filling `:running`; version 1
 fills `visit_seq: 0` then engine).
-`Crank.Snapshot.ETS` stores dumped terms for tests. The library does not
-choose a durable engine.
+`Crank.Recovery.Snapshot.ETS` stores dumped terms for tests. The library
+does not choose a durable engine.
 
 `Crank.replay/3` is the blessed event-sourcing fold:
 
