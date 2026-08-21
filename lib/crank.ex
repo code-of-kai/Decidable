@@ -53,7 +53,7 @@ defmodule Crank do
   # Behaviour callbacks
   # ──────────────────────────────────────────────────────────────────────────
 
-  @doc "Starts the machine. Called once by `new/2`. Returns the initial state and memory."
+  @doc "Starts the machine. Called once by `instantiate/2` / `new/2`. Returns the initial state and memory."
   @callback start(args :: term()) ::
               {:ok, state :: term(), memory :: term()}
               | {:stop, reason :: term()}
@@ -195,46 +195,58 @@ defmodule Crank do
   # ──────────────────────────────────────────────────────────────────────────
 
   @typedoc """
-  Result of building a `%Crank{}` from `c:start/1` without raising.
+  Why `instantiate/2` could not build a machine. Callback raise, throw, and
+  exit from `start/1` or initial `wants/2` are not classified here; they
+  propagate as the callback raised them.
+  """
+  @type instantiate_error ::
+          {:module_unavailable, module(), term()}
+          | {:missing_callback, module(), atom(), arity()}
+          | {:invalid_start_result, term()}
 
-  Callback exceptions from `start/1` or `wants/2` are not classified here;
-  they propagate as the callback raised them.
+  @typedoc """
+  Result of building a `%Crank{}` from `c:start/1` without raising on ordinary
+  start outcomes.
   """
   @type instantiate_result ::
           {:ok, t()}
           | {:stop, term()}
-          | {:error, {:invalid_start, term()}}
-          | {:error, {:missing_turn, module()}}
+          | {:error, instantiate_error()}
 
   @doc """
-  Builds a `%Crank{}` from `c:start/1`. Typed outcome for process shells.
+  Builds a `%Crank{}` from `c:start/1`.
 
-  `new/2` is the raising form. Raised errors from `start/1` or `wants/2`
-  are not wrapped.
+  Returns `{:ok, machine}` on success, `{:stop, reason}` when `start/1`
+  returns that tuple, or `{:error, reason}` when the module cannot be used
+  as a machine. Raised, thrown, or exited callbacks from `start/1` or
+  initial `wants/2` are not wrapped.
+
+  `new/2` is the raising form of the same constructor. `Crank.Server`
+  uses this function on start.
   """
   @spec instantiate(module(), term()) :: instantiate_result()
   def instantiate(module, args \\ []) do
-    Code.ensure_loaded(module)
+    case classify_module(module) do
+      :ok ->
+        case module.start(args) do
+          {:ok, state, memory} ->
+            {:ok,
+             %__MODULE__{
+               module: module,
+               state: state,
+               memory: memory,
+               wants: wants_for(module, state, memory)
+             }}
 
-    if function_exported?(module, :turn, 3) do
-      case module.start(args) do
-        {:ok, state, memory} ->
-          {:ok,
-           %__MODULE__{
-             module: module,
-             state: state,
-             memory: memory,
-             wants: wants_for(module, state, memory)
-           }}
+          {:stop, reason} ->
+            {:stop, reason}
 
-        {:stop, reason} ->
-          {:stop, reason}
+          other ->
+            {:error, {:invalid_start_result, other}}
+        end
 
-        other ->
-          {:error, {:invalid_start, other}}
-      end
-    else
-      {:error, {:missing_turn, module}}
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -254,13 +266,17 @@ defmodule Crank do
         raise ArgumentError,
               "#{inspect(module)}.start/1 returned {:stop, #{inspect(reason)}}"
 
-      {:error, {:invalid_start, other}} ->
+      {:error, {:invalid_start_result, other}} ->
         raise ArgumentError,
               "#{inspect(module)}.start/1 returned invalid result: #{inspect(other)}"
 
-      {:error, {:missing_turn, ^module}} ->
+      {:error, {:missing_callback, ^module, function, arity}} ->
         raise ArgumentError,
-              "#{inspect(module)} does not implement the Crank behaviour (missing turn/3)"
+              "#{inspect(module)} does not implement the Crank behaviour (missing #{function}/#{arity})"
+
+      {:error, {:module_unavailable, ^module, reason}} ->
+        raise ArgumentError,
+              "#{inspect(module)} cannot be loaded (#{inspect(reason)})"
     end
   end
 
@@ -507,14 +523,37 @@ defmodule Crank do
       else: []
   end
 
-  defp validate_module!(module) do
-    Code.ensure_loaded(module)
+  defp classify_module(module) when is_atom(module) do
+    case Code.ensure_loaded(module) do
+      {:module, ^module} ->
+        cond do
+          not function_exported?(module, :turn, 3) ->
+            {:error, {:missing_callback, module, :turn, 3}}
 
-    unless function_exported?(module, :turn, 3) do
-      raise ArgumentError,
-            "#{inspect(module)} does not implement the Crank behaviour (missing turn/3)"
+          not function_exported?(module, :start, 1) ->
+            {:error, {:missing_callback, module, :start, 1}}
+
+          true ->
+            :ok
+        end
+
+      {:error, reason} ->
+        {:error, {:module_unavailable, module, reason}}
     end
+  end
 
-    :ok
+  defp validate_module!(module) do
+    case classify_module(module) do
+      :ok ->
+        :ok
+
+      {:error, {:module_unavailable, module, reason}} ->
+        raise ArgumentError,
+              "#{inspect(module)} cannot be loaded (#{inspect(reason)})"
+
+      {:error, {:missing_callback, module, function, arity}} ->
+        raise ArgumentError,
+              "#{inspect(module)} does not implement the Crank behaviour (missing #{function}/#{arity})"
+    end
   end
 end

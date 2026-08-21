@@ -27,9 +27,12 @@ defmodule Crank.Server do
     historical keys; `old_state`/`new_state` are the same values. Pure-mode
     `Crank.turn/2` emits nothing: this channel is the adapter's observation
     of edges, not part of the machine's semantics.
-  - `[:crank, :exception]` — when `c:Crank.turn/3` raises, throws, or exits;
-    `%{module, state, event, memory, kind, reason, stacktrace}`. Emitted before
-    the exception is re-raised and the process terminates.
+  - `[:crank, :exception]` — when `Crank.turn/2` fails as an aggregate
+    (user `turn/3` or `wants/2` inside that call). Metadata is the **source**
+    machine (pre-turn) `%{module, state, event, memory, kind, reason,
+    stacktrace}`. Emitted before the error is re-raised and the process
+    terminates. A `reading/2` raise is outside this wrapper and does not
+    emit this event.
 
   ## Journal, delivery, and `resume/2`
 
@@ -325,49 +328,50 @@ defmodule Crank.Server.Adapter do
       {:stop, reason} ->
         {:stop, reason}
 
-      {:error, {:invalid_start, other}} ->
+      {:error, {:invalid_start_result, other}} ->
         {:stop, {:bad_start_result, other}}
 
-      {:error, {:missing_turn, module}} ->
+      {:error, {:missing_callback, module, _function, _arity}} ->
         {:stop, {:bad_module, module}}
+
+      {:error, {:module_unavailable, module, reason}} ->
+        {:stop, {:module_unavailable, module, reason}}
     end
   end
 
   # Backwards-compatible 3-element shape (no extras).
   def init({:start, module, args}), do: init({:start, module, args, %{}})
 
-  def init({:resume, %{module: module, state: state, memory: memory} = snapshot, extras}) do
+  def init({:resume, %{module: module} = snapshot, extras}) do
     extras = normalize_extras(extras, module)
     apply_mode_a_heap_cap!(extras.resource_limits)
-    Code.ensure_loaded(module)
+    machine = Crank.resume(snapshot)
 
-    if function_exported?(module, :turn, 3) do
-      machine = Crank.resume(snapshot)
+    case machine.engine do
+      {:off, reason} ->
+        {:stop, {:already_off, reason}}
 
-      case machine.engine do
-        {:off, reason} ->
-          {:stop, {:already_off, reason}}
+      :running ->
+        emit(:resume, %{
+          module: machine.module,
+          state: machine.state,
+          memory: machine.memory
+        })
 
-        :running ->
-          emit(:resume, %{module: module, state: state, memory: memory})
+        pending = restore_pending(snapshot)
 
-          pending = restore_pending(snapshot)
+        data = %__MODULE__{
+          machine: machine,
+          resource_limits: extras.resource_limits,
+          journal: extras.journal,
+          id: extras.id,
+          delivery: extras.delivery,
+          clock: extras.clock,
+          pending: pending
+        }
 
-          data = %__MODULE__{
-            machine: machine,
-            resource_limits: extras.resource_limits,
-            journal: extras.journal,
-            id: extras.id,
-            delivery: extras.delivery,
-            clock: extras.clock,
-            pending: pending
-          }
-
-          {actions, pending} = Effects.plan_resume(pending, machine.wants, effect_ctx(data))
-          {:ok, machine.state, %{data | pending: pending}, actions}
-      end
-    else
-      {:stop, {:bad_module, module}}
+        {actions, pending} = Effects.plan_resume(pending, machine.wants, effect_ctx(data))
+        {:ok, machine.state, %{data | pending: pending}, actions}
     end
   end
 
@@ -725,9 +729,10 @@ defmodule Crank.Server.Adapter do
     raise RuntimeError, "[#{code}] Crank turn resource limit exceeded: #{inspect(reason)}"
   end
 
-  # Wraps `Crank.turn/2` with exception telemetry. A raised exception becomes a
-  # `[:crank, :exception]` event and is then re-raised so gen_statem terminates
-  # cleanly and the supervisor restarts. Matches Ecto/Phoenix observability idiom.
+  # Wraps `Crank.turn/2` with exception telemetry. Failure of the aggregate
+  # (user `turn/3` or `wants/2`) becomes `[:crank, :exception]` with the
+  # **source** machine's state/memory, then re-raises so gen_statem terminates
+  # and the supervisor restarts. `reading/2` is outside this wrapper.
   defp call_turn(%{machine: machine} = _data, event) do
     Crank.turn(machine, event)
   rescue

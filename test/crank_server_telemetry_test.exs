@@ -22,10 +22,12 @@ defmodule Crank.ServerTelemetryTest do
       handler_id,
       [:crank, :transition],
       fn _event, _measurements, metadata, _ ->
-        send(parent, {ref, metadata})
+        if metadata.module == Door, do: send(parent, {ref, metadata})
       end,
       nil
     )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
 
     {:ok, pid} = Crank.Server.start_link(Door, [])
     Crank.Server.turn(pid, :unlock)
@@ -62,6 +64,8 @@ defmodule Crank.ServerTelemetryTest do
       end,
       nil
     )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
 
     _ =
       Door

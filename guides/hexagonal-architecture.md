@@ -114,7 +114,9 @@ Installed `:telemetry` does **not** fail closed. If a handler raises, exits, or 
 
 Exact ordering on current `Crank.Server`: `Crank.turn/2` runs first (user `turn/3` plus `wants/2` cache rebuild on the `%Crank{}`); then `reading/2` for the reply; then `[:crank, :transition]`; then effect planning/dispatch; then the callback returns `{:next_state, ...}` to `gen_statem`. So:
 
-- If `wants/2` or `reading/2` raises, the aggregate did not complete: no transition telemetry and no effect dispatch. Exception telemetry still fires.
+- `[:crank, :exception]` is a `Crank.turn/2` aggregate failure (user `turn/3` or `wants/2` inside that call). It does not fire for a `reading/2` raise: `reading/2` is outside `call_turn`. If `wants/2` or `reading/2` raises, there is no transition telemetry and no effect dispatch.
+- A `wants/2` failure after `:stay` or `:stop` supersedes the stay/stop outcome (wants-cache invariant).
+- Exception metadata `state` and `memory` are the source machine (pre-turn), including when target-state `wants/2` fails.
 - Handler failure is swallowed and detached, so a transition that already passed `turn/2` and `reading/2` may still continue through dispatch and the gen_statem commit.
 - A handler that successfully persists still runs before gen_statem commit, so telemetry remains observation, not a durability port.
 - Telemetry is not "after the transition committed." That is why it cannot be a durability port.

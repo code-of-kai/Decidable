@@ -278,6 +278,24 @@ defmodule Crank.PureTest do
       end
     end
 
+    test "wants raise after stop supersedes the stop outcome" do
+      defmodule StopThenWantsBoom do
+        use Crank
+        def start(_), do: {:ok, :live, %{halted: false}}
+        def turn(:halt, :live, m), do: {:stop, :planned, %{m | halted: true}}
+        def wants(:live, %{halted: true}), do: raise("wants after stop")
+        def wants(_, _), do: []
+      end
+
+      machine = Crank.new(StopThenWantsBoom)
+
+      assert_raise RuntimeError, "wants after stop", fn ->
+        Crank.turn(machine, :halt)
+      end
+
+      assert machine.engine == :running
+    end
+
     test "start returning {:stop, reason} raises ArgumentError" do
       defmodule FailStart do
         use Crank

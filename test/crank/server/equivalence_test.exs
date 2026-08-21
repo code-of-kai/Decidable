@@ -152,28 +152,56 @@ defmodule Crank.Server.EquivalenceTest do
     assert match?({:error, %RuntimeError{message: "start boom"}}, result)
   end
 
+  defmodule OffResumeSend do
+    @moduledoc false
+    use Crank
+    @impl true
+    def start(_), do: {:ok, :idle, %{dest: nil}}
+    @impl true
+    def turn(_, _, m), do: {:stay, m}
+
+    @impl true
+    def wants(:idle, %{dest: dest}) when not is_nil(dest), do: [{:send, dest, :armed}]
+    def wants(_, _), do: []
+  end
+
   test "resume of an off snapshot stops before telemetry or arming" do
     Process.flag(:trap_exit, true)
-    handler = "off-resume-#{inspect(self())}"
+    dest = self()
+    handler = "off-resume-#{inspect(dest)}"
+    on_exit(fn -> :telemetry.detach(handler) end)
 
     :telemetry.attach(
       handler,
       [:crank, :resume],
-      fn _, _, _, pid -> send(pid, :resume_tel) end,
-      self()
+      fn _, _, metadata, pid ->
+        if metadata.module == OffResumeSend, do: send(pid, :resume_tel)
+      end,
+      dest
     )
 
     off = %{
-      module: Door,
-      state: :locked,
-      memory: %{},
+      module: OffResumeSend,
+      state: :idle,
+      memory: %{dest: dest},
       visit_seq: 0,
       engine: {:off, :done}
     }
 
     assert {:error, {:already_off, :done}} = Crank.Server.resume(off)
     refute_received :resume_tel
-    :telemetry.detach(handler)
+    refute_received :armed
+  end
+
+  test "resume of a module missing turn/3 fails in Crank.resume/1" do
+    Process.flag(:trap_exit, true)
+
+    result =
+      Crank.Server.resume(%{module: String, state: :locked, memory: %{}})
+
+    assert {:error, %ArgumentError{message: message}} = result
+    assert message =~ "missing turn/3"
+    refute match?({:error, {:bad_module, _}}, result)
   end
 
   defmodule BoomReading do
@@ -188,39 +216,79 @@ defmodule Crank.Server.EquivalenceTest do
     def reading(state, _), do: state
   end
 
-  test "wants/2 raise after turn does not emit transition telemetry" do
-    Process.flag(:trap_exit, true)
-    handler = "wants-#{inspect(self())}"
+  defmodule StopThenBoomWants do
+    @moduledoc false
+    use Crank
+    @impl true
+    def start(_), do: {:ok, :live, %{halted: false}}
+    @impl true
+    def turn(:halt, :live, m), do: {:stop, :planned, %{m | halted: true}}
+
+    @impl true
+    def wants(:live, %{halted: true}), do: raise("wants after stop")
+    def wants(_, _), do: []
+  end
+
+  defp attach_filtered(event, module, tag) do
+    parent = self()
+    handler = "#{tag}-#{inspect(parent)}"
+    on_exit(fn -> :telemetry.detach(handler) end)
 
     :telemetry.attach(
       handler,
-      [:crank, :transition],
-      fn _, _, _, pid -> send(pid, :transition_tel) end,
-      self()
+      event,
+      fn _, _, metadata, _ ->
+        if metadata.module == module, do: send(parent, {tag, metadata})
+      end,
+      nil
     )
+
+    handler
+  end
+
+  test "wants/2 raise after turn does not emit transition telemetry" do
+    Process.flag(:trap_exit, true)
+    attach_filtered([:crank, :transition], BoomWants, :transition_tel)
+    attach_filtered([:crank, :exception], BoomWants, :exception_tel)
 
     {:ok, pid} = Crank.Server.start_link(BoomWants, [])
     exit_reason = catch_exit(Crank.Server.turn(pid, :go))
     assert inspect(exit_reason) =~ "wants boom"
-    refute_received :transition_tel
-    :telemetry.detach(handler)
+    refute_received {:transition_tel, _}
+    assert_received {:exception_tel, meta}
+    assert meta.state == :idle
+    assert meta.memory == %{}
+    assert meta.event == :go
   end
 
-  test "reading/2 raise after a completed turn does not emit transition telemetry" do
+  test "reading/2 raise after a completed turn does not emit transition or exception telemetry" do
     Process.flag(:trap_exit, true)
-    handler = "reading-#{inspect(self())}"
-
-    :telemetry.attach(
-      handler,
-      [:crank, :transition],
-      fn _, _, _, pid -> send(pid, :transition_tel) end,
-      self()
-    )
+    attach_filtered([:crank, :transition], BoomReading, :transition_tel)
+    attach_filtered([:crank, :exception], BoomReading, :exception_tel)
 
     {:ok, pid} = Crank.Server.start_link(BoomReading, [])
     exit_reason = catch_exit(Crank.Server.turn(pid, :go))
     assert inspect(exit_reason) =~ "reading boom"
-    refute_received :transition_tel
-    :telemetry.detach(handler)
+    refute_received {:transition_tel, _}
+    refute_received {:exception_tel, _}
+  end
+
+  test "wants raise after stop supersedes stop and exception metadata is the source machine" do
+    Process.flag(:trap_exit, true)
+    attach_filtered([:crank, :transition], StopThenBoomWants, :transition_tel)
+    attach_filtered([:crank, :exception], StopThenBoomWants, :exception_tel)
+
+    {:ok, pid} = Crank.Server.start_link(StopThenBoomWants, [])
+    ref = Process.monitor(pid)
+    exit_reason = catch_exit(Crank.Server.turn(pid, :halt))
+    assert inspect(exit_reason) =~ "wants after stop"
+    refute match?({:off, :planned}, exit_reason)
+    assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: "wants after stop"}, _}}
+    refute_received {:transition_tel, _}
+    assert_received {:exception_tel, meta}
+    assert meta.state == :live
+    assert meta.memory == %{halted: false}
+    assert meta.event == :halt
+    assert meta.kind == :error
   end
 end

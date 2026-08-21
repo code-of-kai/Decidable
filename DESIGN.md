@@ -22,7 +22,7 @@ The practical consequence: in Crank, reading a module is state-first. You can re
 - **Pure core, effectful shell.** Business logic is pure data transformation. Processes are optional.
 - **Moore discipline, enforced structurally.** The core API cannot declare effects from a transition. Effects live on states.
 - **Function clauses declare the machine.** No redundant `states/0` callback. The set of `turn/3` clauses is the specification. Optional `transitions/0` is a data table for diagrams and fuzzing, checked by tests, not by the compiler.
-- **Small surface area.** The pure API is `new/2`, `turn/2`, `turn!/2`, `can_turn?/2`, `can_turn!/2`, `reading/1`, `snapshot/1`, `resume/1`, `replay/3`.
+- **Small surface area.** The pure API is `instantiate/2`, `new/2`, `turn/2`, `turn!/2`, `can_turn?/2`, `can_turn!/2`, `reading/1`, `snapshot/1`, `resume/1`, `replay/3`.
 
 ## Two layers
 
@@ -155,7 +155,7 @@ There is no separate guard construct because the language already supplies one â
 
 11. **`child_spec/1` lives on `Crank.Server`.** The machine module is domain data. Supervisor children are `{Crank.Server, Mod}`, `{Crank.Server, {Mod, args}}`, or `{Crank.Server, {Mod, args, opts}}`. `use Crank` does not generate a spec and does not name `Crank.Server`.
 
-12. **Telemetry baked into the Server.** Four events ship with the process shell: `[:crank, :start]`, `[:crank, :resume]`, `[:crank, :transition]`, `[:crank, :exception]`. The exception event fires when `turn/3` raises/throws/exits, before the error re-raises and terminates the process. `[:crank, :transition]` carries `visit_seq` plus `old_state`/`new_state` (aliases of `from`/`to`). Pure `Crank.turn/2` emits nothing: the channel observes the adapter, it is not part of the machine's semantics.
+12. **Telemetry baked into the Server.** Four events ship with the process shell: `[:crank, :start]`, `[:crank, :resume]`, `[:crank, :transition]`, `[:crank, :exception]`. The exception event is a `Crank.turn/2` aggregate failure (user `turn/3` or `wants/2` inside that call), emitted before the error re-raises and terminates the process. Metadata `state` and `memory` are the source machine (pre-turn), including when target-state `wants/2` fails. A `reading/2` raise is outside this event. `[:crank, :transition]` carries `visit_seq` plus `old_state`/`new_state` (aliases of `from`/`to`). Pure `Crank.turn/2` emits nothing: the channel observes the adapter, it is not part of the machine's semantics.
 
 14. **`visit_seq` increments on every `:next`.** Stay does not increment. Replaying the same events reproduces the same numbers. Effect identity is `{machine_id, visit_seq, digest(want)}`. The Server consults `Crank.Journal` before firing a want.
 
