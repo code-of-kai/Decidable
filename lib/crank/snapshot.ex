@@ -3,7 +3,9 @@ defmodule Crank.Snapshot do
   Versioned dump/load of a `%Crank{}`.
 
   Analogous to `:gen_statem`'s `code_change/4` and to Ecto migrations: a
-  machine saved under version 1 loads under version 3 by folding `c:migrate/2`.
+  machine saved under version 1 loads under version 3 by folding `c:migrate/2`
+  one step at a time (v1→v2, then v2→v3). A future dump version is
+  `{:error, {:unsupported_version, version}}`.
 
   The library does not choose a storage engine. This behaviour is the
   contract. `Crank.Snapshot.Plain` is the default dump format (module, state,
@@ -18,21 +20,34 @@ defmodule Crank.Snapshot do
   @type version :: pos_integer()
   @type dumped :: {version(), term()}
 
-  @callback dump(Crank.t()) :: dumped()
-  @callback load(dumped()) :: {:ok, Crank.t()} | {:error, term()}
-  @callback migrate(old_version :: version(), term()) :: term()
+  @callback dump(Crank.t() | term()) :: {:ok, dumped()} | {:error, term()}
+  @callback load(dumped() | term()) :: {:ok, Crank.t()} | {:error, term()}
+  @callback migrate(old_version :: version(), term()) :: {:ok, term()} | {:error, term()}
 
   @optional_callbacks migrate: 2
 
   @doc "Dumps `machine` via `impl` (default `Crank.Snapshot.Plain`)."
-  @spec dump(Crank.t(), module()) :: dumped()
-  def dump(%Crank{} = machine, impl \\ Crank.Snapshot.Plain) do
-    impl.dump(machine)
+  @spec dump(term(), module()) :: {:ok, dumped()} | {:error, term()}
+  def dump(machine, impl \\ Crank.Snapshot.Plain) do
+    wrap_dump(impl.dump(machine))
   end
 
   @doc "Loads a dumped snapshot via `impl` (default `Crank.Snapshot.Plain`)."
   @spec load(dumped(), module()) :: {:ok, Crank.t()} | {:error, term()}
   def load(dumped, impl \\ Crank.Snapshot.Plain) do
-    impl.load(dumped)
+    wrap_load(impl.load(dumped))
   end
+
+  defp wrap_dump({:ok, {version, _term} = dumped})
+       when is_integer(version) and version >= 1 do
+    {:ok, dumped}
+  end
+
+  defp wrap_dump({:error, _reason} = error), do: error
+  defp wrap_dump(other), do: {:error, {:invalid_dump, other}}
+
+  defp wrap_load({:ok, %Crank{} = machine}), do: {:ok, machine}
+  defp wrap_load({:ok, other}), do: {:error, {:invalid_load, other}}
+  defp wrap_load({:error, _reason} = error), do: error
+  defp wrap_load(other), do: {:error, {:invalid_load, other}}
 end

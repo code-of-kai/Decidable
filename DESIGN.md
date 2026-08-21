@@ -145,7 +145,7 @@ There is no separate guard construct because the language already supplies one �
 
 6. **`engine` is separate from `state`.** `state` is the domain position. `engine` is the lifecycle flag. They vary independently — a stopped machine preserves the state it was in when it stopped, which is diagnostic information. Merging would lose that.
 
-7. **Snapshots are plain maps.** Portable, serializable, no struct-tag dependency. Callers can construct one by hand. The map includes `visit_seq`. A map written before that field existed loads at `0`. Versioned dump/load/migrate lives on `Crank.Snapshot` (the `code_change` / Ecto-migration analogue). `Crank.replay/3` is the blessed event-sourcing fold and fires nothing.
+7. **Snapshots are plain maps.** Portable, serializable, no struct-tag dependency. Callers can construct one by hand. The map includes `visit_seq`. A map written before that field existed loads at `0`. Versioned dump/load/migrate lives on `Crank.Snapshot` (the `code_change` / Ecto-migration analogue): dump, load, and migrate return `{:ok, _} | {:error, _}`; Plain is fail-closed on malformed persisted data; callback failures from `wants/2` still propagate. Codec version is not Store CAS version. `Crank.replay/3` is the blessed event-sourcing fold and fires nothing.
 
 8. **Pure resume populates the `wants` cache but executes nothing.** Pure mode never executes wants anyway, so "firing" is meaningless here — the cache is just data and must be consistent with decision 2's invariant. **Server resume re-executes wants** (re-arms timers, re-emits sends) because the fresh process needs its timers set. Recipients of `{:send, ...}` effects must be idempotent, or the effect belongs in a saga with durable delivery state.
 

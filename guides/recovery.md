@@ -36,7 +36,9 @@ markers. `prune_through/3` drops visits **strictly before** a snapshotted
 sequence so the current visit is not re-fired on resume.
 
 Crash-safe recovery is `Crank.Recovery.Store`: one `commit/5` of snapshot
-plus effect delta. `Store.ETS` creates with `:ets.insert_new/2` and updates
+plus the complete ordered live pending list. Codec version on
+`Crank.Snapshot.Plain` is not the Store CAS version. Pending never enters
+`Snapshot.dump/1`. `Store.ETS` creates with `:ets.insert_new/2` and updates
 with `:ets.select_replace/2`; lookup-then-insert is not CAS. A `nil` store
 is `{:error, :no_store}`, not `:not_found`. The Server is not wired to it
 yet.
@@ -73,16 +75,21 @@ loads as `:running`. This map is what `Crank.Recovery.Store` commits.
 That map is not versioned. For code changes, implement `Crank.Snapshot`:
 
 ```elixir
-@callback dump(machine) :: {version, term}
+@callback dump(machine) :: {:ok, {version, term}} | {:error, reason}
 @callback load({version, term}) :: {:ok, machine} | {:error, reason}
-@callback migrate(old_version, term) :: term
+@callback migrate(old_version, term) :: {:ok, term} | {:error, reason}
 ```
 
 This is the same idea as `:gen_statem`'s `code_change/4` and as Ecto
 migrations: a machine saved under version 1 loads under version 3 by
-folding `migrate/2`. `Crank.Snapshot.Plain` is the default dump (version 3
-includes `engine`; version 2 migrates by filling `:running`; version 1
-fills `visit_seq: 0` then engine).
+folding `migrate/2` one step at a time (v1→v2, then v2→v3).
+`Crank.Snapshot.Plain` is the default dump: version 3 is the exact
+five-key map; version 2 migrates by filling `engine: :running`; version 1
+fills `visit_seq: 0` only, then the v2 step. Malformed shape, version,
+module, and runtime-handle inputs return tagged errors. A valid module
+whose `wants/2` raises, throws, or exits still propagates. A future
+version is `{:unsupported_version, n}`. The facade rejects an impl that
+returns a raw dump or a non-`%Crank{}` load.
 `Crank.Recovery.Snapshot.ETS` stores dumped terms for tests. The library
 does not choose a durable engine.
 

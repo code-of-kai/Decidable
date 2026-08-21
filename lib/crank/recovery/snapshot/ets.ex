@@ -5,8 +5,9 @@ defmodule Crank.Recovery.Snapshot.ETS do
   Holds `{machine_id, {version, term}}`. The table is `:public` and owned by
   whoever called `new/1`, so it survives `Crank.Server` crashes. This is a
   Recovery bag of dumped terms, not a dump format and not
-  `Crank.Recovery.Store` (CAS of snapshot plus effect delta). Pair it with
-  `Crank.Snapshot.Plain` (or your own impl) for dump/load.
+  `Crank.Recovery.Store` (CAS of decoded snapshot plus pending). Pair it with
+  `Crank.Snapshot.Plain` (or your own impl) for dump/load. Codec version is
+  not the Store CAS version. Pending never enters a dump.
   """
 
   defstruct [:table]
@@ -32,19 +33,28 @@ defmodule Crank.Recovery.Snapshot.ETS do
   end
 
   @doc "Stores a dumped snapshot under `id`."
-  @spec put(t(), term(), Crank.Snapshot.dumped()) :: :ok
+  @spec put(t(), term(), term()) :: :ok | {:error, {:invalid_dumped, term()}}
   def put(%__MODULE__{table: table}, id, {version, _term} = dumped)
       when is_integer(version) and version >= 1 do
     true = :ets.insert(table, {id, dumped})
     :ok
   end
 
+  def put(%__MODULE__{}, _id, other), do: {:error, {:invalid_dumped, other}}
+
   @doc "Reads a dumped snapshot. `:error` if `id` is missing."
-  @spec get(t(), term()) :: {:ok, Crank.Snapshot.dumped()} | :error
+  @spec get(t(), term()) ::
+          {:ok, Crank.Snapshot.dumped()} | :error | {:error, {:invalid_row, term()}}
   def get(%__MODULE__{table: table}, id) do
     case :ets.lookup(table, id) do
-      [{^id, dumped}] -> {:ok, dumped}
-      [] -> :error
+      [{^id, {version, _term} = dumped}] when is_integer(version) and version >= 1 ->
+        {:ok, dumped}
+
+      [] ->
+        :error
+
+      [row] ->
+        {:error, {:invalid_row, row}}
     end
   end
 
