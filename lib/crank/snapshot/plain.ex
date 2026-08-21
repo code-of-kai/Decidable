@@ -22,14 +22,12 @@ defmodule Crank.Snapshot.Plain do
   def version, do: @version
 
   @impl true
-  def dump(%Crank{} = machine) do
-    case encode(Crank.snapshot(machine)) do
-      {:ok, payload} -> {:ok, {@version, payload}}
-      {:error, _reason} = error -> error
+  def dump(machine) do
+    with {:ok, machine} <- Crank.Snapshot.validate_machine(machine),
+         {:ok, payload} <- encode(Crank.snapshot(machine)) do
+      {:ok, {@version, payload}}
     end
   end
-
-  def dump(other), do: {:error, {:invalid_machine, other}}
 
   @impl true
   def load({3, term}) do

@@ -20,6 +20,8 @@ defmodule Crank.Snapshot do
   @type version :: pos_integer()
   @type dumped :: {version(), term()}
 
+  @crank_keys [:module, :state, :memory, :wants, :engine, :visit_seq]
+
   @callback dump(Crank.t() | term()) :: {:ok, dumped()} | {:error, term()}
   @callback load(dumped() | term()) :: {:ok, Crank.t()} | {:error, term()}
   @callback migrate(old_version :: version(), term()) :: {:ok, term()} | {:error, term()}
@@ -33,10 +35,30 @@ defmodule Crank.Snapshot do
   end
 
   @doc "Loads a dumped snapshot via `impl` (default `Crank.Snapshot.Plain`)."
-  @spec load(dumped(), module()) :: {:ok, Crank.t()} | {:error, term()}
+  @spec load(term(), module()) :: {:ok, Crank.t()} | {:error, term()}
   def load(dumped, impl \\ Crank.Snapshot.Plain) do
     wrap_load(impl.load(dumped))
   end
+
+  @doc false
+  @spec validate_machine(term()) :: {:ok, Crank.t()} | {:error, term()}
+  def validate_machine(%Crank{} = machine) do
+    extras = Map.drop(machine, [:__struct__ | @crank_keys])
+    missing? = Enum.any?(@crank_keys, &(not is_map_key(machine, &1)))
+
+    if missing? or map_size(extras) > 0 do
+      {:error, {:invalid_machine, machine}}
+    else
+      with :ok <- crank_module(machine.module),
+           :ok <- wants_list(machine),
+           :ok <- visit(machine.visit_seq),
+           :ok <- engine(machine.engine) do
+        {:ok, machine}
+      end
+    end
+  end
+
+  def validate_machine(other), do: {:error, {:invalid_machine, other}}
 
   defp wrap_dump({:ok, {version, _term} = dumped})
        when is_integer(version) and version >= 1 do
@@ -46,8 +68,44 @@ defmodule Crank.Snapshot do
   defp wrap_dump({:error, _reason} = error), do: error
   defp wrap_dump(other), do: {:error, {:invalid_dump, other}}
 
-  defp wrap_load({:ok, %Crank{} = machine}), do: {:ok, machine}
+  defp wrap_load({:ok, %Crank{} = machine}) do
+    case validate_machine(machine) do
+      {:ok, %Crank{} = machine} -> {:ok, machine}
+      {:error, _reason} = error -> error
+    end
+  end
+
   defp wrap_load({:ok, other}), do: {:error, {:invalid_load, other}}
   defp wrap_load({:error, _reason} = error), do: error
   defp wrap_load(other), do: {:error, {:invalid_load, other}}
+
+  defp crank_module(module) when is_atom(module) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :start, 1) and
+         function_exported?(module, :turn, 3) do
+      :ok
+    else
+      {:error, {:invalid_module, module}}
+    end
+  end
+
+  defp crank_module(other), do: {:error, {:invalid_module, other}}
+
+  defp wants_list(%Crank{wants: wants} = machine) do
+    if proper_list?(wants) do
+      :ok
+    else
+      {:error, {:invalid_machine, machine}}
+    end
+  end
+
+  defp proper_list?([]), do: true
+  defp proper_list?([_head | tail]), do: proper_list?(tail)
+  defp proper_list?(_other), do: false
+
+  defp visit(visit) when is_integer(visit) and visit >= 0, do: :ok
+  defp visit(other), do: {:error, {:invalid_visit, other}}
+
+  defp engine(:running), do: :ok
+  defp engine({:off, _reason}), do: :ok
+  defp engine(other), do: {:error, {:invalid_engine, other}}
 end

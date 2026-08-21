@@ -50,6 +50,15 @@ defmodule Crank.SnapshotTest do
     def load(_dumped), do: {:ok, :not_a_machine}
   end
 
+  defmodule ForgedLoad do
+    @moduledoc false
+    @behaviour Crank.Snapshot
+    @impl true
+    def dump(_machine), do: {:error, :unused}
+    @impl true
+    def load(machine), do: {:ok, machine}
+  end
+
   describe "Plain dump/load round trip" do
     test "dump then load reproduces a machine that satisfies the wants invariant" do
       original =
@@ -276,7 +285,7 @@ defmodule Crank.SnapshotTest do
         off = %{Crank.new(Door) | engine: {:off, pid}}
         assert {:error, {:runtime_handle, [:engine, :off], ^pid}} = Snapshot.dump(off)
       after
-        Port.close(port)
+        if Port.info(port), do: Port.close(port)
       end
     end
 
@@ -297,6 +306,65 @@ defmodule Crank.SnapshotTest do
     test "facade rejects a raw dump and a non-machine load" do
       assert {:error, {:invalid_dump, {1, %{}}}} = Snapshot.dump(Crank.new(Door), RawDump)
       assert {:error, {:invalid_load, :not_a_machine}} = Snapshot.load({1, %{}}, RawDump)
+    end
+
+    test "forged Crank structs with missing or extra keys are invalid_machine, not a raise" do
+      good = Crank.new(Door)
+
+      for key <- [:module, :state, :memory, :engine, :visit_seq, :wants] do
+        forged = :maps.remove(key, good)
+        assert match?(%Crank{}, forged)
+        assert {:error, {:invalid_machine, ^forged}} = Snapshot.dump(forged)
+        assert {:error, {:invalid_machine, ^forged}} = Snapshot.load(forged, ForgedLoad)
+      end
+
+      extra =
+        good
+        |> Map.from_struct()
+        |> Map.put(:noise, :x)
+        |> Map.put(:__struct__, Crank)
+
+      assert match?(%Crank{}, extra)
+      assert {:error, {:invalid_machine, ^extra}} = Snapshot.dump(extra)
+      assert {:error, {:invalid_machine, ^extra}} = Snapshot.load(extra, ForgedLoad)
+    end
+
+    test "wrap_load rejects malformed custom-codec Crank structs" do
+      good = Crank.new(Door)
+
+      table = [
+        %{good | module: "Door"},
+        %{good | visit_seq: -1},
+        %{good | engine: :bogus},
+        %{good | wants: :nope},
+        %{good | wants: [:x | :tail]}
+      ]
+
+      for forged <- table do
+        assert match?(%Crank{}, forged)
+        assert {:error, _} = Snapshot.dump(forged)
+        assert {:error, _} = Snapshot.load(forged, ForgedLoad)
+      end
+
+      assert {:error, {:invalid_module, "Door"}} =
+               Snapshot.dump(%{good | module: "Door"})
+
+      assert {:error, {:invalid_module, "Door"}} =
+               Snapshot.load(%{good | module: "Door"}, ForgedLoad)
+
+      assert {:error, {:invalid_visit, -1}} = Snapshot.dump(%{good | visit_seq: -1})
+      assert {:error, {:invalid_visit, -1}} = Snapshot.load(%{good | visit_seq: -1}, ForgedLoad)
+
+      assert {:error, {:invalid_engine, :bogus}} = Snapshot.dump(%{good | engine: :bogus})
+
+      assert {:error, {:invalid_engine, :bogus}} =
+               Snapshot.load(%{good | engine: :bogus}, ForgedLoad)
+
+      assert {:error, {:invalid_machine, %{wants: :nope}}} =
+               Snapshot.dump(%{good | wants: :nope})
+
+      assert {:error, {:invalid_machine, %{wants: :nope}}} =
+               Snapshot.load(%{good | wants: :nope}, ForgedLoad)
     end
 
     test "fresh BEAM loads a portable dump" do
