@@ -1,8 +1,9 @@
 defmodule Crank.Server.EffectProtocolTest do
   @moduledoc """
-  Store-backed EffectProtocol: positive bases are `Store.commit/5` then
-  `Store.load/2`. Each proposal is committed and reloaded so version
-  increments. Recovery immediate steps carry the full stored intent.
+  Store-backed EffectProtocol: the first positive base is `Store.commit/5`
+  then `Store.load/2`. After a successful CAS the trusted next base is
+  `{returned_version, proposal.snapshot, proposal.next_pending}`, not a
+  reload. Recovery immediate steps carry the full stored intent.
   This module does not dispatch; AMO/ALO IO order is a Server proof.
   """
 
@@ -92,14 +93,11 @@ defmodule Crank.Server.EffectProtocolTest do
                plan.next_pending
              )
 
-    row = reload(store, plan.machine_id)
-    {machine_id, version, snapshot, pending} = row
-    assert machine_id === plan.machine_id
-    assert version === next
-    assert version === plan.expected_version + 1
+    assert next === plan.expected_version + 1
+    assert {:ok, ^next, snapshot, pending} = Store.load(store, plan.machine_id)
     assert snapshot == plan.snapshot
     assert pending == plan.next_pending
-    row
+    {plan.machine_id, next, plan.snapshot, plan.next_pending}
   end
 
   defp plant(%ETS{table: table}, id, version, snapshot, pending) do
@@ -275,6 +273,29 @@ defmodule Crank.Server.EffectProtocolTest do
       {_id, 2, _snapshot, pending} = reload(store, :door)
       assert pending == []
     end
+
+    test "after successful CAS the next base is local, not a reload" do
+      first = amo(0, {:send, :mailbox, :y})
+      later = amo(0, {:send, :other, :z})
+      {store, row} = persist([first, later])
+      plan = EffectProtocol.plan_claim_amo(row, first.id)
+
+      assert {:ok, 2} ==
+               Store.commit(
+                 store,
+                 plan.machine_id,
+                 plan.expected_version,
+                 plan.snapshot,
+                 plan.next_pending
+               )
+
+      local = {plan.machine_id, 2, plan.snapshot, plan.next_pending}
+      assert {:ok, 3} == Store.commit(store, plan.machine_id, 2, plan.snapshot, [])
+      reloaded = reload(store, :door)
+      {_id, 3, _snapshot, []} = reloaded
+      assert_immediate_step(EffectProtocol.recovery_actions(local, 0), {:claim_amo, later.id})
+      assert EffectProtocol.recovery_actions(reloaded, 0) == %{step: :deferred, actions: []}
+    end
   end
 
   describe "plan_complete_alo/2" do
@@ -357,7 +378,7 @@ defmodule Crank.Server.EffectProtocolTest do
       refute Enum.any?(actions.actions, &match?({:arm_timer, ^timer, _}, &1))
     end
 
-    test "off immediates drain one CAS/reload step at a time; leftover deferred is rejected" do
+    test "off immediates drain one CAS step at a time; leftover deferred is rejected" do
       amo_send = amo(0, {:send, :mailbox, :y})
       alo_send = alo(0, {:send, :other, :b})
       telem = alo(0, {:telemetry, [:door, :off], %{count: 1}, %{}})
@@ -426,7 +447,7 @@ defmodule Crank.Server.EffectProtocolTest do
       assert actions == %{step: :deferred, actions: []}
     end
 
-    test "running recovery defers timers only after the immediate CAS/reload" do
+    test "running recovery defers timers only after the immediate CAS" do
       expired = intent(0, {:after, 50, :soon}, due_at: 100)
       named = intent(0, {:after, :beat, 5_000, :ping}, due_at: 9_000)
       nxt = intent(0, {:next, :go})
@@ -477,7 +498,7 @@ defmodule Crank.Server.EffectProtocolTest do
   end
 
   describe "earliest-immediate is a barrier" do
-    test "one CAS/reload step at a time; deferred only after the last immediate" do
+    test "one CAS step at a time; deferred only after the last immediate" do
       timer = intent(0, {:after, 1_000, :t}, due_at: 2_000)
       nxt = intent(0, {:next, :go})
       first = alo(0, {:send, :one, :a})

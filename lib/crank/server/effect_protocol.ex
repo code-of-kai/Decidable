@@ -24,7 +24,11 @@ defmodule Crank.Server.EffectProtocol do
   `{:claim_amo, id}` only: the executable want is `plan_claim_amo/2`'s
   `execute`, legal after that proposal commits. ALO recovery is
   `{:dispatch_alo, intent}` because ALO executes before completion CAS.
-  After that claim or complete CAS, the caller loads again and recomputes.
+  After a successful claim or complete CAS, the caller advances the
+  trusted base locally from `{returned_version, proposal.snapshot,
+  proposal.next_pending}` and recomputes. It does not reload: a load
+  can observe a competing writer's newer row and turn a fenced process
+  into a second actor.
 
   With no immediate left and `engine: :running`, recovery then takes one
   earliest due trigger from the same pre-turn pending: `:next` is always
@@ -32,8 +36,8 @@ defmodule Crank.Server.EffectProtocol do
   `{:deliver_expired, intent}` or `{:queue_next, intent}` alone. Future
   timer arms (`{:arm_timer, intent, remaining}` with `remaining > 0`)
   batch only when no due trigger remains. After a delivered trigger the
-  caller turn-CAS/reload/recomputes before any tail action from that
-  pending. `Store.load/2` already rejects timer / `:next` on
+  caller turn-CAS, advances the trusted base locally from that proposal,
+  and recomputes before any tail action from the previous pending. `Store.load/2` already rejects timer / `:next` on
   `engine: {:off, _}`. Handing such a corrupt row in anyway is not a
   protocol path: this module raises rather than arming or omitting them.
   This module does not dispatch. AMO CAS-before-dispatch and ALO
@@ -121,7 +125,8 @@ defmodule Crank.Server.EffectProtocol do
 
   Earliest send/telemetry in declaration order is a barrier: skip
   `{:after, _}` and `{:next, _}` rows, then take that one intent (`===`).
-  Later immediates wait until the caller commits and recomputes.
+  Later immediates wait until the caller commits, advances the trusted
+  base locally, and recomputes.
 
     * AMO immediate: `%{step: {:claim_amo, id}}` (no want; execute is on the claim plan)
     * ALO immediate: `%{step: {:dispatch_alo, intent}}` (no deferred)
