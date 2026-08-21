@@ -145,10 +145,14 @@ defmodule Crank.Server do
 
   @doc """
   Returns the running machine as a snapshot map: module, state, memory,
-  visit_seq, engine. Does not call `c:Crank.turn/3`. A live server is
-  `:running`.
+  visit_seq, engine, and `pending`. Does not call `c:Crank.turn/3`. A live
+  server is `:running`.
+
+  `pending` is shell timer state (effect id, event, kind, unix-ms deadline).
+  Named timeouts that outlive the arming state's `wants/2` live here.
+  `Crank.snapshot/1` stays domain-only and omits `pending`.
   """
-  @spec snapshot(server(), timeout()) :: Crank.snapshot()
+  @spec snapshot(server(), timeout()) :: map()
   def snapshot(server, timeout \\ 5_000) do
     :gen_statem.call(server, :"$crank_snapshot", timeout)
   end
@@ -347,6 +351,8 @@ defmodule Crank.Server.Adapter do
     if function_exported?(module, :turn, 3) do
       emit(:resume, %{module: module, state: state, memory: memory})
 
+      pending = restore_pending(snapshot)
+
       data = %__MODULE__{
         module: module,
         memory: memory,
@@ -355,11 +361,21 @@ defmodule Crank.Server.Adapter do
         journal: extras.journal,
         id: extras.id,
         delivery: extras.delivery,
-        clock: extras.clock
+        clock: extras.clock,
+        pending: pending
       }
 
-      {actions, data} = arm_wants(data, state)
-      {:ok, state, data, actions}
+      ctx = %{
+        journal: data.journal,
+        id: data.id,
+        visit_seq: data.visit_seq,
+        delivery: data.delivery,
+        clock: data.clock
+      }
+
+      rearm = Effects.rearm(pending, ctx)
+      {want_actions, data} = arm_wants(data, state)
+      {:ok, state, data, rearm ++ want_actions}
     else
       {:stop, {:bad_module, module}}
     end
@@ -381,6 +397,9 @@ defmodule Crank.Server.Adapter do
       clock: Map.get(extras, :clock, {Crank.Clock.Native, nil})
     }
   end
+
+  defp restore_pending(%{pending: pending}) when is_map(pending), do: pending
+  defp restore_pending(_), do: %{}
 
   # Mode A only: heap cap applies to gen_statem itself when `turn_timeout`
   # is not set. In Mode B the cap is applied to the worker task at spawn
@@ -439,7 +458,8 @@ defmodule Crank.Server.Adapter do
       state: state,
       memory: data.memory,
       visit_seq: data.visit_seq,
-      engine: :running
+      engine: :running,
+      pending: data.pending
     }
 
     {:keep_state_and_data, [{:reply, from, snap}]}

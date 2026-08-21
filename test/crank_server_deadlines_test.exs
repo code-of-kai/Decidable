@@ -158,4 +158,51 @@ defmodule Crank.ServerDeadlinesTest do
     assert Crank.Server.reading(pid) == :waiting
     Crank.Server.stop(pid)
   end
+
+  defmodule CrossStateNamed do
+    @moduledoc false
+    use Crank
+
+    @impl true
+    def start(_), do: {:ok, :idle, %{}}
+
+    @impl true
+    def turn(:arm, :idle, m), do: {:next, :armed, m}
+    def turn(:advance, :armed, m), do: {:next, :later, m}
+    def turn(:fired, :later, m), do: {:next, :done, m}
+    def turn(:fired, :armed, m), do: {:next, :done, m}
+
+    @impl true
+    def wants(:armed, _), do: [{:after, :shot, 60_000, :fired}]
+    def wants(_, _), do: []
+  end
+
+  test "named timeout survives snapshot/resume after leaving the arming state", %{
+    clock: clock,
+    journal: journal
+  } do
+    {:ok, pid} =
+      Crank.Server.start_link(CrossStateNamed, [],
+        journal: journal,
+        id: :cross,
+        clock: clock
+      )
+
+    Crank.Server.turn(pid, :arm)
+    Crank.Server.turn(pid, :advance)
+    assert Crank.Server.reading(pid) == :later
+
+    snap = Crank.Server.snapshot(pid)
+    assert map_size(snap.pending) == 1
+    Crank.Server.stop(pid)
+
+    {:ok, pid2} =
+      Crank.Server.resume(snap, journal: journal, id: :cross, clock: clock)
+
+    assert Crank.Server.reading(pid2) == :later
+    Manual.advance(clock, 60_000)
+    Crank.Server.sync_clock(pid2)
+    assert Crank.Server.reading(pid2) == :done
+    Crank.Server.stop(pid2)
+  end
 end

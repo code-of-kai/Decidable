@@ -121,6 +121,30 @@ defmodule Crank.Server.Effects do
     Map.new(kept)
   end
 
+  @doc """
+  gen_statem actions that re-arm already-pending timeouts after resume.
+  Does not write new journal deadlines. Manual clocks emit no timer
+  actions; `sync_clock` delivers from `pending`.
+  """
+  @spec rearm(pending(), ctx()) :: [term()]
+  def rearm(pending, ctx) when is_map(pending) do
+    Enum.flat_map(pending, fn
+      {_id, %{id: id, event: event, kind: kind, deadline: deadline}} ->
+        remaining = max(deadline - Crank.Clock.unix_ms(ctx.clock), 0)
+        timeout_actions(ctx, kind, id, event, remaining)
+
+      {_id, %{id: id, event: event, kind: :internal}} ->
+        if Journal.fired?(ctx.journal, id) do
+          []
+        else
+          [{:next_event, :internal, envelope(id, event)}]
+        end
+
+      _ ->
+        []
+    end)
+  end
+
   defp merge_named(old, new) do
     names =
       MapSet.new(
