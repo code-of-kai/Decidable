@@ -559,6 +559,43 @@ defmodule Crank.Server.EffectProtocolTest do
 
       assert Enum.all?(actions.actions, fn {:arm_timer, _intent, remaining} -> remaining > 0 end)
     end
+
+    test "future then expired delivers the expired and does not arm the prefix" do
+      future = intent(0, {:after, :later, 5_000, :later}, due_at: 9_000)
+      expired = intent(0, {:after, 50, :soon}, due_at: 100)
+      {_store, row} = persist([future, expired])
+      actions = EffectProtocol.recovery_actions(row, 1_000)
+      assert actions.actions == [{:deliver_expired, expired}]
+      refute Enum.any?(actions.actions, &match?({:arm_timer, ^future, _}, &1))
+    end
+
+    test "two expired timers deliver only the first, even if the second deadline is sooner" do
+      later_due = intent(0, {:after, 50, :a}, due_at: 800)
+      sooner_due = intent(0, {:after, :b, 10, :b}, due_at: 100)
+      {_store, row} = persist([later_due, sooner_due])
+      actions = EffectProtocol.recovery_actions(row, 1_000)
+      assert actions.actions == [{:deliver_expired, later_due}]
+      refute Enum.any?(actions.actions, &match?({:deliver_expired, ^sooner_due}, &1))
+    end
+
+    test "two nexts queue only the first" do
+      first = intent(0, {:next, :one})
+      second = intent(0, {:next, :two})
+      {_store, row} = persist([first, second])
+      actions = EffectProtocol.recovery_actions(row, 1_000)
+      assert actions.actions == [{:queue_next, first}]
+      refute Enum.any?(actions.actions, &match?({:queue_next, ^second}, &1))
+    end
+
+    test "due_at equal to now_ms is expired, not a zero-remaining arm" do
+      due = intent(0, {:after, 10, :now}, due_at: 1_000)
+      future = intent(0, {:after, :later, 10, :later}, due_at: 1_001)
+      {_store, row} = persist([due, future])
+      actions = EffectProtocol.recovery_actions(row, 1_000)
+      assert actions.actions == [{:deliver_expired, due}]
+      refute match?([{:arm_timer, _, 0} | _], actions.actions)
+      refute Enum.any?(actions.actions, &match?({:arm_timer, ^future, _}, &1))
+    end
   end
 
   describe "identity is ===" do
