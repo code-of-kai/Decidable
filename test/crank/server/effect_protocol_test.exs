@@ -113,39 +113,6 @@ defmodule Crank.Server.EffectProtocolTest do
     {id, version, snapshot, pending}
   end
 
-  defp event_of({:after, _ms, event}), do: event
-  defp event_of({:after, _name, _ms, event}), do: event
-  defp event_of({:next, event}), do: event
-
-  defp target_of({:after, name, _ms, _event}), do: name
-  defp target_of({:after, _ms, _event}), do: nil
-  defp target_of({:next, _event}), do: nil
-
-  defp rearm(intent, remaining) do
-    {:rearm_timer,
-     %{
-       id: intent.id,
-       remaining: remaining,
-       want: intent.want,
-       event: event_of(intent.want),
-       target: target_of(intent.want),
-       due_at: intent.due_at,
-       delivery: intent.delivery
-     }}
-  end
-
-  defp queue(intent) do
-    {:queue_next,
-     %{
-       id: intent.id,
-       want: intent.want,
-       event: event_of(intent.want),
-       target: target_of(intent.want),
-       due_at: intent.due_at,
-       delivery: intent.delivery
-     }}
-  end
-
   defp refute_flat_after_commit(plan) when is_map(plan) do
     refute Map.has_key?(plan, :after_commit)
     refute Map.has_key?(plan, :immediate_drain)
@@ -386,7 +353,8 @@ defmodule Crank.Server.EffectProtocolTest do
       actions = EffectProtocol.recovery_actions(row, 4_000)
       assert Enum.sort(Map.keys(actions)) == [:actions, :step]
       assert actions.step == :deferred
-      assert actions.actions == [rearm(timer, 1_000), queue(nxt)]
+      assert actions.actions == [{:queue_next, nxt}]
+      refute Enum.any?(actions.actions, &match?({:arm_timer, ^timer, _}, &1))
     end
 
     test "off immediates drain one CAS/reload step at a time; leftover deferred is rejected" do
@@ -470,12 +438,41 @@ defmodule Crank.Server.EffectProtocolTest do
       after_send = apply_plan!(store, EffectProtocol.plan_complete_alo(row, send_i.id))
       deferred = EffectProtocol.recovery_actions(after_send, 1_000)
       assert deferred.step == :deferred
+      assert deferred.actions == [{:deliver_expired, expired}]
+      refute Enum.any?(deferred.actions, &match?({:arm_timer, ^named, _}, &1))
+      refute Enum.any?(deferred.actions, &match?({:queue_next, ^nxt}, &1))
+    end
 
-      assert deferred.actions == [
-               rearm(expired, 0),
-               rearm(named, 8_000),
-               queue(nxt)
-             ]
+    test "expired timer is deliver_expired, not arm remaining 0" do
+      expired = intent(0, {:after, 50, :soon}, due_at: 100)
+      due_now = intent(0, {:after, :n, 10, :now}, due_at: 1_000)
+      future = intent(0, {:after, :later, 10, :later}, due_at: 1_001)
+      {_store, mixed} = persist([expired, due_now, future])
+      mixed_actions = EffectProtocol.recovery_actions(mixed, 1_000)
+      assert mixed_actions.step == :deferred
+      assert mixed_actions.actions == [{:deliver_expired, expired}]
+      refute Enum.any?(mixed_actions.actions, &match?({:arm_timer, _, _}, &1))
+
+      {_store2, due_row} = persist([due_now])
+      due_actions = EffectProtocol.recovery_actions(due_row, 1_000)
+      assert due_actions.actions == [{:deliver_expired, due_now}]
+      refute match?([{:arm_timer, _, 0}], due_actions.actions)
+
+      {_store3, future_row} = persist([future])
+      future_actions = EffectProtocol.recovery_actions(future_row, 1_000)
+      assert future_actions.actions == [{:arm_timer, future, 1}]
+      {:arm_timer, ^future, remaining} = hd(future_actions.actions)
+      assert remaining > 0
+    end
+
+    test "anonymous after and named-nil after stay distinct" do
+      anon = intent(0, {:after, 10, :t}, due_at: 5_000)
+      named_nil = intent(0, {:after, nil, 10, :t}, due_at: 5_000)
+      refute anon.id === named_nil.id
+      refute anon.want === named_nil.want
+      {_store, row} = persist([anon, named_nil])
+      actions = EffectProtocol.recovery_actions(row, 1_000)
+      assert actions.actions == [{:arm_timer, anon, 4_000}, {:arm_timer, named_nil, 4_000}]
     end
   end
 
@@ -516,7 +513,51 @@ defmodule Crank.Server.EffectProtocolTest do
       {_id, 4, _, _} = after_third
       deferred = EffectProtocol.recovery_actions(after_third, 0)
       assert deferred.step == :deferred
-      assert deferred.actions == [rearm(timer, 2_000), queue(nxt)]
+      assert deferred.actions == [{:queue_next, nxt}]
+      refute Enum.any?(deferred.actions, &match?({:arm_timer, ^timer, _}, &1))
+    end
+  end
+
+  describe "due trigger is a one-step barrier" do
+    test "expired A, future B, next C returns only deliver_expired A" do
+      expired = intent(0, {:after, 50, :soon}, due_at: 100)
+      future = intent(0, {:after, :later, 5_000, :later}, due_at: 9_000)
+      nxt = intent(0, {:next, :go})
+      {store, row} = persist([expired, future, nxt])
+      actions = EffectProtocol.recovery_actions(row, 1_000)
+      assert actions == %{step: :deferred, actions: [{:deliver_expired, expired}]}
+      refute Enum.any?(actions.actions, &match?({:arm_timer, ^future, _}, &1))
+      refute Enum.any?(actions.actions, &match?({:queue_next, ^nxt}, &1))
+      {_id, version, snapshot, pending} = row
+      assert pending == [expired, future, nxt]
+      assert Store.load(store, :door) == {:ok, version, snapshot, pending}
+    end
+
+    test "future B and next C returns only queue_next C" do
+      future = intent(0, {:after, :later, 5_000, :later}, due_at: 9_000)
+      nxt = intent(0, {:next, :go})
+      {store, row} = persist([future, nxt])
+      actions = EffectProtocol.recovery_actions(row, 1_000)
+      assert actions == %{step: :deferred, actions: [{:queue_next, nxt}]}
+      refute Enum.any?(actions.actions, &match?({:arm_timer, ^future, _}, &1))
+      {_id, version, snapshot, pending} = row
+      assert pending == [future, nxt]
+      assert Store.load(store, :door) == {:ok, version, snapshot, pending}
+    end
+
+    test "no due trigger batches only future timer arms" do
+      first = intent(0, {:after, 10, :a}, due_at: 5_000)
+      second = intent(0, {:after, :b, 10, :b}, due_at: 6_000)
+      {_store, row} = persist([first, second])
+      actions = EffectProtocol.recovery_actions(row, 1_000)
+      assert actions.step == :deferred
+
+      assert actions.actions == [
+               {:arm_timer, first, 4_000},
+               {:arm_timer, second, 5_000}
+             ]
+
+      assert Enum.all?(actions.actions, fn {:arm_timer, _intent, remaining} -> remaining > 0 end)
     end
   end
 

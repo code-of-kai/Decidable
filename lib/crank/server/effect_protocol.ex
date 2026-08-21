@@ -24,14 +24,21 @@ defmodule Crank.Server.EffectProtocol do
   `{:claim_amo, id}` only: the executable want is `plan_claim_amo/2`'s
   `execute`, legal after that proposal commits. ALO recovery is
   `{:dispatch_alo, intent}` because ALO executes before completion CAS.
-  After that claim or complete CAS, the caller loads again and recomputes. Deferred timer / `{:next, _}` scheduling is
-  exposed only when no immediate remains and `engine: :running`.
-  `Store.load/2` already rejects timer / `:next` on `engine: {:off, _}`.
-  Handing such a corrupt row in anyway is not a protocol path: this
-  module raises rather than arming or omitting them. This module does
-  not dispatch. AMO CAS-before-dispatch and ALO dispatch-before-CAS are
-  Server integration orderings. Live `turn/2` does not call this. Does
-  not wire Server.
+  After that claim or complete CAS, the caller loads again and recomputes.
+
+  With no immediate left and `engine: :running`, recovery then takes one
+  earliest due trigger from the same pre-turn pending: `:next` is always
+  due; a timer is due when `due_at <= now_ms`. That step is
+  `{:deliver_expired, intent}` or `{:queue_next, intent}` alone. Future
+  timer arms (`{:arm_timer, intent, remaining}` with `remaining > 0`)
+  batch only when no due trigger remains. After a delivered trigger the
+  caller turn-CAS/reload/recomputes before any tail action from that
+  pending. `Store.load/2` already rejects timer / `:next` on
+  `engine: {:off, _}`. Handing such a corrupt row in anyway is not a
+  protocol path: this module raises rather than arming or omitting them.
+  This module does not dispatch. AMO CAS-before-dispatch and ALO
+  dispatch-before-CAS are Server integration orderings. Live `turn/2`
+  does not call this. Does not wire Server.
   """
 
   alias Crank.Recovery.Store
@@ -60,17 +67,10 @@ defmodule Crank.Server.EffectProtocol do
           next_pending: [intent()]
         }
 
-  @type deferred_fields :: %{
-          :id => term(),
-          :want => Store.dispatchable_want(),
-          :event => term(),
-          :target => term() | nil,
-          :due_at => integer() | nil,
-          :delivery => Store.delivery(),
-          optional(:remaining) => non_neg_integer()
-        }
-
-  @type deferred_step :: {:rearm_timer, deferred_fields()} | {:queue_next, deferred_fields()}
+  @type deferred_step ::
+          {:arm_timer, intent(), pos_integer()}
+          | {:deliver_expired, intent()}
+          | {:queue_next, intent()}
 
   @type recovery ::
           %{step: {:claim_amo, term()}}
@@ -125,7 +125,11 @@ defmodule Crank.Server.EffectProtocol do
 
     * AMO immediate: `%{step: {:claim_amo, id}}` (no want; execute is on the claim plan)
     * ALO immediate: `%{step: {:dispatch_alo, intent}}` (no deferred)
-    * no immediate, `engine: :running`: `%{step: :deferred, actions: [...]}`
+    * no immediate, `engine: :running`: `%{step: :deferred, actions: [...]}`.
+      One earliest due trigger is a barrier: `:next` is always due; a timer
+      is due when `due_at <= now_ms`. That actions list is then only
+      `{:deliver_expired, intent}` or `{:queue_next, intent}`. Future
+      timer arms batch only when no due trigger remains.
     * no immediate, `engine: {:off, _}`, empty pending: `%{step: :done}`
     * no immediate, `engine: {:off, _}`, leftover timer / `:next`: error
       (corrupt; `Store.load/2` already failed)
@@ -202,7 +206,7 @@ defmodule Crank.Server.EffectProtocol do
   end
 
   defp deferred_or_done(%{engine: :running}, pending, now_ms) do
-    %{step: :deferred, actions: Enum.map(pending, &deferred_step(&1, now_ms))}
+    %{step: :deferred, actions: deferred_actions(pending, now_ms)}
   end
 
   defp deferred_or_done(%{engine: {:off, _}}, [], _now_ms), do: %{step: :done}
@@ -224,28 +228,46 @@ defmodule Crank.Server.EffectProtocol do
   defp skip_immediate?(%{want: {:next, _}}), do: true
   defp skip_immediate?(%{want: _}), do: false
 
-  defp deferred_step(%{id: id, want: want, due_at: due_at, delivery: delivery}, now_ms) do
-    case want do
-      {:after, _ms, event} ->
-        {:rearm_timer, rearm_fields(id, want, event, nil, due_at, delivery, now_ms)}
-
-      {:after, name, _ms, event} ->
-        {:rearm_timer, rearm_fields(id, want, event, name, due_at, delivery, now_ms)}
-
-      {:next, event} ->
-        {:queue_next, deferred_fields(id, want, event, nil, due_at, delivery)}
+  defp deferred_actions(pending, now_ms) do
+    case Enum.drop_while(pending, &future_timer?(&1, now_ms)) do
+      [intent | _] -> [due_step(intent, now_ms)]
+      [] -> Enum.map(pending, &arm_future(&1, now_ms))
     end
   end
 
-  defp rearm_fields(id, want, event, target, due_at, delivery, now_ms) do
-    id
-    |> deferred_fields(want, event, target, due_at, delivery)
-    |> Map.put(:remaining, remaining(due_at, now_ms))
+  defp future_timer?(%{want: {:after, _, _}, due_at: due_at}, now_ms)
+       when is_integer(due_at) do
+    due_at > now_ms
   end
 
-  defp deferred_fields(id, want, event, target, due_at, delivery) do
-    %{id: id, want: want, event: event, target: target, due_at: due_at, delivery: delivery}
+  defp future_timer?(%{want: {:after, _, _, _}, due_at: due_at}, now_ms)
+       when is_integer(due_at) do
+    due_at > now_ms
   end
 
-  defp remaining(due_at, now_ms) when is_integer(due_at), do: max(due_at - now_ms, 0)
+  defp future_timer?(%{want: {:next, _}}, _now_ms), do: false
+
+  defp due_step(%{want: {:after, _, _}, due_at: due_at} = intent, now_ms)
+       when is_integer(due_at) and due_at <= now_ms do
+    {:deliver_expired, intent}
+  end
+
+  defp due_step(%{want: {:after, _, _, _}, due_at: due_at} = intent, now_ms)
+       when is_integer(due_at) and due_at <= now_ms do
+    {:deliver_expired, intent}
+  end
+
+  defp due_step(%{want: {:next, _}} = intent, _now_ms) do
+    {:queue_next, intent}
+  end
+
+  defp arm_future(%{want: {:after, _, _}, due_at: due_at} = intent, now_ms)
+       when is_integer(due_at) and due_at > now_ms do
+    {:arm_timer, intent, due_at - now_ms}
+  end
+
+  defp arm_future(%{want: {:after, _, _, _}, due_at: due_at} = intent, now_ms)
+       when is_integer(due_at) and due_at > now_ms do
+    {:arm_timer, intent, due_at - now_ms}
+  end
 end
