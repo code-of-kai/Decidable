@@ -615,6 +615,11 @@ defmodule Crank.Recovery.StoreTest do
       assert {:invalid_snapshot, ^bad} = assert_shared_error(:door, bad, [])
     end
 
+    test "module \"not-an-atom\" is the same error on validate, commit, and planted load" do
+      bad = %{module: "not-an-atom", state: :s, memory: %{}, visit_seq: 0, engine: :running}
+      assert {:invalid_snapshot, ^bad} = assert_shared_error(:door, bad, [])
+    end
+
     test "Store has no public apply_delta" do
       refute function_exported?(Store, :apply_delta, 2)
     end
@@ -646,7 +651,7 @@ defmodule Crank.Recovery.StoreTest do
 
     test "non-atom module does not call backend commit" do
       store = %Probe{from: self()}
-      bad = Map.put(snap(0), :module, "Crank.Examples.Door")
+      bad = %{module: "not-an-atom", state: :s, memory: %{}, visit_seq: 0, engine: :running}
       assert {:error, {:invalid_snapshot, ^bad}} = Store.commit(store, :door, 0, bad, [])
       refute_received :backend_commit
     end
@@ -932,9 +937,13 @@ defmodule Crank.Recovery.StoreTest do
 
     test "snapshot module must be an atom" do
       store = ETS.new()
-      bad = Map.put(snap(0), :module, "Crank.Examples.Door")
+      bad = %{module: "not-an-atom", state: :s, memory: %{}, visit_seq: 0, engine: :running}
       reason = refute_write(store, :door, 0, bad, [])
       assert {:invalid_snapshot, ^bad} = reason
+
+      assert_raise ArgumentError, fn ->
+        Store.snapshot!(bad)
+      end
     end
 
     test "%Crank{} is extra keys and is rejected; Crank.snapshot/1 is the codec" do
