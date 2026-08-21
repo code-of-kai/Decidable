@@ -58,8 +58,11 @@ defmodule Crank.MixProject do
   defp aliases do
     [
       "test.prop": ["test --include property"],
+      # Fail-fast: match Bandit.start_link so a bind failure (occupied port)
+      # exits Mix instead of hiding {:error, _} inside Agent state.
+      # TIDEWAVE_PORT defaults to 4001; bind stays IPv4 loopback.
       tidewave:
-        "run --no-halt -e 'Agent.start(fn -> Bandit.start_link(plug: Tidewave, port: 4001, ip: {127, 0, 0, 1}) end)'"
+        "run --no-halt -e '{:ok, _} = Bandit.start_link(plug: Tidewave, port: String.to_integer(System.get_env(\"TIDEWAVE_PORT\", \"4001\")), ip: {127, 0, 0, 1}); Process.sleep(:infinity)'"
     ]
   end
 
@@ -71,8 +74,9 @@ defmodule Crank.MixProject do
       {:ex_doc, "~> 0.34", only: :dev, runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
-      # Dev-only MCP runtime introspection (`mix tidewave`, port 4001).
-      # `only: :dev` keeps both out of the published Hex requirements.
+      # Dev-only MCP runtime introspection (`mix tidewave`, TIDEWAVE_PORT
+      # default 4001, 127.0.0.1). `only: :dev` keeps both out of the
+      # published Hex requirements.
       {:tidewave, "~> 0.9", only: :dev},
       {:bandit, "~> 1.12", only: :dev}
     ]
