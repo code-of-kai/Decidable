@@ -14,9 +14,21 @@ defmodule Crank.ClockTest do
     mono = Clock.monotonic(clock)
     now = System.system_time(:millisecond)
 
+    # Must go through Clock.unix_ms/1, not Native.unix_ms/1 directly:
+    # function_exported?/3 is false until Native is loaded, and the
+    # dispatcher used to fall back to monotonic on that miss.
     assert abs(unix - now) < 1_000
+    assert abs(unix - Native.unix_ms(nil)) < 1_000
     assert unix > 1_700_000_000_000
     assert mono < unix
+  end
+
+  defmodule MonoOnly do
+    def monotonic(_state), do: 42
+  end
+
+  test "unix_ms falls back to monotonic when the impl has no unix_ms/1" do
+    assert Clock.unix_ms({MonoOnly, nil}) == 42
   end
 
   test "Manual unix_ms and monotonic are the test counter" do

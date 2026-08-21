@@ -32,9 +32,15 @@ defmodule Crank.Clock do
   @doc """
   Reads unix milliseconds. Falls back to `monotonic/1` when the impl
   does not define `unix_ms/1`.
+
+  `function_exported?/3` is false for a module that is not yet loaded, so
+  this loads first. Otherwise Native's first `unix_ms/1` is mistaken for
+  monotonic-only and persisted deadlines are garbage.
   """
   @spec unix_ms(t()) :: integer()
   def unix_ms({mod, state}) when is_atom(mod) do
+    Code.ensure_loaded(mod)
+
     if function_exported?(mod, :unix_ms, 1) do
       mod.unix_ms(state)
     else

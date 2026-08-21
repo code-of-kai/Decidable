@@ -98,7 +98,7 @@ defmodule Crank.Journal do
   def put_deadline(nil, _id, _deadline), do: :ok
 
   def put_deadline(%mod{} = journal, id, deadline) do
-    if function_exported?(mod, :put_deadline, 3) do
+    if loaded_export?(mod, :put_deadline, 3) do
       _ = mod.put_deadline(journal, id, deadline)
     end
 
@@ -110,7 +110,7 @@ defmodule Crank.Journal do
   def get_deadline(nil, _id), do: :error
 
   def get_deadline(%mod{} = journal, id) do
-    if function_exported?(mod, :get_deadline, 2) do
+    if loaded_export?(mod, :get_deadline, 2) do
       mod.get_deadline(journal, id)
     else
       :error
@@ -122,7 +122,7 @@ defmodule Crank.Journal do
   def delete_deadline(nil, _id), do: :ok
 
   def delete_deadline(%mod{} = journal, id) do
-    if function_exported?(mod, :delete_deadline, 2) do
+    if loaded_export?(mod, :delete_deadline, 2) do
       _ = mod.delete_deadline(journal, id)
     end
 
@@ -139,10 +139,16 @@ defmodule Crank.Journal do
   def prune_through(nil, _machine_id, _visit_seq), do: :ok
 
   def prune_through(%mod{} = journal, machine_id, visit_seq) do
-    if function_exported?(mod, :prune_through, 3) do
+    if loaded_export?(mod, :prune_through, 3) do
       _ = mod.prune_through(journal, machine_id, visit_seq)
     end
 
     :ok
+  end
+
+  # `function_exported?/3` is false until the module is loaded.
+  defp loaded_export?(mod, fun, arity) do
+    Code.ensure_loaded(mod)
+    function_exported?(mod, fun, arity)
   end
 end

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`Clock.unix_ms/1` loads the impl before `function_exported?/3`.** Without that, an unloaded `Clock.Native` looks like a monotonic-only clock and the first persisted deadline is monotonic milliseconds (on this VM, `abs(unix-now)` was `2363786538243`). Journal optional deadline callbacks use the same load-then-export check.
+
 ### Changed
 
 - **Persisted deadlines are unix milliseconds**, not monotonic time. `Clock.unix_ms/1` is `System.system_time/1` on Native and the test counter on Manual.
