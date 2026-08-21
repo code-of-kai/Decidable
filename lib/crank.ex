@@ -352,7 +352,8 @@ defmodule Crank do
   @doc """
   Rebuilds a machine from a snapshot. Does not call `c:start/1` — the
   machine is resuming, not entering. Populates the `wants` cache (the
-  invariant) but executes nothing. Emits `[:crank, :resume]`.
+  invariant) but executes nothing. Pure: no clock, telemetry, or IO.
+  Process-shell resume telemetry lives on `Crank.Server.resume/2`.
 
   A snapshot written before `visit_seq` existed loads with `visit_seq: 0`.
 
@@ -361,16 +362,8 @@ defmodule Crank do
       :unlocked
   """
   @spec resume(snapshot()) :: t()
-  def resume(%{module: module, state: state, memory: memory} = snap) do
-    machine = hydrate(snap)
-
-    :telemetry.execute(
-      [:crank, :resume],
-      %{system_time: System.system_time()},
-      %{module: module, state: state, memory: memory}
-    )
-
-    machine
+  def resume(%{module: _module, state: _state, memory: _memory} = snap) do
+    hydrate(snap)
   end
 
   def resume(other) do
@@ -460,8 +453,7 @@ defmodule Crank do
             "returned invalid result: #{inspect(invalid)}"
   end
 
-  # Rebuilds a `%Crank{}` from a snapshot without emitting telemetry.
-  # `resume/1` wraps this and emits; `replay/3` uses it so the fold stays pure.
+  # Rebuilds a `%Crank{}` from a snapshot. Shared by `resume/1` and `replay/3`.
   defp hydrate(%{module: module, state: state, memory: memory} = snap) do
     validate_module!(module)
 

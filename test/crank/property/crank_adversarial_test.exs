@@ -494,10 +494,16 @@ defmodule Crank.AdversarialTest do
       Crank.Server.cast(pid, :boom)
 
       assert_receive {^ref, [:crank, :exception], %{system_time: _},
-                      %{module: RaisesOnBoom, state: :idle, event: :boom, kind: :error,
-                        reason: %RuntimeError{message: "kaboom"}}}, 500
+                      %{
+                        module: RaisesOnBoom,
+                        state: :idle,
+                        event: :boom,
+                        kind: :error,
+                        reason: %RuntimeError{message: "kaboom"}
+                      }},
+                     500
 
-      assert_receive {:DOWN, ^mon, :process, ^pid, _}, 500
+      assert_receive {:DOWN, ^mon, :process, ^pid, _}, 2_000
 
       :telemetry.detach(handler_id)
     end

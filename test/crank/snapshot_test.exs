@@ -39,6 +39,27 @@ defmodule Crank.SnapshotTest do
       assert loaded.visit_seq == 0
       assert loaded.wants == []
     end
+
+    test "load/1 does not emit [:crank, :resume]" do
+      ref = make_ref()
+      parent = self()
+      handler_id = "test-snapshot-load-#{inspect(ref)}"
+
+      :telemetry.attach(
+        handler_id,
+        [:crank, :resume],
+        fn event, measurements, metadata, _ ->
+          send(parent, {ref, event, measurements, metadata})
+        end,
+        nil
+      )
+
+      dumped = Door |> Crank.new() |> Crank.turn(:unlock) |> Snapshot.dump()
+      assert {:ok, _} = Snapshot.load(dumped)
+      refute_received {^ref, [:crank, :resume], _, _}
+
+      :telemetry.detach(handler_id)
+    end
   end
 
   describe "custom impl: migrate after a struct field is added" do

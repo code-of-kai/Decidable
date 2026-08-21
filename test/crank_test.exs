@@ -372,7 +372,7 @@ defmodule Crank.PureTest do
       assert Crank.resume(snap).engine == :running
     end
 
-    test "emits [:crank, :resume] telemetry" do
+    test "does not emit [:crank, :resume] telemetry" do
       ref = make_ref()
       parent = self()
       handler_id = "test-resume-#{inspect(ref)}"
@@ -389,8 +389,7 @@ defmodule Crank.PureTest do
       snap = Door |> Crank.new() |> Crank.turn(:unlock) |> Crank.snapshot()
       Crank.resume(snap)
 
-      assert_received {^ref, [:crank, :resume], %{system_time: _},
-                       %{module: Door, state: :unlocked, memory: %{}}}
+      refute_received {^ref, [:crank, :resume], _, _}
 
       :telemetry.detach(handler_id)
     end

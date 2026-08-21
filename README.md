@@ -216,7 +216,7 @@ State-specific data lives in the struct. Cross-cutting concerns live in `memory`
 `Crank.Server` emits four events automatically. Pure-mode `Crank.turn/2` emits none of them: the channel observes the adapter, it is not part of the machine's semantics. See the [Moore guide](guides/moore.md).
 
 - **`[:crank, :start]`** when a fresh machine boots, with `%{module, state, memory}`.
-- **`[:crank, :resume]`** when a machine is restored from a snapshot, with `%{module, state, memory}`.
+- **`[:crank, :resume]`** when `Crank.Server` restores a process from a snapshot, with `%{module, state, memory}`. Pure `Crank.resume/1` emits nothing.
 - **`[:crank, :transition]`** on every state change, with `%{module, from, to, old_state, new_state, event, memory, visit_seq}`. `from`/`to` are the historical keys; `old_state`/`new_state` are the same values.
 - **`[:crank, :exception]`** when `turn/3` raises, throws, or exits, with `%{module, state, event, memory, kind, reason, stacktrace}`. Emitted before the error re-raises and terminates the process.
 

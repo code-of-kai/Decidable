@@ -30,8 +30,8 @@ defmodule Crank.ServerTelemetryTest do
     {:ok, pid} = Crank.Server.start_link(Door, [])
     Crank.Server.turn(pid, :unlock)
 
-    assert_received {^ref, meta}
-    assert meta.module == Door
+    # Match on this test's module: other async cases also emit [:crank, :transition].
+    assert_receive {^ref, %{module: Door} = meta}, 1_000
     assert meta.from == :locked
     assert meta.to == :unlocked
     assert meta.old_state == :locked
@@ -40,7 +40,7 @@ defmodule Crank.ServerTelemetryTest do
     assert meta.visit_seq == 1
 
     Crank.Server.turn(pid, :open)
-    assert_received {^ref, meta2}
+    assert_receive {^ref, %{module: Door} = meta2}, 1_000
     assert meta2.from == :unlocked
     assert meta2.to == :opened
     assert meta2.visit_seq == 2

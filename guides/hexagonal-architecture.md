@@ -1,8 +1,8 @@
 # Hexagonal Architecture with Crank
 
-## A persistence adapter in 20 lines
+## An observer in 20 lines
 
-This module saves the vending machine's state to a database after every transition:
+This module **listens**. It is not a fail-closed persistence port. Installed `:telemetry` will catch a raised `Repo.insert!`, detach this handler, and let the machine continue. Use it for best-effort writes; put restorable snapshots on an explicit caller/`Crank.Server` persist step.
 
 ```elixir
 defmodule MyApp.VendingPersistence do
@@ -15,8 +15,13 @@ defmodule MyApp.VendingPersistence do
     )
   end
 
-  def handle(_event, _measurements, %{module: MyApp.VendingMachine, to: state, memory: memory}, _config) do
-    snapshot = %{module: MyApp.VendingMachine, state: state, memory: memory}
+  def handle(_event, _measurements, %{module: MyApp.VendingMachine, to: state, memory: memory} = meta, _config) do
+    snapshot = %{
+      module: MyApp.VendingMachine,
+      state: state,
+      memory: memory,
+      visit_seq: Map.get(meta, :visit_seq, 0)
+    }
 
     MyApp.Repo.insert!(
       %MyApp.MachineSnapshot{
@@ -33,7 +38,9 @@ defmodule MyApp.VendingPersistence do
 end
 ```
 
-The snapshot map — `%{module:, state:, memory:}` — is exactly the shape `Crank.resume/1` and `Crank.Server.resume/2` accept. Write it on every transition, read it back on restart. The README's [Persistence section](https://github.com/code-of-kai/crank#persistence) shows the restore side and compares this pattern to event sourcing and hybrid approaches.
+The snapshot map `%{module:, state:, memory:, visit_seq:}` is the shape `Crank.resume/1` and `Crank.Server.resume/2` accept. Omit `visit_seq` and restore rewinds effect identity to `0`. Write a restorable snapshot on every committed transition, read it back on restart. The README's [Persistence section](https://github.com/code-of-kai/crank#persistence) shows the restore side and compares this pattern to event sourcing and hybrid approaches.
+
+A telemetry handler is **not** that commit. It is an observer. The next section is about listening; do not treat `Repo.insert!` inside `handle/4` as fail-closed persistence.
 
 Call `MyApp.VendingPersistence.attach()` in application startup. The vending machine's `turn/3` has no idea this persistence exists. It never imports Ecto. It never calls `Repo`. The persistence adapter listens to domain events and acts on them. The database can be swapped, the schema can change, persistence can be removed entirely — and the domain model doesn't change.
 
@@ -68,13 +75,12 @@ Crank enforces this boundary automatically. `turn/3` returns data — it cannot 
                     │     (Process Shell)          │
                     │                               │
   cast/turn ───►   │  Crank.Server  (gen_statem)   │  ──────► executed wants
-                    │  Telemetry handlers           │  ──────► persistence
-                    │                               │  ──────► notifications
-                    │                               │  ──────► audit logs
+                    │  Telemetry handlers           │  ──────► notifications
+                    │  (observation only)           │  ──────► audit logs
                     └─────────────────────────────┘
 ```
 
-The inbound ports are `turn/3` (advance) and `reading/2` (observe). The outbound port is telemetry — every state transition emits `[:crank, :transition]`, and adapters listen and react.
+The inbound ports are `turn/3` (advance) and `reading/2` (observe). Telemetry is an outbound **observation** port: every process-shell transition emits `[:crank, :transition]`, and adapters may listen. It is not a durability port. A restorable snapshot belongs in an explicit persist step owned by the caller or `Crank.Server`, not in a handler that `:telemetry` will swallow.
 
 The domain model doesn't know who's listening or what they do. It just declares what happened.
 
@@ -90,7 +96,8 @@ Every state transition emits `[:crank, :transition]` with this metadata:
   from:   :idle,
   to:     :accepting,
   event:  {:coin, 25},
-  memory: %{price: 75, balance: 25, stock: 10, machine_id: "vm-001"}
+  memory: %{price: 75, balance: 25, stock: 10, machine_id: "vm-001"},
+  visit_seq: 1
 }
 ```
 
@@ -99,30 +106,21 @@ This is a domain event — a record of what just happened. It tells which module
 Two other telemetry events complete the picture:
 
 - **`[:crank, :start]`** — emitted in `init` when a machine is freshly started. Metadata: `%{module, state, memory}`.
-- **`[:crank, :resume]`** — emitted in `init` when a machine is restored from a snapshot. Metadata: `%{module, state, memory}`.
+- **`[:crank, :resume]`** — emitted by `Crank.Server` in `init` when a process is restored from a snapshot. Metadata: `%{module, state, memory}`. Pure `Crank.resume/1` emits nothing.
 
 ## When persistence fails
 
-The telemetry handler runs synchronously inside the `gen_statem` process. If `Repo.insert!` raises, the `gen_statem` process crashes. The supervisor restarts it.
+Installed `:telemetry` does **not** fail closed. If a handler raises, exits, or throws, telemetry catches it, detaches that handler, emits `[:telemetry, :handler, :failure]`, logs, runs remaining handlers, and returns `:ok` (`telemetry.erl` `execute/3`). The machine transition is already locally applied. The failed handler is gone for every later transition.
 
-This is usually the right behaviour — if a transition can't be persisted, the machine shouldn't continue as if it succeeded.
+So this is **not** true:
 
-**A consequence worth naming**: a crashing infrastructure adapter takes the *aggregate process* with it. Crank's port contract prevents the aggregate from importing infrastructure, but telemetry handlers run inline in the aggregate's process, so an adapter crash is NOT isolated from the domain runtime. Keep adapter handlers small, total where possible, and wrap risky work in `try`/`rescue` + logging when a handler failure shouldn't bring the aggregate down.
+- `Repo.insert!` in a `[:crank, :transition]` handler does not abort the transition.
+- A raised insert does not crash `Crank.Server`.
+- Telemetry cannot be the atomic coordinator for snapshot plus outbox plus audit.
 
-For non-fatal persistence:
+Use telemetry for observation (metrics, logs, notifications that may drop). Persist a restorable snapshot (including `visit_seq`) in an explicit port whose failure you control: the caller after `turn/2`, or a `Crank.Server` persist hook that runs as part of the process callback *before* you treat the visit as committed. A `save(snapshot)`-only observer still leaves a crash window between state and effects; that cutover is later work.
 
-```elixir
-def handle(_event, _measurements, %{module: MyApp.VendingMachine} = meta, _config) do
-  try do
-    do_persist(meta)
-  rescue
-    e ->
-      Logger.warning("Failed to persist vending transition: #{Exception.message(e)}")
-  end
-end
-```
-
-Choose deliberately. Don't rescue by default.
+Handler order is unspecified. Do not chain "persist then dispatch" as two handlers and expect a sequence.
 
 ## Notification adapter
 
