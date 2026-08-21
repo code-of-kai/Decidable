@@ -58,12 +58,32 @@ defmodule Crank.MixProject do
   defp aliases do
     [
       "test.prop": ["test --include property"],
-      # Fail-fast: match Bandit.start_link so a bind failure (occupied port)
-      # exits Mix instead of hiding {:error, _} inside Agent state.
-      # TIDEWAVE_PORT defaults to 4001; bind stays IPv4 loopback.
-      tidewave:
-        "run --no-halt -e '{:ok, _} = Bandit.start_link(plug: Tidewave, port: String.to_integer(System.get_env(\"TIDEWAVE_PORT\", \"4001\")), ip: {127, 0, 0, 1}); Process.sleep(:infinity)'"
+      # Fail-fast bind: require TIDEWAVE_PORT in 1..65535, match
+      # Bandit.start_link, then monitor the pid until :DOWN. No --no-halt:
+      # a MatchError or Mix.raise must exit Mix. Loopback stays 127.0.0.1.
+      tidewave: &tidewave/1
     ]
+  end
+
+  defp tidewave(_args) do
+    port = tidewave_port!()
+
+    Mix.Task.run("run", [
+      "-e",
+      "{:ok, pid} = Bandit.start_link(plug: Tidewave, port: #{port}, ip: {127, 0, 0, 1}); ref = Process.monitor(pid); receive do {:DOWN, ^ref, :process, ^pid, reason} -> exit(reason) end"
+    ])
+  end
+
+  defp tidewave_port! do
+    raw = System.get_env("TIDEWAVE_PORT", "4001")
+
+    case Integer.parse(raw) do
+      {port, ""} when port in 1..65_535 ->
+        port
+
+      _ ->
+        Mix.raise("TIDEWAVE_PORT must be an integer 1..65535, got: #{inspect(raw)}")
+    end
   end
 
   defp deps do
