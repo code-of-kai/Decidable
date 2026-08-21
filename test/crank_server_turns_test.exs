@@ -305,6 +305,13 @@ defmodule Crank.Server.TurnsTest do
   # ──────────────────────────────────────────────────────────────────────────
 
   describe "apply/1 — turn causes stop" do
+    test "turn_with_engine returns {:off, reason} without racing :DOWN" do
+      stopper = start_server!(Stoppable)
+
+      assert {%{state: :live, value: 0}, {:off, :planned_halt}} ==
+               Crank.Server.turn_with_engine(stopper, {:stop, :planned_halt})
+    end
+
     test "detects server stop and reports {:error, name, reason, results}" do
       door = start_server!(Door)
       stopper = start_server!(Stoppable)
@@ -946,6 +953,7 @@ defmodule Crank.Server.TurnsTest do
              "expected no function value in frame, got: #{inspect(frame)}"
 
       bytes = :erlang.term_to_binary(frame)
+
       refute :binary.match(bytes, secret) != :nomatch,
              "secret string leaked into frame metadata"
     end
@@ -973,6 +981,7 @@ defmodule Crank.Server.TurnsTest do
 
       # Encoded frame must be small (no captured binary).
       encoded_size = byte_size(:erlang.term_to_binary(frame))
+
       assert encoded_size < 10_000,
              "encoded frame size #{encoded_size} bytes; expected <10KB (large capture leaked?)"
     end

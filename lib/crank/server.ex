@@ -175,6 +175,19 @@ defmodule Crank.Server do
     :gen_statem.call(server, {:"$crank_turn", event}, timeout)
   end
 
+  @doc """
+  Like `turn/3`, but the reply is `{reading, engine}`.
+
+  `engine` is `:running` after `:next`/`:stay`, or `{:off, reason}` after
+  `{:stop, reason, memory}`. `Crank.Server.Turns` uses this so halt-on-stop
+  does not race a `:DOWN` receive.
+  """
+  @spec turn_with_engine(server(), term(), timeout()) ::
+          {term(), :running | {:off, term()}}
+  def turn_with_engine(server, event, timeout \\ 5_000) do
+    :gen_statem.call(server, {:"$crank_turn_engine", event}, timeout)
+  end
+
   @doc "Fire-and-forget variant. Returns `:ok` immediately. The caller never sees the reading."
   @spec cast(server(), term()) :: :ok
   def cast(server, event) do
@@ -407,35 +420,11 @@ defmodule Crank.Server.Adapter do
 
   @impl :gen_statem
   def handle_event({:call, from}, {:"$crank_turn", event}, state, data) do
-    case call_turn_with_limits(data, event, state) do
-      {:next, new_state, new_memory} ->
-        data = advance_visit(data, new_memory)
-        emit_transition(data, state, new_state, event)
-        reply = reading_of(data.module, new_state, new_memory)
-        {want_actions, data} = arm_wants(data, new_state)
+    handle_turn_call(from, event, state, data, :reading_only)
+  end
 
-        actions =
-          [{:reply, from, reply}] ++
-            cancel_stale_timeout(state, new_state) ++
-            want_actions
-
-        {:next_state, new_state, data, actions}
-
-      {:stay, new_memory} ->
-        reply = reading_of(data.module, state, new_memory)
-        {:keep_state, %{data | memory: new_memory}, [{:reply, from, reply}]}
-
-      :stay ->
-        reply = reading_of(data.module, state, data.memory)
-        {:keep_state_and_data, [{:reply, from, reply}]}
-
-      {:stop, reason, new_memory} ->
-        reply = reading_of(data.module, state, new_memory)
-        {:stop_and_reply, reason, [{:reply, from, reply}], %{data | memory: new_memory}}
-
-      other ->
-        raise_bad_turn(data.module, state, other)
-    end
+  def handle_event({:call, from}, {:"$crank_turn_engine", event}, state, data) do
+    handle_turn_call(from, event, state, data, :with_engine)
   end
 
   # Read-only projection — no turn/3, no state change, no telemetry
@@ -503,6 +492,50 @@ defmodule Crank.Server.Adapter do
   # ──────────────────────────────────────────────────────────────────────────
   # Helpers
   # ──────────────────────────────────────────────────────────────────────────
+
+  defp handle_turn_call(from, event, state, data, reply_mode) do
+    case call_turn_with_limits(data, event, state) do
+      {:next, new_state, new_memory} ->
+        data = advance_visit(data, new_memory)
+        emit_transition(data, state, new_state, event)
+
+        reply =
+          wrap_turn_reply(reply_mode, reading_of(data.module, new_state, new_memory), :running)
+
+        {want_actions, data} = arm_wants(data, new_state)
+
+        actions =
+          [{:reply, from, reply}] ++
+            cancel_stale_timeout(state, new_state) ++
+            want_actions
+
+        {:next_state, new_state, data, actions}
+
+      {:stay, new_memory} ->
+        reply = wrap_turn_reply(reply_mode, reading_of(data.module, state, new_memory), :running)
+        {:keep_state, %{data | memory: new_memory}, [{:reply, from, reply}]}
+
+      :stay ->
+        reply = wrap_turn_reply(reply_mode, reading_of(data.module, state, data.memory), :running)
+        {:keep_state_and_data, [{:reply, from, reply}]}
+
+      {:stop, reason, new_memory} ->
+        reply =
+          wrap_turn_reply(
+            reply_mode,
+            reading_of(data.module, state, new_memory),
+            {:off, reason}
+          )
+
+        {:stop_and_reply, reason, [{:reply, from, reply}], %{data | memory: new_memory}}
+
+      other ->
+        raise_bad_turn(data.module, state, other)
+    end
+  end
+
+  defp wrap_turn_reply(:reading_only, reading, _engine), do: reading
+  defp wrap_turn_reply(:with_engine, reading, engine), do: {reading, engine}
 
   defp route_turn(event, state, data) do
     case call_turn_with_limits(data, event, state) do

@@ -92,7 +92,7 @@ The current enforcement story (compile-time call-site checks, Boundary topology,
 
 **Why it matters.** Halt-on-first-stop is the documented contract. Race conditions in stop detection produce wrong failing-step attribution and can apply turns past the intended halt point.
 
-**Blocker.** Deterministic stop detection requires changing the reply contract. Today `gen_statem.call/3` returns whatever `c:reading/2` produces; the engine state is implicit. Embedding `{reading, engine}` in the reply would close the race but breaks the existing API. v2.1 is the right time to introduce a parallel `Crank.Server.turn_with_engine/3` (explicit two-tuple return) and migrate `Crank.Server.Turns` to use it. The `:DOWN`-based path stays as a fallback for the existing `turn/2,3` API.
+**Shipped.** `Crank.Server.turn_with_engine/3` returns `{reading, engine}`. `Crank.Server.Turns` uses it for domain stop. `turn/2,3` is unchanged. `:DOWN` remains the fallback for crashes that still replied.
 
 ---
 

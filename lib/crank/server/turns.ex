@@ -358,18 +358,18 @@ defmodule Crank.Server.Turns do
     track_ref(call_key, ref, name, server)
 
     try do
-      reading = Crank.Server.turn(server, event, timeout)
-
-      case check_for_down(ref) do
-        nil ->
-          # Server is alive (or any :DOWN for it arrives beyond the window,
-          # which would only happen for causes unrelated to this turn).
-          do_apply(rest, Map.put(results, name, reading), monitors, call_key, timeout)
-
-        reason ->
-          # Turn delivered the reading, but the server stopped as a
-          # consequence (e.g., stop_and_reply).
+      case Crank.Server.turn_with_engine(server, event, timeout) do
+        {reading, {:off, reason}} ->
           {:error, name, reason, Map.put(results, name, reading)}
+
+        {reading, :running} ->
+          case check_for_down(ref) do
+            nil ->
+              do_apply(rest, Map.put(results, name, reading), monitors, call_key, timeout)
+
+            reason ->
+              {:error, name, reason, Map.put(results, name, reading)}
+          end
       end
     catch
       :exit, exit_reason ->
@@ -528,6 +528,8 @@ defmodule Crank.Server.Turns do
   #
   # Returns the exit reason if :DOWN arrived, or nil if the server is
   # alive. Messages for other refs are left in the mailbox untouched.
+  # Domain `{:stop, reason, memory}` is detected via `turn_with_engine/3`.
+  # This window is the fallback for crashes that still replied.
   @down_wait_ms 25
 
   defp check_for_down(ref) do
@@ -539,5 +541,4 @@ defmodule Crank.Server.Turns do
       @down_wait_ms -> nil
     end
   end
-
 end
