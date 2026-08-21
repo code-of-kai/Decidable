@@ -47,11 +47,13 @@ defmodule Crank.Server.EffectPlanTest do
   defp default_delivery(_), do: :at_least_once
 
   defp assert_proposal(plan) do
-    assert Map.keys(plan) -- [:machine_id, :expected_version, :snapshot, :next_pending] == []
-    refute Map.has_key?(plan, :drain)
-    refute Map.has_key?(plan, :after_commit)
-    refute Map.has_key?(plan, :enqueue)
-    refute Map.has_key?(plan, :delta)
+    assert Enum.sort(Map.keys(plan)) == [
+             :expected_version,
+             :machine_id,
+             :next_pending,
+             :snapshot
+           ]
+
     plan
   end
 
@@ -61,6 +63,7 @@ defmodule Crank.Server.EffectPlanTest do
   end
 
   test "public API is plan_create/4 and plan_turn/4 only" do
+    Code.ensure_loaded!(EffectPlan)
     refute function_exported?(EffectPlan, :plan, 2)
     refute function_exported?(EffectPlan, :plan, 3)
     refute function_exported?(EffectPlan, :fold_wants, 1)
@@ -83,6 +86,15 @@ defmodule Crank.Server.EffectPlanTest do
     snapshot = snap(0)
 
     assert {:ok, 1} ==
+             Store.commit(
+               store,
+               plan.machine_id,
+               plan.expected_version,
+               plan.snapshot,
+               plan.next_pending
+             )
+
+    assert {:error, :conflict} ==
              Store.commit(
                store,
                plan.machine_id,
