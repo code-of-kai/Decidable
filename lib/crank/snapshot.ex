@@ -31,13 +31,21 @@ defmodule Crank.Snapshot do
   @doc "Dumps `machine` via `impl` (default `Crank.Snapshot.Plain`)."
   @spec dump(term(), module()) :: {:ok, dumped()} | {:error, term()}
   def dump(machine, impl \\ Crank.Snapshot.Plain) do
-    wrap_dump(impl.dump(machine))
+    with {:ok, machine} <- validate_machine(machine) do
+      wrap_dump(impl.dump(machine))
+    end
   end
 
   @doc "Loads a dumped snapshot via `impl` (default `Crank.Snapshot.Plain`)."
   @spec load(term(), module()) :: {:ok, Crank.t()} | {:error, term()}
   def load(dumped, impl \\ Crank.Snapshot.Plain) do
-    wrap_load(impl.load(dumped))
+    case dumped do
+      {version, _term} when is_integer(version) and version >= 1 ->
+        wrap_load(impl.load(dumped))
+
+      other ->
+        {:error, {:invalid_snapshot, other}}
+    end
   end
 
   @doc false

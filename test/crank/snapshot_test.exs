@@ -56,7 +56,16 @@ defmodule Crank.SnapshotTest do
     @impl true
     def dump(_machine), do: {:error, :unused}
     @impl true
-    def load(machine), do: {:ok, machine}
+    def load({_version, machine}), do: {:ok, machine}
+  end
+
+  defmodule TaggedCodec do
+    @moduledoc false
+    @behaviour Crank.Snapshot
+    @impl true
+    def dump(_machine), do: {:ok, {1, %{accepted: true}}}
+    @impl true
+    def load(_dumped), do: {:ok, Crank.new(Door)}
   end
 
   describe "Plain dump/load round trip" do
@@ -315,7 +324,8 @@ defmodule Crank.SnapshotTest do
         forged = :maps.remove(key, good)
         assert match?(%Crank{}, forged)
         assert {:error, {:invalid_machine, ^forged}} = Snapshot.dump(forged)
-        assert {:error, {:invalid_machine, ^forged}} = Snapshot.load(forged, ForgedLoad)
+        assert {:error, {:invalid_machine, ^forged}} = Snapshot.dump(forged, TaggedCodec)
+        assert {:error, {:invalid_machine, ^forged}} = Snapshot.load({1, forged}, ForgedLoad)
       end
 
       extra =
@@ -326,7 +336,17 @@ defmodule Crank.SnapshotTest do
 
       assert match?(%Crank{}, extra)
       assert {:error, {:invalid_machine, ^extra}} = Snapshot.dump(extra)
-      assert {:error, {:invalid_machine, ^extra}} = Snapshot.load(extra, ForgedLoad)
+      assert {:error, {:invalid_machine, ^extra}} = Snapshot.dump(extra, TaggedCodec)
+      assert {:error, {:invalid_machine, ^extra}} = Snapshot.load({1, extra}, ForgedLoad)
+    end
+
+    test "facade rejects a tagged codec dump of a forged machine and a non-envelope load" do
+      forged = :maps.remove(:module, Crank.new(Door))
+      assert {:error, {:invalid_machine, ^forged}} = Snapshot.dump(forged, TaggedCodec)
+      assert {:ok, {1, %{accepted: true}}} = Snapshot.dump(Crank.new(Door), TaggedCodec)
+      assert {:error, {:invalid_snapshot, :garbage}} = Snapshot.load(:garbage, TaggedCodec)
+      assert {:error, {:invalid_snapshot, {0, %{}}}} = Snapshot.load({0, %{}}, TaggedCodec)
+      assert {:ok, %Crank{}} = Snapshot.load({1, :ignored}, TaggedCodec)
     end
 
     test "wrap_load rejects malformed custom-codec Crank structs" do
@@ -343,28 +363,30 @@ defmodule Crank.SnapshotTest do
       for forged <- table do
         assert match?(%Crank{}, forged)
         assert {:error, _} = Snapshot.dump(forged)
-        assert {:error, _} = Snapshot.load(forged, ForgedLoad)
+        assert {:error, _} = Snapshot.load({1, forged}, ForgedLoad)
       end
 
       assert {:error, {:invalid_module, "Door"}} =
                Snapshot.dump(%{good | module: "Door"})
 
       assert {:error, {:invalid_module, "Door"}} =
-               Snapshot.load(%{good | module: "Door"}, ForgedLoad)
+               Snapshot.load({1, %{good | module: "Door"}}, ForgedLoad)
 
       assert {:error, {:invalid_visit, -1}} = Snapshot.dump(%{good | visit_seq: -1})
-      assert {:error, {:invalid_visit, -1}} = Snapshot.load(%{good | visit_seq: -1}, ForgedLoad)
+
+      assert {:error, {:invalid_visit, -1}} =
+               Snapshot.load({1, %{good | visit_seq: -1}}, ForgedLoad)
 
       assert {:error, {:invalid_engine, :bogus}} = Snapshot.dump(%{good | engine: :bogus})
 
       assert {:error, {:invalid_engine, :bogus}} =
-               Snapshot.load(%{good | engine: :bogus}, ForgedLoad)
+               Snapshot.load({1, %{good | engine: :bogus}}, ForgedLoad)
 
       assert {:error, {:invalid_machine, %{wants: :nope}}} =
                Snapshot.dump(%{good | wants: :nope})
 
       assert {:error, {:invalid_machine, %{wants: :nope}}} =
-               Snapshot.load(%{good | wants: :nope}, ForgedLoad)
+               Snapshot.load({1, %{good | wants: :nope}}, ForgedLoad)
     end
 
     test "fresh BEAM loads a portable dump" do

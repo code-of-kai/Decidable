@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Forged `%Crank{}` structs no longer dump or wrap_load.** `Plain.dump/1` requires the exact six Crank keys and structural field invariants before `Crank.snapshot/1`; missing or extra keys are `{:invalid_machine, machine}`, not a `KeyError`. Facade `load/2` applies the same gate before `{:ok, machine}`. `Snapshot.load/2` takes `term()`.
+- **Forged `%Crank{}` structs no longer dump or wrap_load.** The facade validates the exact six Crank keys and basic fields before `impl.dump/1`, so a tagged custom codec cannot accept a forged machine. `Plain.dump/1` is independently safe. Facade `load/2` requires a positive-version `{version, term}` envelope before delegation, then the same `Crank.t` gate before `{:ok, machine}`.
 - **`mix tidewave` fail-fast on bind.** `TIDEWAVE_PORT` must be an integer `1..65535` (default 4001). `{:ok, pid} = Bandit.start_link(...)` on `{127, 0, 0, 1}`, then Mix monitors that pid until `:DOWN` and exits with the reason. There is no `--no-halt` and no `Agent.start`. Occupied, `0`, `65536`, and non-integer ports exit nonzero.
 - **Resume emits one timer action per effect id.** `Effects.plan_resume/3` merges restored pending with current wants, keeps the restored deadline on the same id (anonymous and named), re-arms undeclared restored timers, and does not concatenate a fresh full-duration `arm_wants` action. Same name with a new id still replaces. No journal still uses the snapshot deadline.
 - **`Crank.Server.snapshot/1` includes `pending`.** Named timeouts that outlive the arming state's `wants/2` re-arm on `resume/2` from that map. `Crank.snapshot/1` stays domain-only.
