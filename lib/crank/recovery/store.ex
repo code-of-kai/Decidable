@@ -14,11 +14,15 @@ defmodule Crank.Recovery.Store do
   `validate/3` is the single gate for snapshot plus pending. `commit/5`
   and `load/2` both run it. Invalid input does not raise: it returns
   `{:error, {:invalid_pending, _}}`, `{:error, {:invalid_snapshot, _}}`,
-  `{:error, {:invalid_id, _}}`, or `{:error, {:invalid_version, _}}` and
-  does not write. A backend object that is not
+  `{:error, {:invalid_id, _}}`, `{:error, {:invalid_version, _}}`, or a
+  portable-term tag (`{:runtime_handle, _, _}`, `{:improper_list, _, _}`)
+  and does not write. A backend object that is not
   `{id, version, snapshot, pending}` is `{:error, {:invalid_row, row}}`
   from the backend; `load/2` does not raise on it. Extra snapshot keys
-  are rejected, not dropped.
+  are rejected, not dropped. The whole row is portable: `machine_id`,
+  snapshot state/memory/off reason, and every persisted want payload
+  reject pid, port, ref, and fun. Snapshot shape is
+  `Crank.Snapshot.Payload` (atom module, no callback loading).
   `expected_version` is an integer `>= 0`; a loaded version must be an
   integer `> 0`. Durable `{:send, dest, _}` dests are registered names
   (`atom` or `{atom, node}`), never a raw pid. The backend stores the
@@ -27,6 +31,7 @@ defmodule Crank.Recovery.Store do
   """
 
   alias Crank.Journal
+  alias Crank.Snapshot.Payload
 
   @typedoc "Monotonic store version for one `machine_id`. `0` means not stored."
   @type version :: non_neg_integer()
@@ -97,7 +102,11 @@ defmodule Crank.Recovery.Store do
   whose name matches an earlier one by `===` (`1` and `1.0` are distinct).
   """
   @type pending_error ::
-          {:malformed, term()} | {:duplicate, term()} | {:duplicate_timer, term()}
+          {:malformed, term()}
+          | {:duplicate, term()}
+          | {:duplicate_timer, term()}
+          | {:runtime_handle, [term()], term()}
+          | {:improper_list, [term()], term()}
 
   @typedoc """
   Why `validate/3` rejected a row. Used as the `{:error, reason}` of both
@@ -108,10 +117,14 @@ defmodule Crank.Recovery.Store do
           | {:invalid_snapshot, term()}
           | {:invalid_id, term()}
           | {:invalid_version, term()}
+          | {:invalid_module, term()}
+          | {:invalid_visit, term()}
+          | {:invalid_engine, term()}
+          | {:runtime_handle, [term()], term()}
+          | {:improper_list, [term()], term()}
 
   @type t :: struct()
 
-  @snapshot_keys [:module, :state, :memory, :visit_seq, :engine]
   @intent_keys [:id, :want, :due_at, :delivery]
 
   @callback load(t(), machine_id()) ::
@@ -182,28 +195,20 @@ defmodule Crank.Recovery.Store do
   Accepts the canonical current projection (`Crank.snapshot/1`):
   `module, state, memory, visit_seq, engine`. `Crank.Snapshot` is the
   versioned codec (Store B), not this gate.
-  Extra keys are rejected. Raises `ArgumentError` when required fields are
-  missing, extra, or `engine` is not `:running | {:off, term()}`. Does not
-  inspect pending. Prefer `validate/3` on the Store commit/load path.
+  Extra keys and runtime handles are rejected. Raises `ArgumentError`
+  when `Crank.Snapshot.Payload.validate/1` fails. Does not inspect
+  pending. Prefer `validate/3` on the Store commit/load path.
   """
   @spec snapshot!(map()) :: snapshot()
-  def snapshot!(
-        %{module: module, state: _, memory: _, visit_seq: visit, engine: engine} = snapshot
-      )
-      when is_integer(visit) and visit >= 0 do
-    extras = Map.drop(snapshot, @snapshot_keys)
+  def snapshot!(snapshot) do
+    case Payload.validate(snapshot) do
+      {:ok, payload} ->
+        payload
 
-    if map_size(extras) == 0 and is_atom(module) and valid_engine?(engine) do
-      Map.take(snapshot, @snapshot_keys)
-    else
-      raise ArgumentError,
-            "Recovery.Store snapshot requires exact keys module, state, memory, visit_seq (>= 0), and engine :running | {:off, term()}, got: #{inspect(snapshot)}"
+      {:error, _reason} ->
+        raise ArgumentError,
+              "Recovery.Store snapshot requires exact keys module, state, memory, visit_seq (>= 0), and engine :running | {:off, term()} with no runtime handles, got: #{inspect(snapshot)}"
     end
-  end
-
-  def snapshot!(other) do
-    raise ArgumentError,
-          "Recovery.Store snapshot requires module, state, memory, visit_seq (>= 0), and engine, got: #{inspect(other)}"
   end
 
   @doc """
@@ -215,7 +220,8 @@ defmodule Crank.Recovery.Store do
   @spec validate(machine_id(), term(), term()) ::
           {:ok, snapshot(), [intent()]} | {:error, row_error()}
   def validate(machine_id, snapshot, pending) do
-    with {:ok, snapshot} <- validate_snapshot(snapshot),
+    with :ok <- portable_id(machine_id),
+         {:ok, snapshot} <- Payload.validate(snapshot),
          {:ok, pending} <- validate_pending(machine_id, snapshot, pending) do
       {:ok, snapshot, pending}
     end
@@ -235,32 +241,12 @@ defmodule Crank.Recovery.Store do
   defp valid_load_version?(version) when is_integer(version) and version > 0, do: true
   defp valid_load_version?(_version), do: false
 
-  defp validate_snapshot(
-         %{module: module, state: _, memory: _, visit_seq: visit, engine: engine} = snapshot
-       )
-       when is_integer(visit) and visit >= 0 do
-    extras = Map.drop(snapshot, @snapshot_keys)
-
-    cond do
-      map_size(extras) > 0 ->
-        {:error, {:invalid_snapshot, snapshot}}
-
-      not is_atom(module) ->
-        {:error, {:invalid_snapshot, snapshot}}
-
-      not valid_engine?(engine) ->
-        {:error, {:invalid_snapshot, snapshot}}
-
-      true ->
-        {:ok, Map.take(snapshot, @snapshot_keys)}
+  defp portable_id(id) do
+    case Payload.portable(id, [:machine_id]) do
+      :ok -> :ok
+      {:error, reason} -> {:error, {:invalid_id, reason}}
     end
   end
-
-  defp validate_snapshot(other), do: {:error, {:invalid_snapshot, other}}
-
-  defp valid_engine?(:running), do: true
-  defp valid_engine?({:off, _reason}), do: true
-  defp valid_engine?(_engine), do: false
 
   # MapSet membership is `=:=` (`===`): `1` and `1.0` are distinct ids and names.
   defp validate_pending(machine_id, snapshot, pending) when is_list(pending) do
@@ -338,12 +324,22 @@ defmodule Crank.Recovery.Store do
         {:error, {:invalid_pending, {:malformed, intent}}}
 
       true ->
-        {:ok, %{id: id, want: want, due_at: due_at, delivery: delivery}}
+        portable_want(intent)
     end
   end
 
   defp normalize_intent(other, _machine_id, _snapshot) do
     {:error, {:invalid_pending, {:malformed, other}}}
+  end
+
+  defp portable_want(%{id: id, want: want, due_at: due_at, delivery: delivery}) do
+    case Payload.portable(want, [:want]) do
+      :ok ->
+        {:ok, %{id: id, want: want, due_at: due_at, delivery: delivery}}
+
+      {:error, reason} ->
+        {:error, {:invalid_pending, reason}}
+    end
   end
 
   defp valid_effect_id?(machine_id, visit_seq, want, id) do

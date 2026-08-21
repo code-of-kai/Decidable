@@ -74,6 +74,11 @@ defmodule Crank.Recovery.StoreTest do
   defp tagged_row_error?({:invalid_snapshot, _}), do: true
   defp tagged_row_error?({:invalid_id, _}), do: true
   defp tagged_row_error?({:invalid_version, _}), do: true
+  defp tagged_row_error?({:invalid_module, _}), do: true
+  defp tagged_row_error?({:invalid_engine, _}), do: true
+  defp tagged_row_error?({:invalid_visit, _}), do: true
+  defp tagged_row_error?({:runtime_handle, _, _}), do: true
+  defp tagged_row_error?({:improper_list, _, _}), do: true
   defp tagged_row_error?(_), do: false
 
   defp plant(%ETS{table: table}, id, version, snapshot, pending) do
@@ -584,7 +589,7 @@ defmodule Crank.Recovery.StoreTest do
       store = ETS.new()
       bad = snap(0, engine: :bogus)
       reason = refute_write(store, :door, 0, bad, [])
-      assert {:invalid_snapshot, ^bad} = reason
+      assert {:invalid_engine, :bogus} = reason
       assert :not_found == Store.load(store, :door)
     end
 
@@ -612,12 +617,12 @@ defmodule Crank.Recovery.StoreTest do
 
     test "engine :bogus is the same error on validate, commit, and load" do
       bad = snap(0, engine: :bogus)
-      assert {:invalid_snapshot, ^bad} = assert_shared_error(:door, bad, [])
+      assert {:invalid_engine, :bogus} = assert_shared_error(:door, bad, [])
     end
 
     test "module \"not-an-atom\" is the same error on validate, commit, and planted load" do
       bad = %{module: "not-an-atom", state: :s, memory: %{}, visit_seq: 0, engine: :running}
-      assert {:invalid_snapshot, ^bad} = assert_shared_error(:door, bad, [])
+      assert {:invalid_module, "not-an-atom"} = assert_shared_error(:door, bad, [])
     end
 
     test "Store has no public apply_delta" do
@@ -636,7 +641,7 @@ defmodule Crank.Recovery.StoreTest do
     test "engine :bogus does not call backend commit" do
       store = %Probe{from: self()}
       bad = snap(0, engine: :bogus)
-      assert {:error, {:invalid_snapshot, ^bad}} = Store.commit(store, :door, 0, bad, [])
+      assert {:error, {:invalid_engine, :bogus}} = Store.commit(store, :door, 0, bad, [])
       refute_received :backend_commit
     end
 
@@ -652,7 +657,7 @@ defmodule Crank.Recovery.StoreTest do
     test "non-atom module does not call backend commit" do
       store = %Probe{from: self()}
       bad = %{module: "not-an-atom", state: :s, memory: %{}, visit_seq: 0, engine: :running}
-      assert {:error, {:invalid_snapshot, ^bad}} = Store.commit(store, :door, 0, bad, [])
+      assert {:error, {:invalid_module, "not-an-atom"}} = Store.commit(store, :door, 0, bad, [])
       refute_received :backend_commit
     end
 
@@ -761,7 +766,7 @@ defmodule Crank.Recovery.StoreTest do
       bad = snap(0, engine: :bogus)
       plant(store, :door, 1, bad, [])
 
-      assert {:error, {:invalid_snapshot, ^bad}} = Store.load(store, :door)
+      assert {:error, {:invalid_engine, :bogus}} = Store.load(store, :door)
     end
 
     test "planted version 0 fails closed" do
@@ -979,7 +984,7 @@ defmodule Crank.Recovery.StoreTest do
       store = ETS.new()
       bad = %{module: "not-an-atom", state: :s, memory: %{}, visit_seq: 0, engine: :running}
       reason = refute_write(store, :door, 0, bad, [])
-      assert {:invalid_snapshot, ^bad} = reason
+      assert {:invalid_module, "not-an-atom"} = reason
 
       assert_raise ArgumentError, fn ->
         Store.snapshot!(bad)
@@ -994,6 +999,78 @@ defmodule Crank.Recovery.StoreTest do
       snapshot = Crank.snapshot(machine)
       assert {:ok, 1} == Store.commit(store, :door, 0, snapshot, [])
       assert {:ok, 1, ^snapshot, []} = Store.load(store, :door)
+    end
+  end
+
+  describe "portable recovery row" do
+    defmodule BoomOff do
+      @moduledoc false
+      use Crank
+      @impl true
+      def start(_), do: raise("start")
+      @impl true
+      def turn(_event, _state, memory), do: {:stay, memory}
+      @impl true
+      def wants(_state, _memory), do: raise("wants")
+    end
+
+    test "pid in snapshot memory does not call backend and planted load fails closed" do
+      pid = self()
+      bad = snap(0, memory: %{p: pid})
+      store = %Probe{from: self()}
+
+      assert {:error, {:runtime_handle, [:memory, :p], ^pid}} =
+               Store.commit(store, :door, 0, bad, [])
+
+      refute_received :backend_commit
+
+      ets = ETS.new()
+      plant(ets, :door, 1, bad, [])
+      assert {:error, {:runtime_handle, [:memory, :p], ^pid}} = Store.load(ets, :door)
+      assert_raise ArgumentError, fn -> Store.snapshot!(bad) end
+    end
+
+    test "machine_id pid, send message pid, timer ref, and telemetry fun do not write" do
+      store = ETS.new()
+      snapshot = snap(0)
+      pid = self()
+      ref = make_ref()
+      fun = fn -> :ok end
+
+      assert {:error, {:invalid_id, {:runtime_handle, [:machine_id], ^pid}}} =
+               Store.commit(store, pid, 0, snapshot, [])
+
+      send_i = intent(0, {:send, :mailbox, pid})
+
+      assert {:error, {:invalid_pending, {:runtime_handle, [:want, 2], ^pid}}} =
+               Store.commit(store, :door, 0, snapshot, [send_i])
+
+      timer = intent(0, {:after, 10, ref}, due_at: 1)
+
+      assert {:error, {:invalid_pending, {:runtime_handle, [:want, 2], ^ref}}} =
+               Store.commit(store, :door, 0, snap(0), [timer])
+
+      telem = intent(0, {:telemetry, [:door, :x], %{}, %{k: fun}})
+
+      assert {:error, {:invalid_pending, {:runtime_handle, [:want, 3, :k], ^fun}}} =
+               Store.commit(store, :door, 0, snap(0), [telem])
+
+      assert :not_found == Store.load(store, :door)
+    end
+
+    test "off validation never invokes module callbacks" do
+      off = %{
+        module: BoomOff,
+        state: :idle,
+        memory: %{},
+        visit_seq: 0,
+        engine: {:off, :planned}
+      }
+
+      assert {:ok, ^off, []} = Store.validate(:door, off, [])
+      store = ETS.new()
+      assert {:ok, 1} == Store.commit(store, :door, 0, off, [])
+      assert {:ok, 1, ^off, []} = Store.load(store, :door)
     end
   end
 

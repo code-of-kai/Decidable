@@ -38,7 +38,9 @@ sequence so the current visit is not re-fired on resume.
 Crash-safe recovery is `Crank.Recovery.Store`: one `commit/5` of snapshot
 plus the complete ordered live pending list. Codec version on
 `Crank.Snapshot.Plain` is not the Store CAS version. Pending never enters
-`Snapshot.dump/1`. `Store.ETS` creates with `:ets.insert_new/2` and updates
+`Snapshot.dump/1`. `Crank.Snapshot.Payload` is the callback-free five-key
+gate Store and Plain share: atom module, no `wants/2`, no runtime handles
+in the snapshot or in persisted want payloads. `Store.ETS` creates with `:ets.insert_new/2` and updates
 with `:ets.select_replace/2`; lookup-then-insert is not CAS. A `nil` store
 is `{:error, :no_store}`, not `:not_found`. The Server is not wired to it
 yet.
