@@ -194,6 +194,50 @@ defmodule Crank do
   # Public API
   # ──────────────────────────────────────────────────────────────────────────
 
+  @typedoc """
+  Result of building a `%Crank{}` from `c:start/1` without raising.
+
+  Callback exceptions from `start/1` or `wants/2` are not classified here;
+  they propagate as the callback raised them.
+  """
+  @type instantiate_result ::
+          {:ok, t()}
+          | {:stop, term()}
+          | {:error, {:invalid_start, term()}}
+          | {:error, {:missing_turn, module()}}
+
+  @doc """
+  Builds a `%Crank{}` from `c:start/1`. Typed outcome for process shells.
+
+  `new/2` is the raising form. Raised errors from `start/1` or `wants/2`
+  are not wrapped.
+  """
+  @spec instantiate(module(), term()) :: instantiate_result()
+  def instantiate(module, args \\ []) do
+    Code.ensure_loaded(module)
+
+    if function_exported?(module, :turn, 3) do
+      case module.start(args) do
+        {:ok, state, memory} ->
+          {:ok,
+           %__MODULE__{
+             module: module,
+             state: state,
+             memory: memory,
+             wants: wants_for(module, state, memory)
+           }}
+
+        {:stop, reason} ->
+          {:stop, reason}
+
+        other ->
+          {:error, {:invalid_start, other}}
+      end
+    else
+      {:error, {:missing_turn, module}}
+    end
+  end
+
   @doc """
   Creates a new machine. Calls `c:start/1`, fires `c:wants/2` for the initial state.
 
@@ -202,24 +246,21 @@ defmodule Crank do
   """
   @spec new(module(), term()) :: t()
   def new(module, args \\ []) do
-    validate_module!(module)
-
-    case module.start(args) do
-      {:ok, state, memory} ->
-        %__MODULE__{
-          module: module,
-          state: state,
-          memory: memory,
-          wants: wants_for(module, state, memory)
-        }
+    case instantiate(module, args) do
+      {:ok, machine} ->
+        machine
 
       {:stop, reason} ->
         raise ArgumentError,
               "#{inspect(module)}.start/1 returned {:stop, #{inspect(reason)}}"
 
-      other ->
+      {:error, {:invalid_start, other}} ->
         raise ArgumentError,
               "#{inspect(module)}.start/1 returned invalid result: #{inspect(other)}"
+
+      {:error, {:missing_turn, ^module}} ->
+        raise ArgumentError,
+              "#{inspect(module)} does not implement the Crank behaviour (missing turn/3)"
     end
   end
 

@@ -81,9 +81,10 @@ defmodule Crank.Server do
       words via `:erlang.system_info(:wordsize)` before being passed to
       `Process.flag(:max_heap_size, _)`. In Mode A (no `:turn_timeout`) the
       cap applies to the gen_statem process itself. In Mode B the cap
-      applies to the worker task that runs `turn/3`.
-    * `:turn_timeout` — milliseconds; if set, every `turn/3` call runs in a
-      `Task.Supervisor.async_nolink/3` worker that is killed on timeout.
+      applies to the worker task that runs `Crank.turn/2` on a `%Crank{}`.
+    * `:turn_timeout` — milliseconds; if set, every `Crank.turn/2` (including
+      `wants/2` cache rebuild) runs in a `Task.Supervisor.async_nolink/3`
+      worker that is killed on timeout.
       Without this, no worker is spawned and behaviour is unchanged from
       pre-resource-limits Crank.Server (Mode A).
   """
@@ -304,30 +305,31 @@ defmodule Crank.Server.Adapter do
   def init({:start, module, args, extras}) do
     extras = normalize_extras(extras, module)
     apply_mode_a_heap_cap!(extras.resource_limits)
-    Code.ensure_loaded(module)
 
-    if function_exported?(module, :turn, 3) do
-      case construct_new(module, args) do
-        {:ok, machine} ->
-          emit(:start, %{module: module, state: machine.state, memory: machine.memory})
+    case Crank.instantiate(module, args) do
+      {:ok, machine} ->
+        emit(:start, %{module: module, state: machine.state, memory: machine.memory})
 
-          data = %__MODULE__{
-            machine: machine,
-            resource_limits: extras.resource_limits,
-            journal: extras.journal,
-            id: extras.id,
-            delivery: extras.delivery,
-            clock: extras.clock
-          }
+        data = %__MODULE__{
+          machine: machine,
+          resource_limits: extras.resource_limits,
+          journal: extras.journal,
+          id: extras.id,
+          delivery: extras.delivery,
+          clock: extras.clock
+        }
 
-          {actions, data} = arm_wants(data)
-          {:ok, machine.state, data, actions}
+        {actions, data} = arm_wants(data)
+        {:ok, machine.state, data, actions}
 
-        {:stop, reason} ->
-          {:stop, reason}
-      end
-    else
-      {:stop, {:bad_module, module}}
+      {:stop, reason} ->
+        {:stop, reason}
+
+      {:error, {:invalid_start, other}} ->
+        {:stop, {:bad_start_result, other}}
+
+      {:error, {:missing_turn, module}} ->
+        {:stop, {:bad_module, module}}
     end
   end
 
@@ -341,22 +343,29 @@ defmodule Crank.Server.Adapter do
 
     if function_exported?(module, :turn, 3) do
       machine = Crank.resume(snapshot)
-      emit(:resume, %{module: module, state: state, memory: memory})
 
-      pending = restore_pending(snapshot)
+      case machine.engine do
+        {:off, reason} ->
+          {:stop, {:already_off, reason}}
 
-      data = %__MODULE__{
-        machine: machine,
-        resource_limits: extras.resource_limits,
-        journal: extras.journal,
-        id: extras.id,
-        delivery: extras.delivery,
-        clock: extras.clock,
-        pending: pending
-      }
+        :running ->
+          emit(:resume, %{module: module, state: state, memory: memory})
 
-      {actions, pending} = Effects.plan_resume(pending, machine.wants, effect_ctx(data))
-      {:ok, machine.state, %{data | pending: pending}, actions}
+          pending = restore_pending(snapshot)
+
+          data = %__MODULE__{
+            machine: machine,
+            resource_limits: extras.resource_limits,
+            journal: extras.journal,
+            id: extras.id,
+            delivery: extras.delivery,
+            clock: extras.clock,
+            pending: pending
+          }
+
+          {actions, pending} = Effects.plan_resume(pending, machine.wants, effect_ctx(data))
+          {:ok, machine.state, %{data | pending: pending}, actions}
+      end
     else
       {:stop, {:bad_module, module}}
     end
@@ -364,12 +373,6 @@ defmodule Crank.Server.Adapter do
 
   # Backwards-compatible 2-element shape (no extras).
   def init({:resume, snapshot}), do: init({:resume, snapshot, %{}})
-
-  defp construct_new(module, args) do
-    {:ok, Crank.new(module, args)}
-  rescue
-    e in ArgumentError -> {:stop, {:bad_start_result, e}}
-  end
 
   defp normalize_extras(resource_limits, default_id) when is_list(resource_limits) do
     normalize_extras(%{resource_limits: resource_limits}, default_id)
@@ -491,7 +494,7 @@ defmodule Crank.Server.Adapter do
   # Helpers
   # ──────────────────────────────────────────────────────────────────────────
 
-  defp handle_turn_call(from, event, state, data, reply_mode) do
+  defp handle_turn_call(from, event, _state, data, reply_mode) do
     case call_turn_with_limits(data, event) do
       %Crank{engine: {:off, reason}} = new ->
         data = %{data | machine: new}
@@ -510,7 +513,7 @@ defmodule Crank.Server.Adapter do
 
           actions =
             [{:reply, from, reply}] ++
-              cancel_stale_timeout(state, new.state) ++
+              cancel_stale_timeout(old.state, new.state) ++
               want_actions
 
           {:next_state, new.state, data, actions}
@@ -523,7 +526,7 @@ defmodule Crank.Server.Adapter do
   defp wrap_turn_reply(:reading_only, reading, _engine), do: reading
   defp wrap_turn_reply(:with_engine, reading, engine), do: {reading, engine}
 
-  defp route_turn(event, state, data) do
+  defp route_turn(event, _state, data) do
     case call_turn_with_limits(data, event) do
       %Crank{engine: {:off, reason}} = new ->
         {:stop, reason, %{data | machine: new}}
@@ -536,7 +539,7 @@ defmodule Crank.Server.Adapter do
           data = drop_state_kind_pending(data)
           emit_transition(data, old.state, new.state, event)
           {want_actions, data} = arm_wants(data)
-          actions = cancel_stale_timeout(state, new.state) ++ want_actions
+          actions = cancel_stale_timeout(old.state, new.state) ++ want_actions
           {:next_state, new.state, data, actions}
         else
           {:keep_state, data}

@@ -256,6 +256,28 @@ defmodule Crank.PureTest do
   # ──────────────────────────────────────────────────────────────────────────
 
   describe "error paths" do
+    test "instantiate returns typed stop without raising" do
+      defmodule FailStartTyped do
+        use Crank
+        def start(_), do: {:stop, :bad_config}
+        def turn(_, _, m), do: {:stay, m}
+      end
+
+      assert {:stop, :bad_config} = Crank.instantiate(FailStartTyped)
+    end
+
+    test "instantiate does not wrap a raised start/1" do
+      defmodule BoomStartTyped do
+        use Crank
+        def start(_), do: raise("start boom")
+        def turn(_, _, m), do: {:stay, m}
+      end
+
+      assert_raise RuntimeError, "start boom", fn ->
+        Crank.instantiate(BoomStartTyped)
+      end
+    end
+
     test "start returning {:stop, reason} raises ArgumentError" do
       defmodule FailStart do
         use Crank

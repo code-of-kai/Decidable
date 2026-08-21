@@ -112,11 +112,12 @@ Two other telemetry events complete the picture:
 
 Installed `:telemetry` does **not** fail closed. If a handler raises, exits, or throws, telemetry catches it, detaches that handler, emits `[:telemetry, :handler, :failure]`, logs, runs remaining handlers, and returns `:ok` (`telemetry.erl` `execute/3`). The failed handler is gone for every later transition.
 
-Exact ordering on current `Crank.Server`: local adapter data for the new state has been constructed; then `[:crank, :transition]` runs; then `reading/2`; then `wants/2` / effect planning; then the callback returns `{:next_state, ...}` to `gen_statem`. So:
+Exact ordering on current `Crank.Server`: `Crank.turn/2` runs first (user `turn/3` plus `wants/2` cache rebuild on the `%Crank{}`); then `reading/2` for the reply; then `[:crank, :transition]`; then effect planning/dispatch; then the callback returns `{:next_state, ...}` to `gen_statem`. So:
 
-- Handler failure is swallowed and detached, so the machine may still continue through reading, wants, and the gen_statem commit.
-- Conversely, a handler that successfully persists can be followed by a `reading/2` or `wants/2` failure, leaving durable state ahead of the process commit.
-- Telemetry is not "after the transition committed" and not "before any local change." That ambiguity is why it cannot be a durability port.
+- If `wants/2` or `reading/2` raises, the aggregate did not complete: no transition telemetry and no effect dispatch. Exception telemetry still fires.
+- Handler failure is swallowed and detached, so a transition that already passed `turn/2` and `reading/2` may still continue through dispatch and the gen_statem commit.
+- A handler that successfully persists still runs before gen_statem commit, so telemetry remains observation, not a durability port.
+- Telemetry is not "after the transition committed." That is why it cannot be a durability port.
 
 Use telemetry for observation (metrics, logs, notifications that may drop). A caller-side `save(snapshot)` after a successful `turn/2` can restore module/state/memory/`visit_seq`. It is not the later atomic snapshot-plus-effect-intent commit.
 

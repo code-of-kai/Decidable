@@ -305,13 +305,11 @@ defmodule Crank.AdversarialTest do
         Enum.each(sequence, &Crank.Server.cast(pid, &1))
 
         # Drain the mailbox — :sys.get_state is synchronous.
-        {process_state, %Crank.Server.Adapter{machine: %{memory: process_memory}}} =
-          :sys.get_state(pid)
-
+        {process_state, %Crank.Server.Adapter{machine: machine}} = :sys.get_state(pid)
         Crank.Server.stop(pid)
 
-        assert pure.state == process_state
-        assert pure.memory == process_memory
+        assert process_state == machine.state
+        assert machine == pure
       end
     end
   end

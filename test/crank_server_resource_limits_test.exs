@@ -69,9 +69,7 @@ defmodule Crank.ServerResourceLimitsTest do
 
     test "Mode A heap cap kills gen_statem on heavy allocation" do
       {:ok, pid} =
-        Crank.Server.start_link(HeavyAllocMachine, [],
-          resource_limits: [max_heap_size: 100_000]
-        )
+        Crank.Server.start_link(HeavyAllocMachine, [], resource_limits: [max_heap_size: 100_000])
 
       ref = Process.monitor(pid)
       catch_exit(Crank.Server.turn(pid, :allocate, 1_000))
@@ -81,11 +79,37 @@ defmodule Crank.ServerResourceLimitsTest do
   end
 
   describe "Mode B — turn_timeout configured (worker-task path)" do
+    defmodule SlowWants do
+      use Crank
+
+      @impl true
+      def start(_), do: {:ok, :idle, %{}}
+
+      @impl true
+      def turn(:go, :idle, m), do: {:next, :hot, m}
+
+      @impl true
+      def wants(:hot, _) do
+        Process.sleep(500)
+        []
+      end
+
+      def wants(_, _), do: []
+    end
+
+    test "timeout covers the whole Crank.turn/2 aggregate including wants/2" do
+      {:ok, pid} =
+        Crank.Server.start_link(SlowWants, [], resource_limits: [turn_timeout: 50])
+
+      ref = Process.monitor(pid)
+      catch_exit(Crank.Server.turn(pid, :go, 2_000))
+      assert_receive {:DOWN, ^ref, :process, ^pid, reason}, 3_000
+      assert match_runtime_002?(reason)
+    end
+
     test "fast turn returns normally" do
       {:ok, pid} =
-        Crank.Server.start_link(SlowMachine, [],
-          resource_limits: [turn_timeout: 1_000]
-        )
+        Crank.Server.start_link(SlowMachine, [], resource_limits: [turn_timeout: 1_000])
 
       result = Crank.Server.turn(pid, {:slow, 10})
       assert result != nil
@@ -94,9 +118,7 @@ defmodule Crank.ServerResourceLimitsTest do
 
     test "slow yielding turn (Process.sleep) crashes with CRANK_RUNTIME_002 on timeout" do
       {:ok, pid} =
-        Crank.Server.start_link(SlowMachine, [],
-          resource_limits: [turn_timeout: 50]
-        )
+        Crank.Server.start_link(SlowMachine, [], resource_limits: [turn_timeout: 50])
 
       ref = Process.monitor(pid)
 
@@ -112,9 +134,7 @@ defmodule Crank.ServerResourceLimitsTest do
 
     test "non-yielding tight CPU loop crashes with CRANK_RUNTIME_002 (justifies out-of-process design)" do
       {:ok, pid} =
-        Crank.Server.start_link(TightLoopMachine, [],
-          resource_limits: [turn_timeout: 100]
-        )
+        Crank.Server.start_link(TightLoopMachine, [], resource_limits: [turn_timeout: 100])
 
       ref = Process.monitor(pid)
       catch_exit(Crank.Server.turn(pid, :loop, 5_000))
@@ -138,9 +158,7 @@ defmodule Crank.ServerResourceLimitsTest do
 
     test "Crank.TaskSupervisor is used for worker spawn" do
       {:ok, pid} =
-        Crank.Server.start_link(SlowMachine, [],
-          resource_limits: [turn_timeout: 1_000]
-        )
+        Crank.Server.start_link(SlowMachine, [], resource_limits: [turn_timeout: 1_000])
 
       # Capture supervisor children before and after a turn to verify
       # the worker was spawned under Crank.TaskSupervisor (transient).
@@ -171,9 +189,7 @@ defmodule Crank.ServerResourceLimitsTest do
 
       # Mode A: spin up a server and inspect the process flag.
       {:ok, pid} =
-        Crank.Server.start_link(SlowMachine, [],
-          resource_limits: [max_heap_size: bytes]
-        )
+        Crank.Server.start_link(SlowMachine, [], resource_limits: [max_heap_size: bytes])
 
       info = Process.info(pid, :max_heap_size)
       assert {:max_heap_size, %{size: ^expected_words}} = info

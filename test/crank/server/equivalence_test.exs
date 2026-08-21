@@ -21,53 +21,31 @@ defmodule Crank.Server.EquivalenceTest do
     def wants(_, _), do: []
   end
 
-  defp sync_vs_pure(module, args, events) do
-    pure =
-      Enum.reduce(events, Crank.new(module, args), fn event, m ->
-        if match?({:off, _}, m.engine) do
-          m
-        else
-          Crank.turn(m, event)
-        end
-      end)
-
-    {:ok, pid} = Crank.Server.start_link(module, args)
-
-    Enum.reduce_while(events, :ok, fn event, :ok ->
-      try do
-        _ = Crank.Server.turn(pid, event)
-        {:cont, :ok}
-      catch
-        :exit, _ -> {:halt, :stopped}
-      end
-    end)
-
-    {state, %Crank.Server.Adapter{machine: machine, pending: pending}} =
-      if Process.alive?(pid) do
-        snap = :sys.get_state(pid)
-        Crank.Server.stop(pid)
-        snap
-      else
-        {pure.state, %Crank.Server.Adapter{machine: pure, pending: %{}}}
-      end
-
-    {pure, state, machine, pending}
+  defp live_machine(pid) do
+    {state, %Crank.Server.Adapter{machine: machine}} = :sys.get_state(pid)
+    assert state == machine.state
+    machine
   end
 
-  test "next/stay/stop match pure Crank.turn/2 on the sync path" do
-    {pure, state, machine, _} = sync_vs_pure(Stopper, [], [:tick, :tick, :go])
-    assert pure.state == state
-    assert pure.memory == machine.memory
-    assert pure.visit_seq == machine.visit_seq
-    assert pure.engine == machine.engine
-    assert pure.wants == machine.wants
-    assert Crank.reading(pure) == Crank.reading(machine)
-
+  test "next/stay match the complete live machine struct" do
+    events = [:tick, :tick, :go]
+    pure = Enum.reduce(events, Crank.new(Stopper), &Crank.turn(&2, &1))
     {:ok, pid} = Crank.Server.start_link(Stopper, [])
+    Enum.each(events, &Crank.Server.turn(pid, &1))
+    machine = live_machine(pid)
+    Crank.Server.stop(pid)
+    assert machine == pure
+  end
+
+  test "stop replies {:off, reason} and the process exits" do
+    Process.flag(:trap_exit, true)
+    {:ok, pid} = Crank.Server.start_link(Stopper, [])
+    ref = Process.monitor(pid)
     assert {:live, :running} = Crank.Server.turn_with_engine(pid, :tick)
     {reading, engine} = Crank.Server.turn_with_engine(pid, :halt)
     assert engine == {:off, :planned}
     assert reading == :live
+    assert_receive {:DOWN, ^ref, :process, ^pid, :planned}
   end
 
   test "cast path matches pure state, memory, visit_seq" do
@@ -75,12 +53,9 @@ defmodule Crank.Server.EquivalenceTest do
     pure = Enum.reduce(events, Crank.new(Door), &Crank.turn(&2, &1))
     {:ok, pid} = Crank.Server.start_link(Door, [])
     Enum.each(events, &Crank.Server.cast(pid, &1))
-    {state, %Crank.Server.Adapter{machine: machine}} = :sys.get_state(pid)
+    machine = live_machine(pid)
     Crank.Server.stop(pid)
-    assert pure.state == state
-    assert pure.memory == machine.memory
-    assert pure.visit_seq == machine.visit_seq
-    assert pure.wants == machine.wants
+    assert machine == pure
   end
 
   test "resume then turn matches Crank.resume/1 then Crank.turn/2" do
@@ -89,12 +64,9 @@ defmodule Crank.Server.EquivalenceTest do
     {:ok, pid} = Crank.Server.resume(snap)
     assert Crank.Server.reading(pid) == Crank.reading(live)
     Crank.Server.turn(pid, :open)
-    {state, %Crank.Server.Adapter{machine: machine}} = :sys.get_state(pid)
+    machine = live_machine(pid)
     Crank.Server.stop(pid)
-    continued = Crank.turn(live, :open)
-    assert continued.state == state
-    assert continued.memory == machine.memory
-    assert continued.visit_seq == machine.visit_seq
+    assert machine == Crank.turn(live, :open)
   end
 
   test "replay fold matches a server driven with the same events" do
@@ -102,10 +74,9 @@ defmodule Crank.Server.EquivalenceTest do
     pure = Crank.replay(Door, events)
     {:ok, pid} = Crank.Server.start_link(Door, [])
     Enum.each(events, &Crank.Server.turn(pid, &1))
-    {state, %Crank.Server.Adapter{machine: machine}} = :sys.get_state(pid)
+    machine = live_machine(pid)
     Crank.Server.stop(pid)
-    assert pure.state == state
-    assert pure.visit_seq == machine.visit_seq
+    assert machine == pure
   end
 
   defmodule BadReturn do
@@ -133,9 +104,123 @@ defmodule Crank.Server.EquivalenceTest do
       Crank.Server.start_link(Door, [], resource_limits: [turn_timeout: 1_000])
 
     assert Crank.Server.turn(pid, :unlock) == :unlocked
-    {_, %Crank.Server.Adapter{machine: machine}} = :sys.get_state(pid)
+    machine = live_machine(pid)
     Crank.Server.stop(pid)
     assert machine.state == :unlocked
     assert machine.visit_seq == 1
+  end
+
+  defmodule StopOnStart do
+    @moduledoc false
+    use Crank
+    @impl true
+    def start(_), do: {:stop, :nope}
+    @impl true
+    def turn(_, _, m), do: {:stay, m}
+  end
+
+  defmodule BoomOnStart do
+    @moduledoc false
+    use Crank
+    @impl true
+    def start(_), do: raise("start boom")
+    @impl true
+    def turn(_, _, m), do: {:stay, m}
+  end
+
+  defmodule BoomWants do
+    @moduledoc false
+    use Crank
+    @impl true
+    def start(_), do: {:ok, :idle, %{}}
+    @impl true
+    def turn(:go, :idle, m), do: {:next, :hot, m}
+    @impl true
+    def wants(:hot, _), do: raise("wants boom")
+    def wants(_, _), do: []
+  end
+
+  test "start {:stop, reason} is {:error, reason}, not a wrapped ArgumentError" do
+    Process.flag(:trap_exit, true)
+    assert {:error, :nope} = Crank.Server.start_link(StopOnStart, [])
+  end
+
+  test "raised start/1 is not classified as bad_start_result" do
+    Process.flag(:trap_exit, true)
+    result = Crank.Server.start_link(BoomOnStart, [])
+    refute match?({:error, {:bad_start_result, _}}, result)
+    assert match?({:error, %RuntimeError{message: "start boom"}}, result)
+  end
+
+  test "resume of an off snapshot stops before telemetry or arming" do
+    Process.flag(:trap_exit, true)
+    handler = "off-resume-#{inspect(self())}"
+
+    :telemetry.attach(
+      handler,
+      [:crank, :resume],
+      fn _, _, _, pid -> send(pid, :resume_tel) end,
+      self()
+    )
+
+    off = %{
+      module: Door,
+      state: :locked,
+      memory: %{},
+      visit_seq: 0,
+      engine: {:off, :done}
+    }
+
+    assert {:error, {:already_off, :done}} = Crank.Server.resume(off)
+    refute_received :resume_tel
+    :telemetry.detach(handler)
+  end
+
+  defmodule BoomReading do
+    @moduledoc false
+    use Crank
+    @impl true
+    def start(_), do: {:ok, :idle, %{}}
+    @impl true
+    def turn(:go, :idle, m), do: {:next, :hot, m}
+    @impl true
+    def reading(:hot, _), do: raise("reading boom")
+    def reading(state, _), do: state
+  end
+
+  test "wants/2 raise after turn does not emit transition telemetry" do
+    Process.flag(:trap_exit, true)
+    handler = "wants-#{inspect(self())}"
+
+    :telemetry.attach(
+      handler,
+      [:crank, :transition],
+      fn _, _, _, pid -> send(pid, :transition_tel) end,
+      self()
+    )
+
+    {:ok, pid} = Crank.Server.start_link(BoomWants, [])
+    exit_reason = catch_exit(Crank.Server.turn(pid, :go))
+    assert inspect(exit_reason) =~ "wants boom"
+    refute_received :transition_tel
+    :telemetry.detach(handler)
+  end
+
+  test "reading/2 raise after a completed turn does not emit transition telemetry" do
+    Process.flag(:trap_exit, true)
+    handler = "reading-#{inspect(self())}"
+
+    :telemetry.attach(
+      handler,
+      [:crank, :transition],
+      fn _, _, _, pid -> send(pid, :transition_tel) end,
+      self()
+    )
+
+    {:ok, pid} = Crank.Server.start_link(BoomReading, [])
+    exit_reason = catch_exit(Crank.Server.turn(pid, :go))
+    assert inspect(exit_reason) =~ "reading boom"
+    refute_received :transition_tel
+    :telemetry.detach(handler)
   end
 end

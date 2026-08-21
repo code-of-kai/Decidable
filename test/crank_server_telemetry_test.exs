@@ -58,7 +58,7 @@ defmodule Crank.ServerTelemetryTest do
       handler_id,
       [:crank, :transition],
       fn _event, _measurements, metadata, _ ->
-        send(parent, {ref, metadata})
+        if metadata.module == Door, do: send(parent, {ref, metadata})
       end,
       nil
     )

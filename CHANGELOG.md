@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Server callback `state` is a mirror of `data.machine.state`.** Timer cancel uses the aggregate's previous state, not a separate callback copy. Transition order is `Crank.turn/2` (including `wants/2`) then `reading/2` then `[:crank, :transition]` then dispatch; a `wants/2` or `reading/2` raise emits no transition telemetry.
+- **`Crank.instantiate/2` is the typed start boundary.** `{:ok, machine}`, `{:stop, reason}`, `{:error, {:invalid_start, _}}`, `{:error, {:missing_turn, _}}`. Raised `start/1`/`wants/2` errors are not wrapped. `new/2` still raises. Server uses `instantiate/2`; resume of `engine: {:off, reason}` is `{:error, {:already_off, reason}}` before telemetry or arming. Mode B timeout covers the whole `Crank.turn/2` aggregate, including `wants/2`.
 - **`Crank.Server.Adapter` drives `Crank.new/2`, `Crank.resume/1`, and `Crank.turn/2`.** The shell does not call the user module's `turn/3`. Snapshot is `Crank.snapshot/1` plus shell `pending`. Mode B runs `Crank.turn/2` on a `%Crank{}`.
 - **`Crank.Recovery.Snapshot.ETS`** is the in-memory bag of dumped snapshot terms. It left the codec namespace (`Crank.Snapshot.ETS`); `Snapshot.Plain` remains the dump/load format. No compatibility alias.
 - **Persisted deadlines are unix milliseconds**, not monotonic time. `Clock.unix_ms/1` is `System.system_time/1` on Native and the test counter on Manual.
