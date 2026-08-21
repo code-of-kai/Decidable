@@ -420,24 +420,24 @@ defmodule Crank.Server.Adapter do
   end
 
   def handle_event({:call, from}, :"$crank_sync_clock", _state, data) do
+    now = Crank.Clock.monotonic(data.clock)
+
     {expired, kept} =
       Enum.split_with(data.pending, fn
-        {_key, %{deadline: deadline}} -> deadline <= Crank.Clock.monotonic(data.clock)
+        {_id, %{deadline: deadline}} -> deadline <= now
         _ -> false
       end)
 
-    rekeyed =
-      Map.new(expired, fn {_key, entry} ->
-        {{:internal, entry.event}, entry}
-      end)
+    pending =
+      Map.new(kept ++ Enum.map(expired, fn {id, entry} -> {id, %{entry | kind: :internal}} end))
 
     actions =
       [{:reply, from, :ok}] ++
-        Enum.map(expired, fn {_key, %{event: event}} ->
-          {:next_event, :internal, event}
+        Enum.map(expired, fn {_id, entry} ->
+          {:next_event, :internal, Effects.envelope(entry)}
         end)
 
-    {:keep_state, %{data | pending: Map.merge(Map.new(kept), rekeyed)}, actions}
+    {:keep_state, %{data | pending: pending}, actions}
   end
 
   # ──────────────────────────────────────────────────────────────────────────
@@ -447,36 +447,19 @@ defmodule Crank.Server.Adapter do
   def handle_event(:cast, event, state, data), do: route_turn(event, state, data)
   def handle_event(:info, msg, state, data), do: route_turn(msg, state, data)
 
-  def handle_event(:state_timeout, event, state, data) do
-    data = %{
-      data
-      | pending: Effects.note_delivered(data.pending, {:state_timeout, event}, data.journal)
-    }
-
+  def handle_event(:state_timeout, {:crank_effect, id, event}, state, data) do
+    data = %{data | pending: Effects.note_delivered(data.pending, id, data.journal)}
     route_turn(event, state, data)
   end
 
-  def handle_event(:internal, event, state, data) do
-    data = %{
-      data
-      | pending: Effects.note_delivered(data.pending, {:internal, event}, data.journal)
-    }
-
+  def handle_event(:internal, {:crank_effect, id, event}, state, data) do
+    data = %{data | pending: Effects.note_delivered(data.pending, id, data.journal)}
     route_turn(event, state, data)
   end
 
   # Named generic timeout fired by `{:after, name, ms, event}` want.
-  def handle_event({:timeout, name}, event, state, data) do
-    data = %{
-      data
-      | pending:
-          Effects.note_delivered(
-            data.pending,
-            {:named_timeout, name, event},
-            data.journal
-          )
-    }
-
+  def handle_event({:timeout, _name}, {:crank_effect, id, event}, state, data) do
+    data = %{data | pending: Effects.note_delivered(data.pending, id, data.journal)}
     route_turn(event, state, data)
   end
 
@@ -767,8 +750,7 @@ defmodule Crank.Server.Adapter do
     pending =
       data.pending
       |> Enum.reject(fn
-        {{:state_timeout, _}, _} -> true
-        {{:internal, _}, _} -> true
+        {_id, %{kind: :state}} -> true
         _ -> false
       end)
       |> Map.new()
@@ -793,7 +775,7 @@ defmodule Crank.Server.Adapter do
     }
 
     {actions, pending} = Effects.interpret(wants, ctx)
-    {actions, %{data | pending: Map.merge(data.pending, pending)}}
+    {actions, %{data | pending: Effects.apply_pending(data.pending, actions, pending)}}
   end
 
   defp reading_of(module, state, memory) do

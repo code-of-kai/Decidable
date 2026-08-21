@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Pending effects are keyed by effect id**, not gen_statem event shape. Distinct wants that share a payload no longer `Map.merge` into one row. Timeout and internal payloads wrap `{:crank_effect, id, event}` in the adapter and unwrap before `turn/3`.
 - **`Crank.Journal` is a process-local fired-marker**, not an outbox. `prune_through/3` keeps the current visit (`seq < v`).
 - **`Crank.resume/1` is hydration only.** It no longer reads the clock or emits `[:crank, :resume]`. Process-shell resume telemetry stays on `Crank.Server.resume/2`.
 - **Telemetry is observation, not a persistence port.** `guides/hexagonal-architecture.md` no longer claims a raised `Repo.insert!` handler aborts the transition. Installed `:telemetry` catches handler failures, detaches the handler, and continues. Transition telemetry runs after local adapter data is built and before `reading/2`, `wants/2`, and `{:next_state, ...}`. Restorable snapshot examples require `visit_seq`; they do not default it to `0`.

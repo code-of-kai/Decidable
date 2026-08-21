@@ -3,20 +3,25 @@ defmodule Crank.Server.Effects do
   # Interprets a wants list against a journal, clock, and delivery mode.
   # Returns gen_statem actions plus pending-effect metadata the adapter
   # holds until the effect is actually delivered (timeouts, :next events).
+  #
+  # Pending is keyed by effect id, not by gen_statem event shape. Two
+  # distinct wants that share a payload (for example `{:next, :tick}` and
+  # `{:after, 0, :tick}`) must not clobber each other. The adapter wraps
+  # timeout and internal payloads as `{:crank_effect, id, event}` and
+  # unwraps before `turn/3`.
 
   alias Crank.Journal
 
-  @type pending_key ::
-          {:internal, term()}
-          | {:state_timeout, term()}
-          | {:named_timeout, term(), term()}
-
   @type pending_entry :: %{
-          optional(:id) => Journal.effect_id(),
           optional(:deadline) => integer(),
+          id: Journal.effect_id(),
           event: term(),
           kind: :internal | :state | {:named, term()}
         }
+
+  @type pending :: %{optional(Journal.effect_id()) => pending_entry()}
+
+  @type envelope :: {:crank_effect, Journal.effect_id(), term()}
 
   @type ctx :: %{
           journal: Journal.t() | nil,
@@ -26,8 +31,7 @@ defmodule Crank.Server.Effects do
           clock: Crank.Clock.t()
         }
 
-  @spec interpret([Crank.want()], ctx()) ::
-          {[term()], %{pending_key() => pending_entry()}}
+  @spec interpret([Crank.want()], ctx()) :: {[term()], pending()}
   def interpret(wants, ctx) do
     Journal.assert_unique_wants!(wants)
 
@@ -38,21 +42,28 @@ defmodule Crank.Server.Effects do
   end
 
   @doc """
+  Adapter-private gen_statem payload. `turn/3` never sees this wrapper.
+  """
+  @spec envelope(pending_entry()) :: envelope()
+  def envelope(%{id: id, event: event}), do: {:crank_effect, id, event}
+
+  @spec envelope(Journal.effect_id(), term()) :: envelope()
+  def envelope(id, event), do: {:crank_effect, id, event}
+
+  @spec unwrap(envelope()) :: {Journal.effect_id(), term()}
+  def unwrap({:crank_effect, id, event}), do: {id, event}
+
+  @doc """
   Marks a delivered timeout or internal event as fired in the journal and
   drops it from `pending`.
   """
-  @spec note_delivered(
-          %{optional(pending_key()) => pending_entry()},
-          pending_key(),
-          Journal.t() | nil
-        ) ::
-          %{optional(pending_key()) => pending_entry()}
-  def note_delivered(pending, key, journal) do
-    case Map.pop(pending, key) do
+  @spec note_delivered(pending(), Journal.effect_id(), Journal.t() | nil) :: pending()
+  def note_delivered(pending, id, journal) do
+    case Map.pop(pending, id) do
       {nil, rest} ->
         rest
 
-      {%{id: id}, rest} ->
+      {%{id: ^id}, rest} ->
         Journal.record_fired(journal, id)
         rest
     end
@@ -62,7 +73,7 @@ defmodule Crank.Server.Effects do
   Pending timeouts whose deadline is `<= now`. Used by `sync_clock` and by
   resume when the clock is manual.
   """
-  @spec expired(ctx(), %{optional(pending_key()) => pending_entry()}) :: [pending_entry()]
+  @spec expired(ctx(), pending()) :: [pending_entry()]
   def expired(ctx, pending) do
     now = Crank.Clock.monotonic(ctx.clock)
 
@@ -72,6 +83,51 @@ defmodule Crank.Server.Effects do
       %{deadline: deadline} -> deadline <= now
       _ -> false
     end)
+  end
+
+  @doc """
+  Drops named-timeout entries that `actions` cancel, then merges `new`.
+  Re-arming the same name replaces the previous pending row; gen_statem
+  replaces the timer by name the same way.
+  """
+  @spec apply_pending(pending(), [term()], pending()) :: pending()
+  def apply_pending(old, actions, new) do
+    old
+    |> drop_cancels(actions)
+    |> merge_named(new)
+    |> Map.merge(new)
+  end
+
+  defp drop_cancels(pending, actions) do
+    Enum.reduce(actions, pending, fn
+      {{:timeout, name}, :cancel}, acc -> drop_named(acc, name)
+      _, acc -> acc
+    end)
+  end
+
+  defp merge_named(old, new) do
+    names =
+      MapSet.new(
+        for {_id, %{kind: {:named, name}}} <- new do
+          name
+        end
+      )
+
+    old
+    |> Enum.reject(fn
+      {_id, %{kind: {:named, name}}} -> MapSet.member?(names, name)
+      _ -> false
+    end)
+    |> Map.new()
+  end
+
+  defp drop_named(pending, name) do
+    pending
+    |> Enum.reject(fn
+      {_id, %{kind: {:named, ^name}}} -> true
+      _ -> false
+    end)
+    |> Map.new()
   end
 
   defp interpret_one({:send, dest, msg} = want, ctx) do
@@ -89,11 +145,8 @@ defmodule Crank.Server.Effects do
     if Journal.fired?(ctx.journal, id) do
       {[], %{}}
     else
-      pending = %{
-        {:internal, event} => %{id: id, event: event, kind: :internal}
-      }
-
-      {[{:next_event, :internal, event}], pending}
+      pending = %{id => %{id: id, event: event, kind: :internal}}
+      {[{:next_event, :internal, envelope(id, event)}], pending}
     end
   end
 
@@ -154,41 +207,31 @@ defmodule Crank.Server.Effects do
 
       remaining = max(deadline - Crank.Clock.monotonic(ctx.clock), 0)
 
-      # Immediate delivery is injected as an internal event, so the pending
-      # key must match handle_event(:internal, ...).
-      key =
-        if remaining == 0 do
-          {:internal, event}
-        else
-          timeout_key(kind, event)
-        end
-
-      pending = %{
-        key => %{id: id, deadline: deadline, event: event, kind: kind}
-      }
-
-      actions = timeout_actions(ctx, kind, event, remaining)
+      # Immediate delivery is injected as an internal event. Keep kind
+      # `:internal` so a later `:next` does not treat it as a live timer.
+      pending_kind = if remaining == 0, do: :internal, else: kind
+      pending = %{id => %{id: id, deadline: deadline, event: event, kind: pending_kind}}
+      actions = timeout_actions(ctx, kind, id, event, remaining)
       {actions, pending}
     end
   end
 
-  defp timeout_key(:state, event), do: {:state_timeout, event}
-  defp timeout_key({:named, name}, event), do: {:named_timeout, name, event}
+  defp timeout_actions(ctx, kind, id, event, remaining) do
+    payload = envelope(id, event)
 
-  defp timeout_actions(ctx, kind, event, remaining) do
     cond do
       remaining == 0 ->
-        [{:next_event, :internal, event}]
+        [{:next_event, :internal, payload}]
 
       manual_clock?(ctx) ->
         []
 
       kind == :state ->
-        [{:state_timeout, remaining, event}]
+        [{:state_timeout, remaining, payload}]
 
       match?({:named, _}, kind) ->
         {:named, name} = kind
-        [{{:timeout, name}, remaining, event}]
+        [{{:timeout, name}, remaining, payload}]
     end
   end
 
