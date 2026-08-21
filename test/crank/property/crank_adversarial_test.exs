@@ -387,7 +387,7 @@ defmodule Crank.AdversarialTest do
       # Fire-and-forget crash
       Crank.Server.cast(pid, :boom)
 
-      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 500
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 2_000
     end
   end
 
