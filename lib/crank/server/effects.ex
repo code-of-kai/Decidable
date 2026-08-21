@@ -75,7 +75,7 @@ defmodule Crank.Server.Effects do
   """
   @spec expired(ctx(), pending()) :: [pending_entry()]
   def expired(ctx, pending) do
-    now = Crank.Clock.monotonic(ctx.clock)
+    now = Crank.Clock.unix_ms(ctx.clock)
 
     pending
     |> Map.values()
@@ -207,12 +207,12 @@ defmodule Crank.Server.Effects do
             stored
 
           :error ->
-            computed = Crank.Clock.monotonic(ctx.clock) + ms
+            computed = Crank.Clock.unix_ms(ctx.clock) + ms
             Journal.put_deadline(ctx.journal, id, computed)
             computed
         end
 
-      remaining = max(deadline - Crank.Clock.monotonic(ctx.clock), 0)
+      remaining = max(deadline - Crank.Clock.unix_ms(ctx.clock), 0)
 
       # Immediate delivery is injected as an internal event. Keep kind
       # `:internal` so a later `:next` does not treat it as a live timer.

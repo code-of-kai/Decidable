@@ -111,10 +111,12 @@ so they are suppressed; post-snapshot visits fire.
 The pure core still declares `{:after, 60_000, :timeout_refund}`. It cannot
 read the clock.
 
-The shell converts that duration to a monotonic deadline at first
-interpretation and persists the deadline on the journal. On `resume/2` it
-re-arms `max(deadline - now, 0)`. An already-expired deadline delivers the
-event immediately and once.
+The shell converts that duration to a unix-ms deadline
+(`Clock.unix_ms + ms`) at first interpretation and persists it on the
+journal. On `resume/2` it re-arms `max(deadline - now, 0)`. An
+already-expired deadline delivers the event immediately and once. OTP
+timers take that remaining duration. Monotonic time is not stored: it
+does not survive a BEAM restart.
 
 The duration is measured from first arrival in the state (the visit), not
 from process start. A server that restarts 55 seconds into a 60-second
@@ -136,5 +138,5 @@ Crank.Clock.Manual.advance(clock, 55_000)
 Crank.Server.sync_clock(pid)
 ```
 
-`Crank.Clock.Native` is the production clock (`System.monotonic_time/1`).
-The pure core never sees it.
+`Crank.Clock.Native` is the production clock (`unix_ms` is
+`System.system_time/1`). The pure core never sees it.

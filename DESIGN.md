@@ -159,7 +159,7 @@ There is no separate guard construct because the language already supplies one â
 
 14. **`visit_seq` increments on every `:next`.** Stay does not increment. Replaying the same events reproduces the same numbers. Effect identity is `{machine_id, visit_seq, digest(want)}`. The Server consults `Crank.Journal` before firing a want.
 
-15. **Timeouts are deadlines in the shell.** The core still declares durations. The Server converts to a monotonic deadline at first interpretation, persists it on the journal, and re-arms `max(deadline - now, 0)` on resume. Duration is measured from first arrival in the visit, not from process start.
+15. **Timeouts are unix-ms deadlines in the shell.** The core still declares durations. The Server converts to `Clock.unix_ms + ms` at first interpretation, persists that on the journal, and re-arms `max(deadline - now, 0)` on resume. OTP timers take that remaining duration. Monotonic time is not stored: it is not portable across a BEAM restart.
 
 13. **`can_turn?/2` only reports `false` for FCEs raised from `module.turn/3` itself.** An FCE raised by a helper called from `turn/3` is a genuine bug and is re-raised, not silently swallowed. The predicate's accuracy is guaranteed by checking the exception's `:module`, `:function`, and `:arity` fields against the machine's module.
 

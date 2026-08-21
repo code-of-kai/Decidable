@@ -93,7 +93,7 @@ defmodule Crank.Journal do
   def fired?(nil, _id), do: false
   def fired?(%mod{} = journal, id), do: mod.fired?(journal, id)
 
-  @doc "Persists a monotonic deadline for a timeout want. No-op when `journal` is `nil`."
+  @doc "Persists a unix-ms deadline for a timeout want. No-op when `journal` is `nil`."
   @spec put_deadline(t() | nil, effect_id(), integer()) :: :ok
   def put_deadline(nil, _id, _deadline), do: :ok
 

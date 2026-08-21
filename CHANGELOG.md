@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Persisted deadlines are unix milliseconds**, not monotonic time. `Clock.unix_ms/1` is `System.system_time/1` on Native and the test counter on Manual.
 - **`{:cancel, name}` tombstones the named pending row** (journal `record_fired` + `delete_deadline`) so a manual `sync_clock` cannot deliver it. `Crank.Server.Turns` no longer waits 25ms per live step for `:DOWN`; domain stop is in the `turn_with_engine/3` reply.
 - **`Crank.Server.turn_with_engine/3`** replies `{reading, engine}` so `Crank.Server.Turns` halt-on-stop does not race a `:DOWN` window. `turn/3` is unchanged.
 - **`child_spec/1` lives on `Crank.Server`**, not on `use Crank`. Supervisor children are `{Crank.Server, Mod}`, `{Crank.Server, {Mod, args}}`, or `{Crank.Server, {Mod, args, opts}}`.
@@ -25,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`visit_seq` and `engine` on the portable snapshot.** `visit_seq` increments in the pure core on every `:next`. `Crank.snapshot/1` includes both; `resume/1` of a pre-visit-seq map loads at `0`, of a pre-engine map at `:running`. `Crank.Snapshot.Plain` dump is version 3.
 - **`Crank.replay/3`.** Blessed event-sourcing fold. Pure, fires nothing, visit sequence identical across replays. `:from` hydrates a snapshot and replays the event tail.
 - **`Crank.Snapshot`.** Versioned `dump` / `load` / `migrate` (the `code_change` / Ecto-migration analogue). `Crank.Snapshot.Plain` is the default format; `Crank.Snapshot.ETS` stores dumped terms for tests.
-- **Deadline timers.** The shell converts `{:after, ms, event}` to a monotonic deadline at first interpretation and persists it on the journal. Resume re-arms remaining time; an expired deadline delivers immediately and once. `Crank.Clock.Native` is production; `Crank.Clock.Manual` plus `Crank.Server.sync_clock/1` is the test clock.
+- **Deadline timers.** The shell converts `{:after, ms, event}` to a unix-ms deadline (`Clock.unix_ms + ms`) and persists it on the journal. Resume re-arms remaining time; an expired deadline delivers immediately and once. Native unix ms is `System.system_time/1`; monotonic time is not stored. `Crank.Clock.Manual` plus `Crank.Server.sync_clock/1` is the test clock.
 - **`transitions/0`.** Optional callback returning `[{state, event_pattern, next_state}]`. `Crank.Transitions.assert_consistent/2` checks declared-versus-actual by driving `turn/3`. `Crank.Transitions.mermaid/1` emits `stateDiagram-v2`. `Crank.Transitions.event_generator/2` and `event_sequence_generator/2` derive StreamData generators from the table.
 - **Registry naming.** `name:` is forwarded to `:gen_statem.start_link/4` untouched: atoms become `{:local, name}`; `{:via, Registry, {reg, id}}`, `{:global, _}`, and `{:local, _}` pass through.
 - **Transition telemetry.** `[:crank, :transition]` now includes `visit_seq`, `old_state`, and `new_state` (aliases of `from`/`to`). Pure `Crank.turn/2` still emits nothing.

@@ -16,6 +16,9 @@ defmodule Crank.Clock.Manual do
   @impl true
   def monotonic(agent), do: Agent.get(agent, & &1)
 
+  @impl true
+  def unix_ms(agent), do: monotonic(agent)
+
   @doc "Advances the clock by `ms` milliseconds."
   @spec advance(Agent.agent(), non_neg_integer()) :: :ok
   def advance(agent, ms) when is_integer(ms) and ms >= 0 do

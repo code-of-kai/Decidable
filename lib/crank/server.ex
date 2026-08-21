@@ -47,7 +47,7 @@ defmodule Crank.Server do
   fire-then-record (`:at_least_once`, the default). Silent loss is worse than
   a detectable duplicate, which is why at-least-once is the default.
 
-  Timeouts are converted to monotonic deadlines at first interpretation and
+  Timeouts are converted to unix-ms deadlines at first interpretation and
   persisted on the journal. On resume the server re-arms
   `max(deadline - now, 0)`; an already-expired deadline delivers immediately.
   The duration is measured from first arrival in the state (the visit), not
@@ -446,7 +446,7 @@ defmodule Crank.Server.Adapter do
   end
 
   def handle_event({:call, from}, :"$crank_sync_clock", _state, data) do
-    now = Crank.Clock.monotonic(data.clock)
+    now = Crank.Clock.unix_ms(data.clock)
 
     {expired, kept} =
       Enum.split_with(data.pending, fn
