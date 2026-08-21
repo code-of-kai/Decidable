@@ -14,6 +14,7 @@ defmodule Crank.Server.Effects do
 
   @type pending_entry :: %{
           optional(:deadline) => integer(),
+          optional(:want) => Crank.want(),
           id: Journal.effect_id(),
           event: term(),
           kind: :internal | :state | {:named, term()}
@@ -176,7 +177,7 @@ defmodule Crank.Server.Effects do
     if Journal.fired?(ctx.journal, id) do
       {[], %{}}
     else
-      pending = %{id => %{id: id, event: event, kind: :internal}}
+      pending = %{id => %{id: id, want: want, event: event, kind: :internal}}
       {[{:next_event, :internal, envelope(id, event)}], pending}
     end
   end
@@ -241,7 +242,11 @@ defmodule Crank.Server.Effects do
       # Immediate delivery is injected as an internal event. Keep kind
       # `:internal` so a later `:next` does not treat it as a live timer.
       pending_kind = if remaining == 0, do: :internal, else: kind
-      pending = %{id => %{id: id, deadline: deadline, event: event, kind: pending_kind}}
+
+      pending = %{
+        id => %{id: id, want: want, deadline: deadline, event: event, kind: pending_kind}
+      }
+
       actions = timeout_actions(ctx, kind, id, event, remaining)
       {actions, pending}
     end

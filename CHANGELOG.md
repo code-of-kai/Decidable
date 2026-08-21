@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`Crank.Recovery.Store.plan/2`.** Codec snapshot plus enqueue-only delta from shell pending. Drops `pending` and other extra keys. Does not commit. Live `turn/2` does not call it.
 - **`Crank.Recovery.Store`.** One atomic `load/2` / `commit/5` of snapshot plus effect delta, with compare-and-set versions. `Store.ETS` creates with `:ets.insert_new/2` and updates with `:ets.select_replace/2`. A `nil` store is `{:error, :no_store}`. Live `turn/2` does not go through the store. Server is not wired yet.
 - **Effect journal.** `Crank.Journal` is the process-local fired-marker (`record_fired/2`, `fired?/2`, deadline persist, prune). `Crank.Journal.ETS` is the in-memory reference implementation. `Crank.Server` accepts `journal:`, `id:`, and `delivery:` (`:at_least_once` default, fire-then-record; `:at_most_once` is record-then-fire). Effect identity is `{machine_id, visit_seq, digest(want)}`. Duplicate wants in one visit raise.
 - **`visit_seq` and `engine` on the portable snapshot.** `visit_seq` increments in the pure core on every `:next`. `Crank.snapshot/1` includes both; `resume/1` of a pre-visit-seq map loads at `0`, of a pre-engine map at `:running`. `Crank.Snapshot.Plain` dump is version 3.

@@ -76,6 +76,42 @@ defmodule Crank.Recovery.Store do
     mod.commit(store, id, expected, snapshot, delta)
   end
 
+  @doc """
+  Builds a codec snapshot plus an enqueue-only delta from a machine image
+  and shell pending. Extra keys (including `pending` from
+  `Crank.Server.snapshot/1`) are dropped. Does not commit. Live `turn/2`
+  does not call this.
+  """
+  @spec plan(map(), map()) :: {snapshot(), delta()}
+  def plan(image, pending) when is_map(image) and is_map(pending) do
+    snapshot =
+      required_snapshot!(%{
+        module: image.module,
+        state: image.state,
+        memory: image.memory,
+        visit_seq: image.visit_seq,
+        engine: image.engine
+      })
+
+    enqueue =
+      Enum.flat_map(pending, fn
+        {_id, %{id: id, want: want} = entry} ->
+          [
+            %{
+              id: id,
+              want: want,
+              status: :pending,
+              due_at: Map.get(entry, :deadline)
+            }
+          ]
+
+        _ ->
+          []
+      end)
+
+    {snapshot, %{enqueue: enqueue}}
+  end
+
   defp required_snapshot!(
          %{module: _, state: _, memory: _, visit_seq: visit, engine: _} = snapshot
        )
