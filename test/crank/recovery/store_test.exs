@@ -807,6 +807,26 @@ defmodule Crank.Recovery.StoreTest do
       assert {:error, {:invalid_pending, {:duplicate_timer, :anonymous}}} =
                Store.load(store, :door)
     end
+
+    test "planted too-short row is invalid_row and does not raise" do
+      store = ETS.new()
+      row = {:door, 1, snap(0)}
+      true = :ets.insert(store.table, row)
+
+      assert {:error, {:invalid_row, ^row}} = ETS.load(store, :door)
+      assert {:error, {:invalid_row, ^row}} = Store.load(store, :door)
+      refute match?({:ok, _, _, _}, Store.load(store, :door))
+    end
+
+    test "planted too-long row is invalid_row and does not raise" do
+      store = ETS.new()
+      row = {:door, 1, snap(0), [], :extra}
+      true = :ets.insert(store.table, row)
+
+      assert {:error, {:invalid_row, ^row}} = ETS.load(store, :door)
+      assert {:error, {:invalid_row, ^row}} = Store.load(store, :door)
+      refute match?({:ok, _, _, _}, Store.load(store, :door))
+    end
   end
 
   describe "1 vs 1.0 machine ids isolated" do

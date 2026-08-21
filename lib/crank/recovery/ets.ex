@@ -8,7 +8,9 @@ defmodule Crank.Recovery.Store.ETS do
   `:ets.select_replace/2` with the key bound as `:"$1"` and an `=:=`
   guard, so ids that are match-spec atoms (`:_`, `:"$1"`) compare as data.
   `commit/5` replaces the whole row with the given snapshot and already-
-  validated pending list. It does not apply a delta.
+  validated pending list. It does not apply a delta. `load/2` returns
+  `{:error, {:invalid_row, row}}` when lookup is a single object that is
+  not that four-tuple; it does not raise.
   """
   @behaviour Crank.Recovery.Store
 
@@ -44,6 +46,9 @@ defmodule Crank.Recovery.Store.ETS do
 
       [] ->
         :not_found
+
+      [row] ->
+        {:error, {:invalid_row, row}}
     end
   end
 

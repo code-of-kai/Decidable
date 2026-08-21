@@ -15,7 +15,10 @@ defmodule Crank.Recovery.Store do
   and `load/2` both run it. Invalid input does not raise: it returns
   `{:error, {:invalid_pending, _}}`, `{:error, {:invalid_snapshot, _}}`,
   `{:error, {:invalid_id, _}}`, or `{:error, {:invalid_version, _}}` and
-  does not write. Extra snapshot keys are rejected, not dropped.
+  does not write. A backend object that is not
+  `{id, version, snapshot, pending}` is `{:error, {:invalid_row, row}}`
+  from the backend; `load/2` does not raise on it. Extra snapshot keys
+  are rejected, not dropped.
   `expected_version` is an integer `>= 0`; a loaded version must be an
   integer `> 0`. Durable `{:send, dest, _}` dests are registered names
   (`atom` or `{atom, node}`), never a raw pid. The backend stores the
@@ -125,12 +128,14 @@ defmodule Crank.Recovery.Store do
   Pending is the same schema as `commit/5`. A corrupt row is
   `{:error, reason}` with the `validate/3` vocabulary, not `{:ok, ...}`.
   Stored version must be an integer `> 0` or load is
-  `{:error, {:invalid_version, version}}`.
+  `{:error, {:invalid_version, version}}`. A backend object that is not
+  `{id, version, snapshot, pending}` is `{:error, {:invalid_row, row}}`;
+  `load/2` does not raise on it.
   """
   @spec load(t() | nil, machine_id()) ::
           :not_found
           | {:ok, version(), snapshot(), [intent()]}
-          | {:error, :no_store | row_error() | term()}
+          | {:error, :no_store | row_error() | {:invalid_row, term()} | term()}
   def load(nil, _id), do: {:error, :no_store}
 
   def load(%mod{} = store, id) do
