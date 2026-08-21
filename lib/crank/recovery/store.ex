@@ -180,11 +180,13 @@ defmodule Crank.Recovery.Store do
   inspect pending. Prefer `validate/3` on the Store commit/load path.
   """
   @spec snapshot!(map()) :: snapshot()
-  def snapshot!(%{module: _, state: _, memory: _, visit_seq: visit, engine: engine} = snapshot)
+  def snapshot!(
+        %{module: module, state: _, memory: _, visit_seq: visit, engine: engine} = snapshot
+      )
       when is_integer(visit) and visit >= 0 do
     extras = Map.drop(snapshot, @snapshot_keys)
 
-    if map_size(extras) == 0 and valid_engine?(engine) do
+    if map_size(extras) == 0 and is_atom(module) and valid_engine?(engine) do
       Map.take(snapshot, @snapshot_keys)
     else
       raise ArgumentError,
@@ -227,13 +229,16 @@ defmodule Crank.Recovery.Store do
   defp valid_load_version?(_version), do: false
 
   defp validate_snapshot(
-         %{module: _, state: _, memory: _, visit_seq: visit, engine: engine} = snapshot
+         %{module: module, state: _, memory: _, visit_seq: visit, engine: engine} = snapshot
        )
        when is_integer(visit) and visit >= 0 do
     extras = Map.drop(snapshot, @snapshot_keys)
 
     cond do
       map_size(extras) > 0 ->
+        {:error, {:invalid_snapshot, snapshot}}
+
+      not is_atom(module) ->
         {:error, {:invalid_snapshot, snapshot}}
 
       not valid_engine?(engine) ->

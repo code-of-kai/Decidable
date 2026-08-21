@@ -235,16 +235,18 @@ defmodule Crank.Recovery.StoreTest do
       store = ETS.new()
       a = intent(1, {:send, :x, :y})
       b = %{a | delivery: :at_most_once}
+      id = a.id
       reason = refute_write(store, :door, 0, snap(1), [a, b])
-      assert {:invalid_pending, {:duplicate, a.id}} == reason
+      assert {:invalid_pending, {:duplicate, ^id}} = reason
       assert :not_found == Store.load(store, :door)
     end
 
     test "two copies of the same live intent are duplicate under ===" do
       store = ETS.new()
       a = intent(1, {:send, :x, :y})
+      id = a.id
       reason = refute_write(store, :door, 0, snap(1), [a, a])
-      assert {:invalid_pending, {:duplicate, a.id}} == reason
+      assert {:invalid_pending, {:duplicate, ^id}} = reason
     end
   end
 
@@ -641,6 +643,26 @@ defmodule Crank.Recovery.StoreTest do
 
       refute_received :backend_commit
     end
+
+    test "non-atom module does not call backend commit" do
+      store = %Probe{from: self()}
+      bad = Map.put(snap(0), :module, "Crank.Examples.Door")
+      assert {:error, {:invalid_snapshot, ^bad}} = Store.commit(store, :door, 0, bad, [])
+      refute_received :backend_commit
+    end
+
+    test "invalid expected_version does not call backend commit" do
+      store = %Probe{from: self()}
+      assert {:error, {:invalid_version, 1.0}} = Store.commit(store, :door, 1.0, snap(0), [])
+      refute_received :backend_commit
+    end
+
+    test "%Crank{} extra keys do not call backend commit" do
+      store = %Probe{from: self()}
+      machine = Crank.new(Crank.Examples.Door)
+      assert {:error, {:invalid_snapshot, ^machine}} = Store.commit(store, :door, 0, machine, [])
+      refute_received :backend_commit
+    end
   end
 
   describe "corrupt load fail-closed" do
@@ -678,8 +700,9 @@ defmodule Crank.Recovery.StoreTest do
       a = intent(1, {:send, :x, :y})
       b = %{a | delivery: :at_most_once}
       plant(store, :door, 1, snapshot, [a, b])
+      id = a.id
 
-      assert Store.load(store, :door) == {:error, {:invalid_pending, {:duplicate, a.id}}}
+      assert {:error, {:invalid_pending, {:duplicate, ^id}}} = Store.load(store, :door)
     end
 
     test "planted raw ids 1 and 1.0 fail closed" do
@@ -905,6 +928,23 @@ defmodule Crank.Recovery.StoreTest do
       store = ETS.new()
       assert {:error, {:invalid_version, 1.0}} = Store.commit(store, :door, 1.0, snap(0), [])
       assert :not_found == Store.load(store, :door)
+    end
+
+    test "snapshot module must be an atom" do
+      store = ETS.new()
+      bad = Map.put(snap(0), :module, "Crank.Examples.Door")
+      reason = refute_write(store, :door, 0, bad, [])
+      assert {:invalid_snapshot, ^bad} = reason
+    end
+
+    test "%Crank{} is extra keys and is rejected; Crank.snapshot/1 is the codec" do
+      store = ETS.new()
+      machine = Crank.new(Crank.Examples.Door)
+      reason = refute_write(store, :door, 0, machine, [])
+      assert {:invalid_snapshot, ^machine} = reason
+      snapshot = Crank.snapshot(machine)
+      assert {:ok, 1} == Store.commit(store, :door, 0, snapshot, [])
+      assert {:ok, 1, ^snapshot, []} = Store.load(store, :door)
     end
   end
 
