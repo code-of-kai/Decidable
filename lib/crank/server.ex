@@ -39,7 +39,7 @@ defmodule Crank.Server do
   belongs in a saga with durable delivery state.
 
   Pass `journal:` (a `Crank.Journal` impl, typically `Crank.Journal.ETS`) and
-  a stable `id:` so the server consults the outbox before interpreting each
+  a stable `id:` so the server consults the journal before interpreting each
   want and records after firing. Replayed visits are suppressed; a later
   genuine re-entry of the same state is a new `visit_seq` and fires again.
 

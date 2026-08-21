@@ -2,7 +2,7 @@
 
 Paid effects and refund windows cannot be "best effort." A process that
 crashes and restarts from a snapshot will re-interpret the current state's
-`wants/2`. Without an outbox, those wants fire again. Without a deadline,
+`wants/2`. Without a fired-marker, those wants fire again. Without a deadline,
 a 60-second timeout that had 5 seconds left re-arms for the full 60.
 
 This guide is the recovery story. The pure core stays pure: it never reads
@@ -27,17 +27,21 @@ Completions enter the machine as ordinary events. The recommended
 convention is `{:done, effect_id, result}`. The core does not require that
 shape; it is a convention so sagas and adapters have a name to match on.
 
-## The journal (outbox)
+## The journal (fired-marker)
 
-`Crank.Journal` is the behaviour. `record_fired/2` and `fired?/2` are the
-contract. `put_deadline/3` / `get_deadline/2` persist timeout deadlines
-alongside the outbox. `prune_through/3` drops visits at or before a
-snapshotted sequence once those visits will not be replayed.
+`Crank.Journal` is a process-local fired-marker, not an outbox and not the
+durability port. `record_fired/2` and `fired?/2` are the contract.
+`put_deadline/3` / `get_deadline/2` persist timeout deadlines next to those
+markers. `prune_through/3` drops visits **strictly before** a snapshotted
+sequence so the current visit is not re-fired on resume.
+
+Crash-safe recovery is `Crank.Recovery.Store`: one `commit/5` of snapshot
+plus effect delta. The Server is not wired to it yet.
 
 `Crank.Journal.ETS` is the in-memory reference implementation. The table is
-owned by whoever called `new/1`, so it survives a Server crash. Durable
-journals belong to consumers: write one against Postgres, DETS, or a log,
-keeping the same identity.
+owned by whoever called `new/1`, so it survives a Server crash inside one
+BEAM. A durable store belongs under Recovery, not a second Journal impl
+pretending to be an outbox.
 
 `Crank.Server` consults the journal before interpreting each want and
 records after firing. Record-then-fire is at-most-once. Fire-then-record is

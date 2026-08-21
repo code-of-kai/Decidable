@@ -6,7 +6,7 @@ defmodule Crank.Journal.ETS do
   so a `Crank.Server` can read and write it, and is owned by whoever called
   `new/1` (the test process, or a supervisor) so it survives Server crashes.
 
-  Durable journals belong to consumers.
+  Crash-safe recovery is `Crank.Recovery.Store`, not a second Journal impl.
   """
   @behaviour Crank.Journal
 
@@ -66,7 +66,7 @@ defmodule Crank.Journal.ETS do
       :ets.foldl(
         fn
           {{kind, {^machine_id, seq, _digest} = id}, _}, acc
-          when kind in [:fired, :deadline] and seq <= visit_seq ->
+          when kind in [:fired, :deadline] and seq < visit_seq ->
             [{kind, id} | acc]
 
           _, acc ->

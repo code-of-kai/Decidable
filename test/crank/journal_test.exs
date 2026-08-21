@@ -71,21 +71,24 @@ defmodule Crank.JournalTest do
       assert {:ok, 12_345} == Journal.get_deadline(journal, id)
     end
 
-    test "prune_through/3 drops fired markers and deadlines at or before a visit" do
+    test "prune_through/3 drops visits strictly before the snapshot visit" do
       journal = ETS.new()
-      old = Journal.effect_id(:vm, 1, {:send, :a, :b})
-      keep = Journal.effect_id(:vm, 3, {:send, :a, :b})
+      old = Journal.effect_id(:vm, 0, {:send, :a, :b})
+      current = Journal.effect_id(:vm, 1, {:send, :a, :b})
+      later = Journal.effect_id(:vm, 3, {:send, :a, :b})
       Journal.record_fired(journal, old)
-      Journal.record_fired(journal, keep)
+      Journal.record_fired(journal, current)
+      Journal.record_fired(journal, later)
       Journal.put_deadline(journal, old, 1)
-      Journal.put_deadline(journal, keep, 2)
+      Journal.put_deadline(journal, current, 2)
 
       Journal.prune_through(journal, :vm, 1)
 
       refute Journal.fired?(journal, old)
-      assert Journal.fired?(journal, keep)
+      assert Journal.fired?(journal, current)
+      assert Journal.fired?(journal, later)
       assert :error == Journal.get_deadline(journal, old)
-      assert {:ok, 2} == Journal.get_deadline(journal, keep)
+      assert {:ok, 2} == Journal.get_deadline(journal, current)
     end
 
     test "survives a Server-shaped public table: two processes share it" do

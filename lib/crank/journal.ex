@@ -1,11 +1,11 @@
 defmodule Crank.Journal do
   @moduledoc """
-  Outbox for wants: records which effects have already fired so a restarted
-  `Crank.Server` does not fire them twice.
+  Process-local fired-marker for wants. Records which effects have already
+  fired so a restarted `Crank.Server` in the *same* runtime can skip them.
 
-  This is the outbox pattern applied to Crank. Because wants re-derive from
-  the state (Moore), duplicate detection is a set-membership check against
-  a deterministic identity.
+  This is not an outbox and not a durability port. It has no pending-intent
+  set, no compare-and-set, and no snapshot. Crash-safe recovery is
+  `Crank.Recovery.Store`.
 
   Effect identity is `{machine_id, visit_seq, digest(want)}`. `visit_seq` is
   incremented in the pure core on every `:next`, so replaying the same event
@@ -117,9 +117,10 @@ defmodule Crank.Journal do
   end
 
   @doc """
-  Drops fired-markers and deadlines for visits `<= visit_seq` on `machine_id`.
-  Safe after a snapshot of that visit has been persisted: those visits will
-  not be replayed. No-op when `journal` is `nil` or the impl does not prune.
+  Drops fired-markers and deadlines for visits **strictly before** `visit_seq`
+  on `machine_id`. The current visit is kept: snapshot-then-prune of visit `v`
+  must not drop `v`'s markers, or resume re-fires that visit. No-op when
+  `journal` is `nil` or the impl does not prune.
   """
   @spec prune_through(t() | nil, machine_id(), non_neg_integer()) :: :ok
   def prune_through(nil, _machine_id, _visit_seq), do: :ok
