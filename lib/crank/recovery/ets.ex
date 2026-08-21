@@ -7,12 +7,10 @@ defmodule Crank.Recovery.Store.ETS do
   the same id. Creation is `:ets.insert_new/2`. Updates are
   `:ets.select_replace/2` with the key bound as `:"$1"` and an `=:=`
   guard, so ids that are match-spec atoms (`:_`, `:"$1"`) compare as data.
-  Deltas go through `Crank.Recovery.Store.apply_delta/2` before the CAS;
-  an invalid delta does not write.
+  `commit/5` replaces the whole row with the given snapshot and already-
+  validated pending list. It does not apply a delta.
   """
   @behaviour Crank.Recovery.Store
-
-  alias Crank.Recovery.Store
 
   defstruct [:table]
 
@@ -50,43 +48,28 @@ defmodule Crank.Recovery.Store.ETS do
   end
 
   @impl true
-  def commit(%__MODULE__{table: table}, id, 0, snapshot, delta) do
-    case Store.apply_delta([], delta) do
-      {:ok, pending} ->
-        row = {id, 1, snapshot, pending}
+  def commit(%__MODULE__{table: table}, id, 0, snapshot, next_pending)
+      when is_list(next_pending) do
+    row = {id, 1, snapshot, next_pending}
 
-        if :ets.insert_new(table, row) do
-          {:ok, 1}
-        else
-          {:error, :conflict}
-        end
-
-      {:error, reason} ->
-        {:error, {:invalid_delta, reason}}
+    if :ets.insert_new(table, row) do
+      {:ok, 1}
+    else
+      {:error, :conflict}
     end
   end
 
-  def commit(%__MODULE__{table: table}, id, expected, snapshot, delta)
-      when is_integer(expected) and expected > 0 do
-    case :ets.lookup(table, id) do
-      [{^id, ^expected, _snap, pending}] ->
-        case Store.apply_delta(pending, delta) do
-          {:ok, new_pending} ->
-            cas_replace(table, id, expected, snapshot, new_pending)
-
-          {:error, reason} ->
-            {:error, {:invalid_delta, reason}}
-        end
-
-      _ ->
-        {:error, :conflict}
-    end
+  def commit(%__MODULE__{table: table}, id, expected, snapshot, next_pending)
+      when is_integer(expected) and expected > 0 and is_list(next_pending) do
+    cas_replace(table, id, expected, snapshot, next_pending)
   end
 
-  # Bind the key as `:"$1"` and require `=:=` against `{const, id}` so keys
-  # that are match-spec atoms (`:_`, `:"$1"`) compare as data. Reuse `:"$1"`
-  # in the replacement tuple: `{const, whole_row}` is not a valid
-  # select_replace body.
+  # Bind the key as `:"$1"` and `=:=` `{const, id}` so match-spec atoms
+  # (`:_`, `:"$1"`) and nested forms compare as data. Do not put `id` in
+  # the head: `:"$1"` would bind every key and replace every matching row.
+  # `==` would also match `1` to `1.0`. Reuse `:"$1"` in the body;
+  # `{const, whole_row}` is not a valid select_replace body. `next` is a
+  # positive integer spec literal, not `{const, next}`.
   defp cas_replace(table, id, expected, snapshot, new_pending) do
     next = expected + 1
 
@@ -95,7 +78,7 @@ defmodule Crank.Recovery.Store.ETS do
         {
           {:"$1", expected, :"$2", :"$3"},
           [{:"=:=", :"$1", {:const, id}}],
-          [{{:"$1", {:const, next}, {:const, snapshot}, {:const, new_pending}}}]
+          [{{:"$1", next, {:const, snapshot}, {:const, new_pending}}}]
         }
       ])
 

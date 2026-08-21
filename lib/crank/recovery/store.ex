@@ -1,16 +1,29 @@
 defmodule Crank.Recovery.Store do
   @moduledoc """
-  One atomic commit of a machine image plus its effect delta.
+  One atomic compare-and-set of a machine image plus its live pending list.
 
   This is the durability port. Telemetry is observation, not this port.
   `Crank.Journal` is a process-local fired-marker, not this port.
 
   Live `Crank.turn/2` does not go through the store. The shell computes a
-  snapshot and a delta, then `commit/5`. Dispatch happens after a successful
-  commit. `load/2` is for restart.
+  snapshot and the complete ordered live pending list, then `commit/5`.
+  Dispatch happens after a successful commit. `load/2` is for restart.
 
   `expected_version` is `0` for a machine that has never been stored.
+
+  `validate/3` is the single gate for snapshot plus pending. `commit/5`
+  and `load/2` both run it. Invalid input does not raise: it returns
+  `{:error, {:invalid_pending, _}}`, `{:error, {:invalid_snapshot, _}}`,
+  `{:error, {:invalid_id, _}}`, or `{:error, {:invalid_version, _}}` and
+  does not write. Extra snapshot keys are rejected, not dropped.
+  `expected_version` is an integer `>= 0`; a loaded version must be an
+  integer `> 0`. Durable `{:send, dest, _}` dests are registered names
+  (`atom` or `{atom, node}`), never a raw pid. The backend stores the
+  validated pair; it does not reduce a delta. A `nil` store is
+  `{:error, :no_store}`.
   """
+
+  alias Crank.Journal
 
   @typedoc "Monotonic store version for one `machine_id`. `0` means not stored."
   @type version :: non_neg_integer()
@@ -28,96 +41,155 @@ defmodule Crank.Recovery.Store do
         }
 
   @typedoc """
-  One live declared effect. The pending list is the live set: completed and
-  canceled ids are dropped, not stored with a status.
+  A want the shell can dispatch. `{:cancel, name}` is an operator on the
+  live set, not a stored intent.
+  """
+  @type dispatchable_want ::
+          {:after, non_neg_integer(), event :: term()}
+          | {:after, name :: term(), non_neg_integer(), event :: term()}
+          | {:send, dest :: atom() | {atom(), node()}, message :: term()}
+          | {:telemetry, event_name :: [atom()], measurements :: map(), metadata :: map()}
+          | {:next, event :: term()}
+
+  @typedoc """
+  How recovery treats a live intent.
+
+  Timeouts (`{:after, ...}`) and `{:next, _}` are `:on_transition`: they
+  stay pending until a later event CAS omits them. Immediate
+  `{:send, ...}` and `{:telemetry, ...}` are `:at_least_once` or
+  `:at_most_once` as the planner set them.
+  """
+  @type delivery :: :at_least_once | :at_most_once | :on_transition
+
+  @typedoc """
+  One live declared effect. The stored list is the live set: completed and
+  canceled ids are omitted, not stored with a status. Exact keys: `id`,
+  `want`, `due_at`, `delivery`. Extra keys (including `status`) are malformed.
+
+  `id` is `{machine_id, visit, Journal.digest(want)}` with `visit` an integer
+  in `0..snapshot.visit_seq` and `machine_id` the row key (`===`).
   """
   @type intent :: %{
-          id: Crank.Journal.effect_id(),
-          want: Crank.want(),
-          due_at: integer() | nil
+          id: Journal.effect_id(),
+          want: dispatchable_want(),
+          due_at: integer() | nil,
+          delivery: delivery()
         }
 
-  @typedoc "Mutations applied atomically with the snapshot, in reducer order."
-  @type delta :: %{
-          optional(:enqueue) => [intent()],
-          optional(:complete) => [Crank.Journal.effect_id()],
-          optional(:cancel) => [Crank.Journal.effect_id()]
-        }
+  @typedoc """
+  Why `commit/5` or `load/2` rejected a pending list. A rejected commit
+  leaves the stored row unchanged.
 
-  @typedoc "Why `apply_delta/2` rejected a mutation. The live set is unchanged."
-  @type delta_error ::
-          {:duplicate, term()}
-          | {:unknown, term()}
-          | {:conflict, term()}
-          | {:malformed, term()}
+  `{:malformed, term}` is a non-list or an entry that is not exactly
+  `%{id, want, due_at, delivery}` with a dispatchable want, a legal `due_at`
+  (`integer` for `{:after, ...}`, `nil` otherwise), and a legal `delivery`
+  matching the want class (`:on_transition` for timeouts and `{:next, _}`;
+  `:at_least_once` or `:at_most_once` for send and telemetry). Extra keys,
+  including `status`, are malformed. `{:cancel, name}` is malformed.
+  An off snapshot (`engine {:off, _}`) may keep only immediate send and
+  user telemetry; a timer or `{:next, _}` is malformed.
+  `{:duplicate, id}` is a second entry whose `id` matches an earlier one
+  by `===`. `{:duplicate_timer, :anonymous | name}` is a second live
+  anonymous `{:after, ms, event}` or a second named `{:after, name, ...}`
+  whose name matches an earlier one by `===` (`1` and `1.0` are distinct).
+  """
+  @type pending_error ::
+          {:malformed, term()} | {:duplicate, term()} | {:duplicate_timer, term()}
+
+  @typedoc """
+  Why `validate/3` rejected a row. Used as the `{:error, reason}` of both
+  `commit/5` and `load/2`.
+  """
+  @type row_error ::
+          {:invalid_pending, pending_error()}
+          | {:invalid_snapshot, term()}
+          | {:invalid_id, term()}
+          | {:invalid_version, term()}
 
   @type t :: struct()
+
+  @snapshot_keys [:module, :state, :memory, :visit_seq, :engine]
+  @intent_keys [:id, :want, :due_at, :delivery]
 
   @callback load(t(), machine_id()) ::
               :not_found
               | {:ok, version(), snapshot(), [intent()]}
               | {:error, term()}
 
-  @callback commit(t(), machine_id(), version(), snapshot(), delta()) ::
+  @callback commit(t(), machine_id(), version(), snapshot(), [intent()]) ::
               {:ok, version()} | {:error, :conflict} | {:error, term()}
 
-  @doc "Loads the last committed image and remaining pending intents."
+  @doc """
+  Loads the last committed image and remaining pending intents.
+
+  Pending is the same schema as `commit/5`. A corrupt row is
+  `{:error, reason}` with the `validate/3` vocabulary, not `{:ok, ...}`.
+  Stored version must be an integer `> 0` or load is
+  `{:error, {:invalid_version, version}}`.
+  """
   @spec load(t() | nil, machine_id()) ::
           :not_found
           | {:ok, version(), snapshot(), [intent()]}
-          | {:error, term()}
+          | {:error, :no_store | row_error() | term()}
   def load(nil, _id), do: {:error, :no_store}
-  def load(%mod{} = store, id), do: mod.load(store, id)
 
-  @doc """
-  Atomically replaces the image and applies `delta`.
+  def load(%mod{} = store, id) do
+    case mod.load(store, id) do
+      {:ok, version, snapshot, pending} ->
+        load_row(id, version, snapshot, pending)
 
-  `expected_version` must match the stored version (`0` if `:not_found`).
-  Success returns the new version (`expected_version + 1`).
-  """
-  @spec commit(t() | nil, machine_id(), version(), snapshot(), delta()) ::
-          {:ok, version()} | {:error, :conflict | :no_store | {:invalid_delta, delta_error()}}
-  def commit(nil, _id, _expected, _snapshot, _delta), do: {:error, :no_store}
-
-  def commit(%mod{} = store, id, expected, snapshot, delta)
-      when is_integer(expected) and expected >= 0 and is_map(delta) do
-    snapshot = snapshot!(snapshot)
-    mod.commit(store, id, expected, snapshot, delta)
-  end
-
-  @doc """
-  Pure live-set reducer. Shared by every Store backend.
-
-  Applies `enqueue`, then `complete`, then `cancel`. Enqueue appends in
-  given order. Complete and cancel drop by id and keep remaining order.
-  Re-enqueue of a live id is `{:duplicate, id}`. Complete/cancel of an
-  unknown id is `{:unknown, id}`. The same id in both complete and cancel
-  is `{:conflict, id}`. Malformed entries do not apply. Nothing in the
-  input list is mutated in place; on error the caller must not persist.
-  """
-  @spec apply_delta([intent()], delta()) :: {:ok, [intent()]} | {:error, delta_error()}
-  def apply_delta(pending, delta) when is_list(pending) and is_map(delta) do
-    with :ok <- validate_delta(delta),
-         {:ok, pending} <- enqueue_all(pending, Map.get(delta, :enqueue, [])),
-         :ok <- reject_complete_cancel_overlap(delta),
-         {:ok, pending} <- drop_all(pending, Map.get(delta, :complete, [])) do
-      drop_all(pending, Map.get(delta, :cancel, []))
+      other ->
+        other
     end
   end
 
-  def apply_delta(pending, delta) do
-    {:error, {:malformed, {pending, delta}}}
+  @doc """
+  Atomically replaces the image and the complete ordered live pending list.
+
+  `expected_version` must match the stored version (`0` if `:not_found`).
+  Success returns the new version (`expected_version + 1`).
+
+  `next_pending` is the full live set in declaration order, not a delta.
+  Invalid snapshot, pending, or version is `{:error, reason}` and does not
+  call the backend.
+  """
+  @spec commit(t() | nil, machine_id(), term(), snapshot(), term()) ::
+          {:ok, version()}
+          | {:error, :conflict | :no_store | row_error()}
+  def commit(nil, _id, _expected, _snapshot, _next_pending), do: {:error, :no_store}
+
+  def commit(%mod{} = store, id, expected, snapshot, next_pending)
+      when is_integer(expected) and expected >= 0 do
+    case validate(id, snapshot, next_pending) do
+      {:ok, snapshot, pending} ->
+        mod.commit(store, id, expected, snapshot, pending)
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  def commit(%_{} = _store, _id, expected, _snapshot, _next_pending) do
+    {:error, {:invalid_version, expected}}
   end
 
   @doc """
   Accepts a codec snapshot (`module, state, memory, visit_seq, engine`).
-  Extra keys are not kept. Raises `ArgumentError` when required fields are
-  missing. Does not inspect pending.
+  Extra keys are rejected. Raises `ArgumentError` when required fields are
+  missing, extra, or `engine` is not `:running | {:off, term()}`. Does not
+  inspect pending. Prefer `validate/3` on the Store commit/load path.
   """
   @spec snapshot!(map()) :: snapshot()
-  def snapshot!(%{module: _, state: _, memory: _, visit_seq: visit, engine: _} = snapshot)
+  def snapshot!(%{module: _, state: _, memory: _, visit_seq: visit, engine: engine} = snapshot)
       when is_integer(visit) and visit >= 0 do
-    Map.take(snapshot, [:module, :state, :memory, :visit_seq, :engine])
+    extras = Map.drop(snapshot, @snapshot_keys)
+
+    if map_size(extras) == 0 and valid_engine?(engine) do
+      Map.take(snapshot, @snapshot_keys)
+    else
+      raise ArgumentError,
+            "Recovery.Store snapshot requires exact keys module, state, memory, visit_seq (>= 0), and engine :running | {:off, term()}, got: #{inspect(snapshot)}"
+    end
   end
 
   def snapshot!(other) do
@@ -125,134 +197,222 @@ defmodule Crank.Recovery.Store do
           "Recovery.Store snapshot requires module, state, memory, visit_seq (>= 0), and engine, got: #{inspect(other)}"
   end
 
-  @delta_keys MapSet.new([:enqueue, :complete, :cancel])
+  @doc """
+  Single gate for a stored row: canonical snapshot plus live pending.
 
-  defp validate_delta(delta) do
-    extra = MapSet.difference(MapSet.new(Map.keys(delta)), @delta_keys)
-    enqueue = Map.get(delta, :enqueue, [])
-    complete = Map.get(delta, :complete, [])
-    cancel = Map.get(delta, :cancel, [])
-
-    cond do
-      MapSet.size(extra) > 0 ->
-        {:error, {:malformed, delta}}
-
-      not is_list(enqueue) ->
-        {:error, {:malformed, enqueue}}
-
-      not is_list(complete) ->
-        {:error, {:malformed, complete}}
-
-      not is_list(cancel) ->
-        {:error, {:malformed, cancel}}
-
-      true ->
-        case {first_duplicate(complete), first_duplicate(cancel)} do
-          {id, _} when id != nil -> {:error, {:duplicate, id}}
-          {_, id} when id != nil -> {:error, {:duplicate, id}}
-          _ -> :ok
-        end
+  Used by `commit/5` before the backend write and by `load/2` after the
+  backend read. Does not raise; invalid input is `{:error, reason}`.
+  """
+  @spec validate(machine_id(), term(), term()) ::
+          {:ok, snapshot(), [intent()]} | {:error, row_error()}
+  def validate(machine_id, snapshot, pending) do
+    with {:ok, snapshot} <- validate_snapshot(snapshot),
+         {:ok, pending} <- validate_pending(machine_id, snapshot, pending) do
+      {:ok, snapshot, pending}
     end
   end
 
-  defp first_duplicate(ids) do
-    ids
-    |> Enum.reduce_while(MapSet.new(), &take_duplicate/2)
-    |> duplicate_result()
-  end
-
-  defp take_duplicate(id, seen) do
-    if MapSet.member?(seen, id),
-      do: {:halt, {:dup, id}},
-      else: {:cont, MapSet.put(seen, id)}
-  end
-
-  defp duplicate_result({:dup, id}), do: id
-  defp duplicate_result(%MapSet{}), do: nil
-
-  defp reject_complete_cancel_overlap(delta) do
-    complete = Map.get(delta, :complete, [])
-    cancel = Map.get(delta, :cancel, [])
-
-    case first_overlap(complete, cancel) do
-      nil -> :ok
-      id -> {:error, {:conflict, id}}
-    end
-  end
-
-  defp first_overlap(left, right) do
-    right_set = MapSet.new(right)
-    Enum.find(left, &MapSet.member?(right_set, &1))
-  end
-
-  defp enqueue_all(pending, []), do: {:ok, pending}
-
-  defp enqueue_all(pending, intents) do
-    live = ids(pending)
-
-    intents
-    |> Enum.reduce_while({:ok, {Enum.reverse(pending), live}}, &enqueue_one/2)
-    |> unwrap_acc()
-  end
-
-  defp enqueue_one(intent, {:ok, {acc, live}}) do
-    case normalize_intent(intent) do
-      {:ok, %{id: id} = normalized} -> append_or_duplicate(id, normalized, acc, live)
-      {:error, reason} -> {:halt, {:error, reason}}
-    end
-  end
-
-  defp append_or_duplicate(id, normalized, acc, live) do
-    if MapSet.member?(live, id) do
-      {:halt, {:error, {:duplicate, id}}}
+  defp load_row(id, version, snapshot, pending) do
+    if valid_load_version?(version) do
+      case validate(id, snapshot, pending) do
+        {:ok, snapshot, pending} -> {:ok, version, snapshot, pending}
+        {:error, _reason} = error -> error
+      end
     else
-      {:cont, {:ok, {[normalized | acc], MapSet.put(live, id)}}}
+      {:error, {:invalid_version, version}}
     end
   end
 
-  defp unwrap_acc({:ok, {acc, _live}}), do: {:ok, Enum.reverse(acc)}
-  defp unwrap_acc({:error, reason}), do: {:error, reason}
+  defp valid_load_version?(version) when is_integer(version) and version > 0, do: true
+  defp valid_load_version?(_version), do: false
 
-  defp drop_all(pending, []), do: {:ok, pending}
-
-  defp drop_all(pending, drop_ids) do
-    drop_ids
-    |> Enum.reduce_while({:ok, {pending, ids(pending)}}, &drop_one/2)
-    |> unwrap_drop()
-  end
-
-  defp drop_one(id, {:ok, {acc, live}}) do
-    if MapSet.member?(live, id) do
-      kept = Enum.reject(acc, &(&1.id === id))
-      {:cont, {:ok, {kept, MapSet.delete(live, id)}}}
-    else
-      {:halt, {:error, {:unknown, id}}}
-    end
-  end
-
-  defp unwrap_drop({:ok, {acc, _live}}), do: {:ok, acc}
-  defp unwrap_drop({:error, reason}), do: {:error, reason}
-
-  defp ids(pending), do: MapSet.new(pending, & &1.id)
-
-  defp normalize_intent(%{id: id, want: want} = intent) do
-    extras = Map.drop(intent, [:id, :want, :due_at])
+  defp validate_snapshot(
+         %{module: _, state: _, memory: _, visit_seq: visit, engine: engine} = snapshot
+       )
+       when is_integer(visit) and visit >= 0 do
+    extras = Map.drop(snapshot, @snapshot_keys)
 
     cond do
       map_size(extras) > 0 ->
-        {:error, {:malformed, intent}}
+        {:error, {:invalid_snapshot, snapshot}}
 
-      not valid_due_at?(Map.get(intent, :due_at)) ->
-        {:error, {:malformed, intent}}
+      not valid_engine?(engine) ->
+        {:error, {:invalid_snapshot, snapshot}}
 
       true ->
-        {:ok, %{id: id, want: want, due_at: Map.get(intent, :due_at)}}
+        {:ok, Map.take(snapshot, @snapshot_keys)}
     end
   end
 
-  defp normalize_intent(other), do: {:error, {:malformed, other}}
+  defp validate_snapshot(other), do: {:error, {:invalid_snapshot, other}}
 
-  defp valid_due_at?(nil), do: true
-  defp valid_due_at?(due_at) when is_integer(due_at), do: true
-  defp valid_due_at?(_), do: false
+  defp valid_engine?(:running), do: true
+  defp valid_engine?({:off, _reason}), do: true
+  defp valid_engine?(_engine), do: false
+
+  # MapSet membership is `=:=` (`===`): `1` and `1.0` are distinct ids and names.
+  defp validate_pending(machine_id, snapshot, pending) when is_list(pending) do
+    pending
+    |> Enum.reduce_while({:ok, {[], MapSet.new(), false, MapSet.new()}}, fn intent, acc ->
+      take_intent(intent, acc, machine_id, snapshot)
+    end)
+    |> finish_pending()
+  end
+
+  defp validate_pending(_machine_id, _snapshot, other) do
+    {:error, {:invalid_pending, {:malformed, other}}}
+  end
+
+  defp take_intent(intent, {:ok, acc}, machine_id, snapshot) do
+    case normalize_intent(intent, machine_id, snapshot) do
+      {:ok, normalized} ->
+        remember_intent(normalized, acc)
+
+      {:error, reason} ->
+        {:halt, {:error, reason}}
+    end
+  end
+
+  defp remember_intent(%{id: id, want: want} = intent, {acc, seen, anon?, names}) do
+    cond do
+      MapSet.member?(seen, id) ->
+        {:halt, {:error, {:invalid_pending, {:duplicate, id}}}}
+
+      anonymous_timeout?(want) and anon? ->
+        {:halt, {:error, {:invalid_pending, {:duplicate_timer, :anonymous}}}}
+
+      named_timeout?(want) and MapSet.member?(names, timeout_name(want)) ->
+        {:halt, {:error, {:invalid_pending, {:duplicate_timer, timeout_name(want)}}}}
+
+      true ->
+        {:cont,
+         {:ok,
+          {[intent | acc], MapSet.put(seen, id), anon? or anonymous_timeout?(want),
+           remember_timer_name(names, want)}}}
+    end
+  end
+
+  defp remember_timer_name(names, want) do
+    if named_timeout?(want), do: MapSet.put(names, timeout_name(want)), else: names
+  end
+
+  defp finish_pending({:ok, {acc, _seen, _anon, _names}}), do: {:ok, Enum.reverse(acc)}
+  defp finish_pending({:error, reason}), do: {:error, reason}
+
+  defp normalize_intent(
+         %{id: id, want: want, due_at: due_at, delivery: delivery} = intent,
+         machine_id,
+         snapshot
+       ) do
+    extras = Map.drop(intent, @intent_keys)
+
+    cond do
+      map_size(extras) > 0 ->
+        {:error, {:invalid_pending, {:malformed, intent}}}
+
+      not dispatchable_want?(want) ->
+        {:error, {:invalid_pending, {:malformed, intent}}}
+
+      not valid_due_at?(want, due_at) ->
+        {:error, {:invalid_pending, {:malformed, intent}}}
+
+      not valid_delivery?(want, delivery) ->
+        {:error, {:invalid_pending, {:malformed, intent}}}
+
+      not valid_effect_id?(machine_id, snapshot.visit_seq, want, id) ->
+        {:error, {:invalid_id, intent}}
+
+      off_violation?(snapshot.engine, want) ->
+        {:error, {:invalid_pending, {:malformed, intent}}}
+
+      true ->
+        {:ok, %{id: id, want: want, due_at: due_at, delivery: delivery}}
+    end
+  end
+
+  defp normalize_intent(other, _machine_id, _snapshot) do
+    {:error, {:invalid_pending, {:malformed, other}}}
+  end
+
+  defp valid_effect_id?(machine_id, visit_seq, want, id) do
+    case id do
+      {intent_machine, visit, digest} ->
+        intent_machine === machine_id and is_integer(visit) and visit >= 0 and
+          visit <= visit_seq and digest === Journal.digest(want)
+
+      _other ->
+        false
+    end
+  end
+
+  defp off_violation?({:off, _reason}, want), do: not immediate_user_effect?(want)
+  defp off_violation?(:running, _want), do: false
+
+  defp immediate_user_effect?({:send, _dest, _message}), do: true
+  defp immediate_user_effect?({:telemetry, _name, _measurements, _metadata}), do: true
+  defp immediate_user_effect?(_want), do: false
+
+  defp dispatchable_want?({:after, ms, _event}) when is_integer(ms) and ms >= 0, do: true
+
+  defp dispatchable_want?({:after, _name, ms, _event}) when is_integer(ms) and ms >= 0, do: true
+
+  defp dispatchable_want?({:send, dest, _message}), do: valid_send_dest?(dest)
+
+  defp dispatchable_want?({:telemetry, name, measurements, metadata})
+       when is_list(name) and is_map(measurements) and is_map(metadata) do
+    atom_list?(name)
+  end
+
+  defp dispatchable_want?({:next, _event}), do: true
+  defp dispatchable_want?(_), do: false
+
+  defp valid_send_dest?(dest) when is_atom(dest), do: true
+  defp valid_send_dest?({name, n}) when is_atom(name) and is_atom(n), do: true
+  defp valid_send_dest?(_dest), do: false
+
+  defp atom_list?(name) when is_list(name), do: Enum.all?(name, &is_atom/1)
+
+  defp valid_due_at?({:after, ms, _event}, due_at) when is_integer(ms) and ms >= 0 do
+    is_integer(due_at)
+  end
+
+  defp valid_due_at?({:after, _name, ms, _event}, due_at) when is_integer(ms) and ms >= 0 do
+    is_integer(due_at)
+  end
+
+  defp valid_due_at?(_want, nil), do: true
+  defp valid_due_at?(_want, _due_at), do: false
+
+  defp valid_delivery?({:after, ms, _event}, :on_transition)
+       when is_integer(ms) and ms >= 0 do
+    true
+  end
+
+  defp valid_delivery?({:after, _name, ms, _event}, :on_transition)
+       when is_integer(ms) and ms >= 0 do
+    true
+  end
+
+  defp valid_delivery?({:next, _event}, :on_transition), do: true
+
+  defp valid_delivery?({:send, dest, _message}, delivery)
+       when delivery in [:at_least_once, :at_most_once] do
+    valid_send_dest?(dest)
+  end
+
+  defp valid_delivery?({:telemetry, name, measurements, metadata}, delivery)
+       when is_list(name) and is_map(measurements) and is_map(metadata) and
+              delivery in [:at_least_once, :at_most_once] do
+    atom_list?(name)
+  end
+
+  defp valid_delivery?(_want, _delivery), do: false
+
+  defp anonymous_timeout?({:after, ms, _event}) when is_integer(ms) and ms >= 0, do: true
+  defp anonymous_timeout?(_want), do: false
+
+  defp named_timeout?({:after, _name, ms, _event}) when is_integer(ms) and ms >= 0, do: true
+  defp named_timeout?(_want), do: false
+
+  defp timeout_name({:after, name, ms, _event}) when is_integer(ms) and ms >= 0, do: name
 end
