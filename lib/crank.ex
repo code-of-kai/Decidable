@@ -35,15 +35,16 @@ defmodule Crank do
           | {:stop, reason :: term(), new_memory :: term()}
 
   @typedoc """
-  A portable snapshot: module, state, memory, and visit sequence. Plain map,
-  serializable. `visit_seq` is omitted from snapshots written before it existed;
-  `resume/1` treats a missing value as `0`.
+  A portable snapshot: module, state, memory, visit sequence, and engine.
+  Plain map, serializable. `visit_seq` omitted from pre-visit-seq maps loads
+  as `0`. `engine` omitted from pre-engine maps loads as `:running`.
   """
   @type snapshot :: %{
           module: module(),
           state: term(),
           memory: term(),
-          visit_seq: non_neg_integer()
+          visit_seq: non_neg_integer(),
+          engine: :running | {:off, term()}
         }
 
   defstruct [:module, :state, :memory, wants: [], engine: :running, visit_seq: 0]
@@ -332,12 +333,13 @@ defmodule Crank do
   end
 
   @doc """
-  Captures a snapshot of the machine: module, state, memory, visit sequence.
-  Plain map, serializable, portable across `from_snapshot`-style rebuilds.
+  Captures a snapshot of the machine: module, state, memory, visit sequence,
+  and engine. Plain map, serializable, portable across `from_snapshot`-style
+  rebuilds. Wants are omitted: they are recomputed on hydrate.
 
       iex> machine = Crank.Examples.Door |> Crank.new() |> Crank.turn(:unlock)
       iex> Crank.snapshot(machine)
-      %{module: Crank.Examples.Door, state: :unlocked, memory: %{}, visit_seq: 1}
+      %{module: Crank.Examples.Door, state: :unlocked, memory: %{}, visit_seq: 1, engine: :running}
   """
   @spec snapshot(t()) :: snapshot()
   def snapshot(%__MODULE__{} = machine) do
@@ -345,7 +347,8 @@ defmodule Crank do
       module: machine.module,
       state: machine.state,
       memory: machine.memory,
-      visit_seq: machine.visit_seq
+      visit_seq: machine.visit_seq,
+      engine: machine.engine
     }
   end
 
@@ -356,6 +359,7 @@ defmodule Crank do
   Process-shell resume telemetry lives on `Crank.Server.resume/2`.
 
   A snapshot written before `visit_seq` existed loads with `visit_seq: 0`.
+  A snapshot written before `engine` existed loads with `engine: :running`.
 
       iex> snap = %{module: Crank.Examples.Door, state: :unlocked, memory: %{}}
       iex> Crank.resume(snap).state
@@ -462,6 +466,7 @@ defmodule Crank do
       state: state,
       memory: memory,
       visit_seq: Map.get(snap, :visit_seq, 0),
+      engine: Map.get(snap, :engine, :running),
       wants: wants_for(module, state, memory)
     }
   end

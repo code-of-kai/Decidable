@@ -45,15 +45,19 @@ defmodule Crank.Recovery.Store do
   @type t :: struct()
 
   @callback load(t(), machine_id()) ::
-              :not_found | {:ok, version(), snapshot(), [intent()]}
+              :not_found
+              | {:ok, version(), snapshot(), [intent()]}
+              | {:error, term()}
 
   @callback commit(t(), machine_id(), version(), snapshot(), delta()) ::
-              {:ok, version()} | {:error, :conflict}
+              {:ok, version()} | {:error, :conflict} | {:error, term()}
 
   @doc "Loads the last committed image and remaining pending intents."
   @spec load(t() | nil, machine_id()) ::
-          :not_found | {:ok, version(), snapshot(), [intent()]}
-  def load(nil, _id), do: :not_found
+          :not_found
+          | {:ok, version(), snapshot(), [intent()]}
+          | {:error, term()}
+  def load(nil, _id), do: {:error, :no_store}
   def load(%mod{} = store, id), do: mod.load(store, id)
 
   @doc """

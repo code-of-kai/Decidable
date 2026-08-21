@@ -94,6 +94,66 @@ defmodule Crank.Recovery.StoreTest do
       assert :not_found == Store.load(store, :door)
     end
 
+    test "nil store is :no_store, not :not_found" do
+      assert {:error, :no_store} == Store.load(nil, :door)
+
+      assert {:error, :no_store} ==
+               Store.commit(nil, :door, 0, snap(0), %{})
+    end
+
+    test "Crank.snapshot/1 is a valid Store snapshot" do
+      store = ETS.new()
+      machine = Crank.Examples.Door |> Crank.new() |> Crank.turn(:unlock)
+      snapshot = Crank.snapshot(machine)
+
+      assert {:ok, 1} == Store.commit(store, :door, 0, snapshot, %{})
+      assert {:ok, 1, ^snapshot, []} = Store.load(store, :door)
+    end
+
+    test "concurrent first commits: exactly one winner, rest conflict" do
+      store = ETS.new()
+      n = 128
+
+      results =
+        1..n
+        |> Task.async_stream(
+          fn i ->
+            Store.commit(store, :door, 0, snap(0, memory: %{who: i}), %{})
+          end,
+          max_concurrency: n,
+          timeout: 5_000
+        )
+        |> Enum.map(fn {:ok, result} -> result end)
+
+      assert Enum.count(results, &(&1 == {:ok, 1})) == 1
+      assert Enum.count(results, &(&1 == {:error, :conflict})) == n - 1
+      assert {:ok, 1, winner, []} = Store.load(store, :door)
+      assert winner.memory.who in 1..n
+    end
+
+    test "concurrent updates at the same expected version: exactly one winner" do
+      store = ETS.new()
+      assert {:ok, 1} == Store.commit(store, :door, 0, snap(0), %{})
+      n = 64
+
+      results =
+        1..n
+        |> Task.async_stream(
+          fn i ->
+            Store.commit(store, :door, 1, snap(1, memory: %{who: i}), %{})
+          end,
+          max_concurrency: n,
+          timeout: 5_000
+        )
+        |> Enum.map(fn {:ok, result} -> result end)
+
+      assert Enum.count(results, &(&1 == {:ok, 2})) == 1
+      assert Enum.count(results, &(&1 == {:error, :conflict})) == n - 1
+      assert {:ok, 2, winner, []} = Store.load(store, :door)
+      assert winner.memory.who in 1..n
+      assert winner.visit_seq == 1
+    end
+
     test "two machine ids do not share versions or intents" do
       store = ETS.new()
       a = snap(0)

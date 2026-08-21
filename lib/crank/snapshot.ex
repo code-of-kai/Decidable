@@ -7,7 +7,8 @@ defmodule Crank.Snapshot do
 
   The library does not choose a storage engine. This behaviour is the
   contract. `Crank.Snapshot.Plain` is the default dump format (module, state,
-  memory, visit_seq). `Crank.Snapshot.ETS` is the in-memory store for tests.
+  memory, visit_seq, engine). `Crank.Snapshot.ETS` is the in-memory store
+  for tests.
 
   Production recovery is snapshot plus tail-replay: `load/1` the snapshot,
   `Crank.replay/3` the events after it, and hand `Crank.Journal` the same

@@ -17,9 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`Crank.Recovery.Store`.** One atomic `load/2` / `commit/5` of snapshot plus effect delta, with compare-and-set versions. `Crank.Recovery.Store.ETS` is the in-memory reference. Live `turn/2` does not go through the store. Server is not wired yet.
+- **`Crank.Recovery.Store`.** One atomic `load/2` / `commit/5` of snapshot plus effect delta, with compare-and-set versions. `Store.ETS` creates with `:ets.insert_new/2` and updates with `:ets.select_replace/2`. A `nil` store is `{:error, :no_store}`. Live `turn/2` does not go through the store. Server is not wired yet.
 - **Effect journal.** `Crank.Journal` is the process-local fired-marker (`record_fired/2`, `fired?/2`, deadline persist, prune). `Crank.Journal.ETS` is the in-memory reference implementation. `Crank.Server` accepts `journal:`, `id:`, and `delivery:` (`:at_least_once` default, fire-then-record; `:at_most_once` is record-then-fire). Effect identity is `{machine_id, visit_seq, digest(want)}`. Duplicate wants in one visit raise.
-- **`visit_seq`.** Incremented in the pure core on every `:next`. Snapshots include it; `resume/1` of a pre-visit-seq map loads at `0`.
+- **`visit_seq` and `engine` on the portable snapshot.** `visit_seq` increments in the pure core on every `:next`. `Crank.snapshot/1` includes both; `resume/1` of a pre-visit-seq map loads at `0`, of a pre-engine map at `:running`. `Crank.Snapshot.Plain` dump is version 3.
 - **`Crank.replay/3`.** Blessed event-sourcing fold. Pure, fires nothing, visit sequence identical across replays. `:from` hydrates a snapshot and replays the event tail.
 - **`Crank.Snapshot`.** Versioned `dump` / `load` / `migrate` (the `code_change` / Ecto-migration analogue). `Crank.Snapshot.Plain` is the default format; `Crank.Snapshot.ETS` stores dumped terms for tests.
 - **Deadline timers.** The shell converts `{:after, ms, event}` to a monotonic deadline at first interpretation and persists it on the journal. Resume re-arms remaining time; an expired deadline delivers immediately and once. `Crank.Clock.Native` is production; `Crank.Clock.Manual` plus `Crank.Server.sync_clock/1` is the test clock.

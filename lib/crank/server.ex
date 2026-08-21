@@ -110,7 +110,8 @@ defmodule Crank.Server do
 
   @doc """
   Returns the running machine as a snapshot map: module, state, memory,
-  visit_seq. Does not call `c:Crank.turn/3`.
+  visit_seq, engine. Does not call `c:Crank.turn/3`. A live server is
+  `:running`.
   """
   @spec snapshot(server(), timeout()) :: Crank.snapshot()
   def snapshot(server, timeout \\ 5_000) do
@@ -413,7 +414,8 @@ defmodule Crank.Server.Adapter do
       module: data.module,
       state: state,
       memory: data.memory,
-      visit_seq: data.visit_seq
+      visit_seq: data.visit_seq,
+      engine: :running
     }
 
     {:keep_state_and_data, [{:reply, from, snap}]}

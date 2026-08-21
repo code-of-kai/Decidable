@@ -229,7 +229,7 @@ Wants can also emit user-defined telemetry via `{:telemetry, name, measurements,
 ```elixir
 # Capture
 snapshot = Crank.snapshot(machine)
-#=> %{module: MyApp.VendingMachine, state: :accepting, memory: %{...}, visit_seq: 1}
+#=> %{module: MyApp.VendingMachine, state: :accepting, memory: %{...}, visit_seq: 1, engine: :running}
 
 # Restore (pure)
 machine = Crank.resume(snapshot)

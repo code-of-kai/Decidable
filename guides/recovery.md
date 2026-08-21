@@ -36,7 +36,10 @@ markers. `prune_through/3` drops visits **strictly before** a snapshotted
 sequence so the current visit is not re-fired on resume.
 
 Crash-safe recovery is `Crank.Recovery.Store`: one `commit/5` of snapshot
-plus effect delta. The Server is not wired to it yet.
+plus effect delta. `Store.ETS` creates with `:ets.insert_new/2` and updates
+with `:ets.select_replace/2`; lookup-then-insert is not CAS. A `nil` store
+is `{:error, :no_store}`, not `:not_found`. The Server is not wired to it
+yet.
 
 `Crank.Journal.ETS` is the in-memory reference implementation. The table is
 owned by whoever called `new/1`, so it survives a Server crash inside one
@@ -62,9 +65,10 @@ Pass the same `journal:` and `id:` to `Crank.Server.resume/2`.
 
 ## Snapshots and blessed replay
 
-`Crank.snapshot/1` is still the portable map: module, state, memory, and
-now `visit_seq`. `Crank.resume/1` hydrates it. A snapshot written before
-`visit_seq` existed loads at `0`.
+`Crank.snapshot/1` is the portable map: module, state, memory, `visit_seq`,
+and `engine`. `Crank.resume/1` hydrates it. A snapshot written before
+`visit_seq` existed loads at `0`. A snapshot written before `engine` existed
+loads as `:running`. This map is what `Crank.Recovery.Store` commits.
 
 That map is not versioned. For code changes, implement `Crank.Snapshot`:
 
@@ -76,8 +80,9 @@ That map is not versioned. For code changes, implement `Crank.Snapshot`:
 
 This is the same idea as `:gen_statem`'s `code_change/4` and as Ecto
 migrations: a machine saved under version 1 loads under version 3 by
-folding `migrate/2`. `Crank.Snapshot.Plain` is the default dump (version 2
-includes `visit_seq`; version 1 migrates by filling `0`).
+folding `migrate/2`. `Crank.Snapshot.Plain` is the default dump (version 3
+includes `engine`; version 2 migrates by filling `:running`; version 1
+fills `visit_seq: 0` then engine).
 `Crank.Snapshot.ETS` stores dumped terms for tests. The library does not
 choose a durable engine.
 

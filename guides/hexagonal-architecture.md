@@ -38,7 +38,7 @@ defmodule MyApp.VendingPersistence do
 end
 ```
 
-The snapshot map `%{module:, state:, memory:, visit_seq:}` is the shape `Crank.resume/1` and `Crank.Server.resume/2` accept. Omit `visit_seq` and restore rewinds effect identity to `0`. Write a restorable snapshot on every committed transition, read it back on restart. The README's [Persistence section](https://github.com/code-of-kai/crank#persistence) shows the restore side and compares this pattern to event sourcing and hybrid approaches.
+The snapshot map `%{module:, state:, memory:, visit_seq:, engine:}` is the shape `Crank.resume/1`, `Crank.Server.resume/2`, and `Crank.Recovery.Store` accept. Omit `visit_seq` and restore rewinds effect identity to `0`. Omit `engine` and restore is `:running`. Write a restorable snapshot on every committed transition, read it back on restart. The README's [Persistence section](https://github.com/code-of-kai/crank#persistence) shows the restore side and compares this pattern to event sourcing and hybrid approaches.
 
 A telemetry handler is **not** that commit. It is an observer. The next section is about listening; do not treat `Repo.insert!` inside `handle/4` as fail-closed persistence.
 

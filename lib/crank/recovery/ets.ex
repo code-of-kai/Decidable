@@ -3,7 +3,9 @@ defmodule Crank.Recovery.Store.ETS do
   In-memory `Crank.Recovery.Store`. Reference implementation and the test store.
 
   One row per `machine_id`: `{id, version, snapshot, pending_intents}`.
-  The table is `:public` so a Server and a test process can share it.
+  The table is `:public` with write concurrency so many processes can CAS
+  the same id. Creation is `:ets.insert_new/2`. Updates are
+  `:ets.select_replace/2` on the expected version.
   """
   @behaviour Crank.Recovery.Store
 
@@ -16,10 +18,16 @@ defmodule Crank.Recovery.Store.ETS do
     table =
       case Keyword.get(opts, :name) do
         nil ->
-          :ets.new(__MODULE__, [:set, :public])
+          :ets.new(__MODULE__, [:set, :public, write_concurrency: true, read_concurrency: true])
 
         name when is_atom(name) ->
-          :ets.new(name, [:named_table, :set, :public])
+          :ets.new(name, [
+            :named_table,
+            :set,
+            :public,
+            write_concurrency: true,
+            read_concurrency: true
+          ])
       end
 
     %__MODULE__{table: table}
@@ -37,21 +45,31 @@ defmodule Crank.Recovery.Store.ETS do
   end
 
   @impl true
-  def commit(%__MODULE__{table: table}, id, expected, snapshot, delta) do
-    current =
-      case :ets.lookup(table, id) do
-        [{^id, version, _snap, pending}] -> {version, pending}
-        [] -> {0, []}
-      end
+  def commit(%__MODULE__{table: table}, id, 0, snapshot, delta) do
+    row = {id, 1, snapshot, apply_delta([], delta)}
 
-    case current do
-      {^expected, pending} ->
+    if :ets.insert_new(table, row) do
+      {:ok, 1}
+    else
+      {:error, :conflict}
+    end
+  end
+
+  def commit(%__MODULE__{table: table}, id, expected, snapshot, delta)
+      when is_integer(expected) and expected > 0 do
+    case :ets.lookup(table, id) do
+      [{^id, ^expected, _snap, pending}] ->
         next = expected + 1
         new_pending = apply_delta(pending, delta)
-        true = :ets.insert(table, {id, next, snapshot, new_pending})
-        {:ok, next}
 
-      {_other, _} ->
+        replaced =
+          :ets.select_replace(table, [
+            {{id, expected, :_, :_}, [], [{:const, {id, next, snapshot, new_pending}}]}
+          ])
+
+        if replaced == 1, do: {:ok, next}, else: {:error, :conflict}
+
+      _ ->
         {:error, :conflict}
     end
   end

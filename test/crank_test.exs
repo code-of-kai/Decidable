@@ -308,9 +308,16 @@ defmodule Crank.PureTest do
   # ──────────────────────────────────────────────────────────────────────────
 
   describe "snapshot/1" do
-    test "returns a map of module, state, memory, visit_seq" do
+    test "returns a map of module, state, memory, visit_seq, engine" do
       m = Door |> Crank.new() |> Crank.turn(:unlock)
-      assert Crank.snapshot(m) == %{module: Door, state: :unlocked, memory: %{}, visit_seq: 1}
+
+      assert Crank.snapshot(m) == %{
+               module: Door,
+               state: :unlocked,
+               memory: %{},
+               visit_seq: 1,
+               engine: :running
+             }
     end
 
     test "captures memory accumulated across turns" do
@@ -322,13 +329,25 @@ defmodule Crank.PureTest do
       assert snap.memory.paid_at == :now
     end
 
-    test "excludes wants and engine" do
+    test "excludes wants; includes engine so Store has a public producer" do
       m = Order |> Crank.new(order_id: 1, amount: 50) |> Crank.turn(:pay) |> Crank.turn(:ship)
       assert m.wants != []
 
       snap = Crank.snapshot(m)
       refute Map.has_key?(snap, :wants)
-      refute Map.has_key?(snap, :engine)
+      assert snap.engine == :running
+    end
+
+    test "a stopped machine snapshots engine {:off, reason}" do
+      m =
+        Order
+        |> Crank.new(order_id: 1, amount: 50)
+        |> Crank.turn(:pay)
+        |> Crank.turn(:cancel)
+
+      snap = Crank.snapshot(m)
+      assert snap.engine == {:off, :cancelled}
+      assert Crank.resume(snap).engine == {:off, :cancelled}
     end
   end
 

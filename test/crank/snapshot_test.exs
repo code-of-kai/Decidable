@@ -14,7 +14,7 @@ defmodule Crank.SnapshotTest do
         |> Crank.turn({:coin, 50})
 
       dumped = Snapshot.dump(original)
-      assert {2, %{visit_seq: 1, state: :accepting}} = dumped
+      assert {3, %{visit_seq: 1, state: :accepting, engine: :running}} = dumped
 
       assert {:ok, loaded} = Snapshot.load(dumped)
       assert loaded.module == original.module
@@ -37,7 +37,15 @@ defmodule Crank.SnapshotTest do
       assert {:ok, loaded} = Snapshot.load(fixture)
       assert loaded.state == :unlocked
       assert loaded.visit_seq == 0
+      assert loaded.engine == :running
       assert loaded.wants == []
+    end
+
+    test "a version-2 snapshot (no engine) migrates to :running" do
+      fixture = {2, %{module: Door, state: :unlocked, memory: %{}, visit_seq: 1}}
+      assert {:ok, loaded} = Snapshot.load(fixture)
+      assert loaded.visit_seq == 1
+      assert loaded.engine == :running
     end
 
     test "load/1 does not emit [:crank, :resume]" do
