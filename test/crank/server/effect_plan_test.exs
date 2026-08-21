@@ -1,10 +1,7 @@
 defmodule Crank.Server.EffectPlanTest do
   @moduledoc """
-  Split EffectPlan API: `plan_create/4` and `plan_turn/4`.
-
-  Plans bind `machine_id` and `expected_version` and carry four-key
-  `next_pending`. There is no `plan/2` delta, no `%{enqueue: ...}`, and
-  no `after_commit`.
+  EffectPlan freeze: `%Crank{}` only, cause `:none | {:delivered, id, event}`,
+  CAS proposal with four keys, `ctx.now_ms`, Store.validate/3.
   """
 
   use ExUnit.Case, async: true
@@ -14,19 +11,19 @@ defmodule Crank.Server.EffectPlanTest do
   alias Crank.Recovery.Store.ETS
   alias Crank.Server.EffectPlan
 
-  defp snap(visit, opts \\ []) do
-    %{
+  defp crank(visit, wants, opts \\ []) do
+    %Crank{
       module: Crank.Examples.Door,
       state: Keyword.get(opts, :state, :locked),
       memory: Keyword.get(opts, :memory, %{}),
       visit_seq: visit,
-      engine: Keyword.get(opts, :engine, :running)
+      engine: Keyword.get(opts, :engine, :running),
+      wants: wants
     }
   end
 
-  defp machine(visit, wants, opts \\ []) do
-    snap(visit, opts)
-    |> Map.put(:wants, wants)
+  defp snap(visit, opts \\ []) do
+    Crank.snapshot(crank(visit, [], opts))
   end
 
   defp intent(visit, want, opts \\ []) do
@@ -49,30 +46,38 @@ defmodule Crank.Server.EffectPlanTest do
   defp default_delivery({:next, _}), do: :on_transition
   defp default_delivery(_), do: :at_least_once
 
-  defp refute_delta(plan) do
-    refute Map.has_key?(plan, :enqueue)
-    refute Map.has_key?(plan, :complete)
-    refute Map.has_key?(plan, :cancel)
+  defp assert_proposal(plan) do
+    assert Map.keys(plan) -- [:machine_id, :expected_version, :snapshot, :next_pending] == []
+    refute Map.has_key?(plan, :drain)
     refute Map.has_key?(plan, :after_commit)
+    refute Map.has_key?(plan, :enqueue)
     refute Map.has_key?(plan, :delta)
     plan
   end
 
-  test "plan/2 is gone; create binds version 0 and commits next_pending" do
+  defp loaded_base(store, id) do
+    assert {:ok, version, snapshot, pending} = Store.load(store, id)
+    {id, version, snapshot, pending}
+  end
+
+  test "public API is plan_create/4 and plan_turn/4 only" do
     refute function_exported?(EffectPlan, :plan, 2)
     refute function_exported?(EffectPlan, :plan, 3)
+    refute function_exported?(EffectPlan, :fold_wants, 1)
+    refute function_exported?(EffectPlan, :enqueue, 1)
+    refute function_exported?(EffectPlan, :after_commit, 1)
+  end
 
+  test "plan_create binds version 0 and Store round-trips next_pending" do
     want = {:send, :mailbox, :unlock}
-    image = machine(0, [want])
-    plan = EffectPlan.plan_create(:not_found, :door, image, %{now: 0})
-    refute_delta(plan)
+    plan = EffectPlan.plan_create(:not_found, :door, crank(0, [want]), %{})
+    assert_proposal(plan)
 
-    intent = intent(0, want)
+    minted = intent(0, want)
     assert plan.machine_id == :door
     assert plan.expected_version == 0
     assert plan.snapshot == snap(0)
-    assert plan.next_pending == [intent]
-    assert plan.drain == :barrier
+    assert plan.next_pending == [minted]
 
     store = ETS.new()
     snapshot = snap(0)
@@ -86,27 +91,25 @@ defmodule Crank.Server.EffectPlanTest do
                plan.next_pending
              )
 
-    assert {:ok, 1, ^snapshot, [^intent]} = Store.load(store, :door)
+    assert {:ok, 1, ^snapshot, [^minted]} = Store.load(store, :door)
   end
 
-  test "plan_create drops extra machine keys via Crank.snapshot projection" do
-    want = {:after, :shot, 60_000, :fired}
+  test "plan_create rejects a map; extras on %Crank{} are not in the snapshot" do
+    assert_raise ArgumentError, ~r/%Crank\{\}/, fn ->
+      EffectPlan.plan_create(:not_found, :door, snap(0), %{})
+    end
 
-    image =
-      machine(0, [want], state: :later)
-      |> Map.put(:pending, :noise)
-      |> Map.put(:noise, :drop_me)
-
-    plan = EffectPlan.plan_create(:not_found, :door, image, %{now: 10_000})
-    refute Map.has_key?(plan.snapshot, :pending)
+    machine = Map.put(crank(0, [{:after, :shot, 60_000, :fired}]), :noise, :drop_me)
+    plan = EffectPlan.plan_create(:not_found, :door, machine, %{now_ms: 10_000})
     refute Map.has_key?(plan.snapshot, :noise)
-    assert plan.snapshot == snap(0, state: :later)
+    assert plan.snapshot == snap(0)
     assert hd(plan.next_pending).due_at == 70_000
     assert hd(plan.next_pending).delivery == :on_transition
   end
 
   test "plan_create with empty wants commits an empty live list" do
-    plan = EffectPlan.plan_create(:not_found, :door, machine(0, []), %{})
+    plan = EffectPlan.plan_create(:not_found, :door, crank(0, []), %{})
+    assert_proposal(plan)
     assert plan.next_pending == []
     store = ETS.new()
     snapshot = snap(0)
@@ -117,48 +120,105 @@ defmodule Crank.Server.EffectPlanTest do
   test "plan_create preserves declaration order, not id order" do
     want_hi = {:send, :z, 1}
     want_lo = {:send, :a, 1}
-    plan = EffectPlan.plan_create(:not_found, :door, machine(0, [want_hi, want_lo]), %{})
+    plan = EffectPlan.plan_create(:not_found, :door, crank(0, [want_hi, want_lo]), %{})
     assert Enum.map(plan.next_pending, & &1.want) == [want_hi, want_lo]
   end
 
-  test "plan_turn base must be a loaded row; a map pending raises" do
-    assert_raise ArgumentError, ~r/Store.load/, fn ->
-      EffectPlan.plan_turn(%{}, machine(1, []), :unlock, %{})
+  test "plan_create rejects visit != 0 or a stopped engine" do
+    assert_raise ArgumentError, ~r/visit 0/, fn ->
+      EffectPlan.plan_create(:not_found, :door, crank(1, []), %{})
     end
 
-    assert_raise ArgumentError, ~r/declaration order/, fn ->
-      EffectPlan.plan_turn({:door, 1, snap(0), %{}}, machine(0, []), :unlock, %{})
+    assert_raise ArgumentError, ~r/visit 0/, fn ->
+      EffectPlan.plan_create(:not_found, :door, crank(0, [], engine: {:off, :halt}), %{})
     end
   end
 
-  test "plan_turn same-visit does not mint wants and does not consume {:done, id, result}" do
+  test "plan_turn base must be a loaded row; a map pending fails Store.validate" do
+    assert_raise ArgumentError, ~r/Store.load/, fn ->
+      EffectPlan.plan_turn(%{}, crank(1, []), :none, %{})
+    end
+
+    assert_raise ArgumentError, ~r/Store.validate/, fn ->
+      EffectPlan.plan_turn({:door, 1, snap(0), %{}}, crank(0, []), :none, %{})
+    end
+  end
+
+  test "plan_turn same-visit does not read wants and :none consumes nothing" do
     live = intent(0, {:send, :mailbox, :held})
     base = {:door, 1, snap(0), [live]}
-    image = machine(0, [{:send, :mailbox, :fresh}, {:done, live.id, :ok}])
-    plan = EffectPlan.plan_turn(base, image, {:done, live.id, :ok}, %{})
-    refute_delta(plan)
+    noisy = crank(0, [{:send, :mailbox, :fresh}, {:next, :go}])
+    plan = EffectPlan.plan_turn(base, noisy, :none, %{})
+    assert_proposal(plan)
     assert plan.expected_version == 1
     assert plan.next_pending == [live]
   end
 
-  test "plan_turn consumes only a live {:crank_effect, id, event} timer envelope" do
+  test "plan_turn consumes {:delivered, id, event} for a live timer" do
     timer = intent(0, {:after, :shot, 1_000, :fired}, due_at: 70_000)
     send_i = intent(0, {:send, :mailbox, :held})
     base = {:door, 1, snap(0), [timer, send_i]}
-    plan = EffectPlan.plan_turn(base, machine(0, []), {:crank_effect, timer.id, :fired}, %{})
+    plan = EffectPlan.plan_turn(base, crank(0, []), {:delivered, timer.id, :fired}, %{})
+    assert plan.next_pending == [send_i]
+  end
+
+  test "plan_turn delivered event must === the stored want event" do
+    timer = intent(0, {:after, :shot, 1_000, :fired}, due_at: 70_000)
+    base = {:door, 1, snap(0), [timer]}
+
+    assert_raise ArgumentError, ~r/live timer\/:next/, fn ->
+      EffectPlan.plan_turn(base, crank(0, []), {:delivered, timer.id, :other}, %{})
+    end
+  end
+
+  test "plan_turn rejects raw wrappers, domain events, and id-only delivered" do
+    timer = intent(0, {:after, :shot, 1_000, :fired}, due_at: 70_000)
+    base = {:door, 1, snap(0), [timer]}
+    machine = crank(0, [])
+
+    assert_raise ArgumentError, ~r/:none \| \{:delivered, id, event\}/, fn ->
+      EffectPlan.plan_turn(base, machine, {:crank_effect, timer.id, :fired}, %{})
+    end
+
+    assert_raise ArgumentError, ~r/:none \| \{:delivered, id, event\}/, fn ->
+      EffectPlan.plan_turn(base, machine, :unlock, %{})
+    end
+
+    assert_raise ArgumentError, ~r/:none \| \{:delivered, id, event\}/, fn ->
+      EffectPlan.plan_turn(base, machine, {:done, timer.id, :ok}, %{})
+    end
+
+    assert_raise ArgumentError, ~r/:none \| \{:delivered, id, event\}/, fn ->
+      EffectPlan.plan_turn(base, machine, {:delivered, timer.id}, %{})
+    end
+  end
+
+  test "plan_turn rejects delivered of a live send; :next delivery is allowed" do
+    send_i = intent(0, {:send, :mailbox, :held})
+    nxt = intent(0, {:next, :go})
+    base = {:door, 1, snap(0), [send_i, nxt]}
+
+    assert_raise ArgumentError, ~r/live timer\/:next/, fn ->
+      EffectPlan.plan_turn(base, crank(0, []), {:delivered, send_i.id, :held}, %{})
+    end
+
+    plan = EffectPlan.plan_turn(base, crank(0, []), {:delivered, nxt.id, :go}, %{})
     assert plan.next_pending == [send_i]
   end
 
   test "visit-2 identical send does not erase visit-1 ALO; commit is a full list" do
     want = {:send, :mailbox, :ping}
     old = intent(1, want, delivery: :at_least_once)
-    base = {:door, 1, snap(1), [old]}
+    store = ETS.new()
+    assert {:ok, 1} == Store.commit(store, :door, 0, snap(1), [old])
+    base = loaded_base(store, :door)
 
     plan =
-      EffectPlan.plan_turn(base, machine(2, [want], state: :unlocked), :unlock, %{
+      EffectPlan.plan_turn(base, crank(2, [want], state: :unlocked), :none, %{
         delivery: :at_most_once
       })
 
+    assert_proposal(plan)
     new_id = Journal.effect_id(:door, 2, want)
     refute old.id === new_id
 
@@ -166,11 +226,6 @@ defmodule Crank.Server.EffectPlanTest do
              {old.id, :at_least_once},
              {new_id, :at_most_once}
            ]
-
-    refute_delta(plan)
-
-    store = ETS.new()
-    assert {:ok, 1} == Store.commit(store, :door, 0, snap(1), [old])
 
     assert {:ok, 2} ==
              Store.commit(
@@ -186,29 +241,83 @@ defmodule Crank.Server.EffectPlanTest do
     assert Enum.map(pending, & &1.id) == [old.id, new_id]
   end
 
-  test "off drops timer and :next and keeps immediates" do
+  test "off drops timer and :next, keeps immediates, and does not read wants" do
     send_i = intent(1, {:send, :mailbox, :bye})
     timer = intent(1, {:after, 10, :t}, due_at: 1)
     nxt = intent(1, {:next, :go})
     base = {:door, 1, snap(1), [timer, send_i, nxt]}
-    off = machine(1, [], engine: {:off, :done})
-    plan = EffectPlan.plan_turn(base, off, :stop, %{})
+    off = crank(1, [{:send, :mailbox, :fresh}, {:after, 5, :x}], engine: {:off, :done})
+    plan = EffectPlan.plan_turn(base, off, :none, %{})
     assert plan.snapshot.engine == {:off, :done}
     assert plan.next_pending == [send_i]
+  end
+
+  test "invalid visit transitions raise; module change raises" do
+    base = {:door, 1, snap(1), []}
+
+    assert_raise ArgumentError, ~r/visit frontier/, fn ->
+      EffectPlan.plan_turn(base, crank(3, []), :none, %{})
+    end
+
+    assert_raise ArgumentError, ~r/visit frontier/, fn ->
+      EffectPlan.plan_turn(base, crank(0, []), :none, %{})
+    end
+
+    other = %Crank{
+      module: Crank.Examples.Turnstile,
+      state: :locked,
+      memory: %{coins: 0, passes: 0},
+      visit_seq: 1,
+      engine: :running,
+      wants: []
+    }
+
+    assert_raise ArgumentError, ~r/module change/, fn ->
+      EffectPlan.plan_turn(base, other, :none, %{})
+    end
+
+    assert_raise ArgumentError, ~r/state change/, fn ->
+      EffectPlan.plan_turn(base, crank(1, [], state: :unlocked), :none, %{})
+    end
   end
 
   test "timer last-writer fold; duplicate send in one visit raises" do
     first = {:after, :shot, 1_000, :a}
     last = {:after, :shot, 2_000, :b}
-    plan = EffectPlan.plan_create(:not_found, :door, machine(0, [first, last]), %{now: 0})
-    assert [intent] = plan.next_pending
-    assert intent.want === last
-    assert intent.due_at == 2_000
+    plan = EffectPlan.plan_create(:not_found, :door, crank(0, [first, last]), %{now_ms: 0})
+    assert [minted] = plan.next_pending
+    assert minted.want === last
+    assert minted.due_at == 2_000
 
     send_w = {:send, :mailbox, :x}
 
     assert_raise ArgumentError, ~r/duplicate wants/, fn ->
-      EffectPlan.plan_create(:not_found, :door, machine(0, [send_w, send_w]), %{})
+      EffectPlan.plan_create(:not_found, :door, crank(0, [send_w, send_w]), %{})
     end
+  end
+
+  test "ctx.now_ms arms timeouts; :now is rejected" do
+    want = {:after, 10, :t}
+    plan = EffectPlan.plan_create(:not_found, :door, crank(0, [want]), %{now_ms: 100})
+    assert hd(plan.next_pending).due_at == 110
+
+    assert_raise ArgumentError, ~r/ctx.now_ms/, fn ->
+      EffectPlan.plan_create(:not_found, :door, crank(0, [want]), %{now: 100})
+    end
+
+    assert_raise ArgumentError, ~r/ctx.now_ms/, fn ->
+      EffectPlan.plan_create(:not_found, :door, crank(0, [want]), %{})
+    end
+  end
+
+  test "invalid mint does not return a plan a caller could write" do
+    store = ETS.new()
+    before = Store.load(store, :door)
+
+    assert_raise ArgumentError, ~r/Store.validate/, fn ->
+      EffectPlan.plan_create(:not_found, :door, crank(0, [{:send, self(), :x}]), %{})
+    end
+
+    assert Store.load(store, :door) == before
   end
 end
