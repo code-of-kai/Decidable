@@ -48,7 +48,7 @@ defmodule Crank.Recovery.Store do
           {:after, non_neg_integer(), event :: term()}
           | {:after, name :: term(), non_neg_integer(), event :: term()}
           | {:send, dest :: atom() | {atom(), node()}, message :: term()}
-          | {:telemetry, event_name :: [atom()], measurements :: map(), metadata :: map()}
+          | {:telemetry, event_name :: [atom(), ...], measurements :: map(), metadata :: map()}
           | {:next, event :: term()}
 
   @typedoc """
@@ -174,7 +174,9 @@ defmodule Crank.Recovery.Store do
   end
 
   @doc """
-  Accepts a codec snapshot (`module, state, memory, visit_seq, engine`).
+  Accepts the canonical current projection (`Crank.snapshot/1`):
+  `module, state, memory, visit_seq, engine`. `Crank.Snapshot` is the
+  versioned codec (Store B), not this gate.
   Extra keys are rejected. Raises `ArgumentError` when required fields are
   missing, extra, or `engine` is not `:running | {:off, term()}`. Does not
   inspect pending. Prefer `validate/3` on the Store commit/load path.
@@ -375,7 +377,14 @@ defmodule Crank.Recovery.Store do
   defp valid_send_dest?({name, n}) when is_atom(name) and is_atom(n), do: true
   defp valid_send_dest?(_dest), do: false
 
-  defp atom_list?(name) when is_list(name), do: Enum.all?(name, &is_atom/1)
+  # Nonempty proper list of atoms. `Enum.all?([])` is true, but
+  # `:telemetry.execute([], %{}, %{})` is a FunctionClauseError.
+  defp atom_list?([head | tail]) when is_atom(head), do: proper_atom_tail?(tail)
+  defp atom_list?(_name), do: false
+
+  defp proper_atom_tail?([]), do: true
+  defp proper_atom_tail?([head | tail]) when is_atom(head), do: proper_atom_tail?(tail)
+  defp proper_atom_tail?(_other), do: false
 
   defp valid_due_at?({:after, ms, _event}, due_at) when is_integer(ms) and ms >= 0 do
     is_integer(due_at)

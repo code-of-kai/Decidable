@@ -535,14 +535,14 @@ defmodule Crank.Recovery.StoreTest do
       end
     end
 
-    test "telemetry name must be a list of atoms" do
+    test "telemetry name must be a nonempty proper list of atoms" do
       store = ETS.new()
       good = intent(1, {:telemetry, [:crank, :user, :event], %{}, %{}})
       assert {:ok, 1} == Store.commit(store, :door, 0, snap(1), [good])
 
-      for name <- [["crank"], [:crank, "event"], "crank", [:crank, 1]] do
+      for name <- [[], [:crank | :event], ["crank"], [:crank, "event"], "crank", [:crank, 1]] do
         bad = intent(1, {:telemetry, name, %{}, %{}})
-        reason = refute_write(ETS.new(), :door, 0, snap(1), [bad])
+        reason = refute_write(store, :door, 0, snap(1), [bad])
         assert {:invalid_pending, {:malformed, ^bad}} = reason
       end
 
@@ -668,6 +668,16 @@ defmodule Crank.Recovery.StoreTest do
       assert {:error, {:invalid_snapshot, ^machine}} = Store.commit(store, :door, 0, machine, [])
       refute_received :backend_commit
     end
+
+    test "empty telemetry name does not call backend commit" do
+      store = %Probe{from: self()}
+      bad = intent(1, {:telemetry, [], %{}, %{}})
+
+      assert {:error, {:invalid_pending, {:malformed, ^bad}}} =
+               Store.commit(store, :door, 0, snap(1), [bad])
+
+      refute_received :backend_commit
+    end
   end
 
   describe "corrupt load fail-closed" do
@@ -766,6 +776,16 @@ defmodule Crank.Recovery.StoreTest do
       plant(store, :door, 1.0, snap(0), [])
 
       assert {:error, {:invalid_version, 1.0}} = Store.load(store, :door)
+    end
+
+    test "planted empty telemetry name fails closed" do
+      store = ETS.new()
+      snapshot = snap(1)
+      corrupt = [intent(1, {:telemetry, [], %{}, %{}})]
+      plant(store, :door, 1, snapshot, corrupt)
+
+      assert {:error, {:invalid_pending, {:malformed, _}}} = Store.load(store, :door)
+      refute match?({:ok, _, _, _}, Store.load(store, :door))
     end
 
     test "planted timer on an off snapshot fails closed" do
@@ -905,7 +925,7 @@ defmodule Crank.Recovery.StoreTest do
       assert :not_found == Store.load(store, :door)
     end
 
-    test "Crank.snapshot/1 is a valid Store snapshot" do
+    test "Crank.snapshot/1 is the canonical current projection" do
       store = ETS.new()
       machine = Crank.Examples.Door |> Crank.new() |> Crank.turn(:unlock)
       snapshot = Crank.snapshot(machine)
@@ -946,7 +966,7 @@ defmodule Crank.Recovery.StoreTest do
       end
     end
 
-    test "%Crank{} is extra keys and is rejected; Crank.snapshot/1 is the codec" do
+    test "%Crank{} is extra keys; Crank.snapshot/1 is the current projection, Crank.Snapshot the codec" do
       store = ETS.new()
       machine = Crank.new(Crank.Examples.Door)
       reason = refute_write(store, :door, 0, machine, [])
