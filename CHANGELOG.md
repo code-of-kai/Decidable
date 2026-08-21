@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`EffectPlan.plan/2` is strict.** Pending map key must equal `entry.id`; every entry needs `id` and `want`; malformed rows raise `ArgumentError`. Enqueue order is sorted by id. Silent `flat_map` drops are gone.
 - **Resume keeps a restored deadline** when current `wants/2` re-declares the same effect id, so remaining time is not reset.
 - **`Crank.Server.EffectPlan.plan/2`.** Shell-owned translation from a machine image plus pending into a Store snapshot and enqueue delta. `Store.plan/2` is gone. Store validates codec snapshots (`snapshot!/1`) and persists; it does not inspect pending.
 - **`Crank.Recovery.Store`.** One atomic `load/2` / `commit/5` of snapshot plus effect delta, with compare-and-set versions. `Store.ETS` creates with `:ets.insert_new/2` and updates with `:ets.select_replace/2`. A `nil` store is `{:error, :no_store}`. Live `turn/2` does not go through the store. Server is not wired yet.

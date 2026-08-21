@@ -50,4 +50,50 @@ defmodule Crank.Server.EffectPlanTest do
     assert snapshot == snap(0)
     assert delta == %{enqueue: []}
   end
+
+  test "plan/2 enqueues in sorted id order" do
+    want_a = {:after, :a, 1_000, :a}
+    want_b = {:after, :b, 1_000, :b}
+    id_a = Journal.effect_id(:door, 1, want_a)
+    id_b = Journal.effect_id(:door, 1, want_b)
+    {lo, hi} = if id_a <= id_b, do: {id_a, id_b}, else: {id_b, id_a}
+
+    pending = %{
+      hi => %{id: hi, want: :later, deadline: 2},
+      lo => %{id: lo, want: :first, deadline: 1}
+    }
+
+    {_snapshot, %{enqueue: enqueue}} = EffectPlan.plan(snap(1), pending)
+    assert Enum.map(enqueue, & &1.id) == [lo, hi]
+  end
+
+  test "plan/2 raises when the map key does not match entry.id" do
+    want = {:after, :shot, 60_000, :fired}
+    id = Journal.effect_id(:door, 1, want)
+    other = Journal.effect_id(:door, 2, want)
+
+    pending = %{
+      id => %{id: other, want: want, deadline: 70_000}
+    }
+
+    assert_raise ArgumentError, ~r/does not match entry.id/, fn ->
+      EffectPlan.plan(snap(1), pending)
+    end
+  end
+
+  test "plan/2 raises on a pending entry missing id or want" do
+    id = Journal.effect_id(:door, 1, {:after, :shot, 1, :fired})
+
+    assert_raise ArgumentError, ~r/requires :id and :want/, fn ->
+      EffectPlan.plan(snap(1), %{id => %{id: id, deadline: 1}})
+    end
+
+    assert_raise ArgumentError, ~r/requires :id and :want/, fn ->
+      EffectPlan.plan(snap(1), %{id => %{want: {:after, :shot, 1, :fired}}})
+    end
+
+    assert_raise ArgumentError, ~r/requires :id and :want/, fn ->
+      EffectPlan.plan(snap(1), %{id => :not_a_map})
+    end
+  end
 end

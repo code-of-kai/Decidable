@@ -23,21 +23,24 @@ defmodule Crank.Server.EffectPlan do
       })
 
     enqueue =
-      Enum.flat_map(pending, fn
-        {_id, %{id: id, want: want} = entry} ->
-          [
-            %{
-              id: id,
-              want: want,
-              status: :pending,
-              due_at: Map.get(entry, :deadline)
-            }
-          ]
-
-        _ ->
-          []
-      end)
+      pending
+      |> Enum.sort_by(fn {id, _entry} -> id end)
+      |> Enum.map(&intent!/1)
 
     {snapshot, %{enqueue: enqueue}}
+  end
+
+  defp intent!({id, %{id: id, want: want} = entry}) do
+    %{id: id, want: want, status: :pending, due_at: Map.get(entry, :deadline)}
+  end
+
+  defp intent!({key, %{id: id} = entry}) when key != id do
+    raise ArgumentError,
+          "EffectPlan pending key #{inspect(key)} does not match entry.id #{inspect(id)}, entry: #{inspect(entry)}"
+  end
+
+  defp intent!({key, other}) do
+    raise ArgumentError,
+          "EffectPlan pending entry for #{inspect(key)} requires :id and :want, got: #{inspect(other)}"
   end
 end
