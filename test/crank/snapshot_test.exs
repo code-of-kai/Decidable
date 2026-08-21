@@ -57,14 +57,16 @@ defmodule Crank.SnapshotTest do
         handler_id,
         [:crank, :resume],
         fn event, measurements, metadata, _ ->
-          send(parent, {ref, event, measurements, metadata})
+          if metadata.module == Door do
+            send(parent, {ref, event, measurements, metadata})
+          end
         end,
         nil
       )
 
       dumped = Door |> Crank.new() |> Crank.turn(:unlock) |> Snapshot.dump()
       assert {:ok, _} = Snapshot.load(dumped)
-      refute_received {^ref, [:crank, :resume], _, _}
+      refute_received {^ref, [:crank, :resume], _, %{module: Door}}
 
       :telemetry.detach(handler_id)
     end

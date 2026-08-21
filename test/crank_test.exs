@@ -400,7 +400,9 @@ defmodule Crank.PureTest do
         handler_id,
         [:crank, :resume],
         fn event, measurements, metadata, _ ->
-          send(parent, {ref, event, measurements, metadata})
+          if metadata.module == Door do
+            send(parent, {ref, event, measurements, metadata})
+          end
         end,
         nil
       )
@@ -408,7 +410,7 @@ defmodule Crank.PureTest do
       snap = Door |> Crank.new() |> Crank.turn(:unlock) |> Crank.snapshot()
       Crank.resume(snap)
 
-      refute_received {^ref, [:crank, :resume], _, _}
+      refute_received {^ref, [:crank, :resume], _, %{module: Door}}
 
       :telemetry.detach(handler_id)
     end
