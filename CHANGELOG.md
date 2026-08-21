@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`child_spec/1` lives on `Crank.Server`**, not on `use Crank`. Supervisor children are `{Crank.Server, Mod}`, `{Crank.Server, {Mod, args}}`, or `{Crank.Server, {Mod, args, opts}}`.
 - **Pending effects are keyed by effect id**, not gen_statem event shape. Distinct wants that share a payload no longer `Map.merge` into one row. Timeout and internal payloads wrap `{:crank_effect, id, event}` in the adapter and unwrap before `turn/3`.
 - **`Crank.Journal` is a process-local fired-marker**, not an outbox. `prune_through/3` keeps the current visit (`seq < v`).
 - **`Crank.resume/1` is hydration only.** It no longer reads the clock or emits `[:crank, :resume]`. Process-shell resume telemetry stays on `Crank.Server.resume/2`.

@@ -96,7 +96,7 @@ defmodule Crank.Domain.Pure do
 
     # Always add `Crank` to the deps list. The `use Crank` and
     # `use Crank.Domain.Pure` macros expand into code that references
-    # `Crank`, `Crank.Server`, `Crank.Check.CompileTime`, etc. Under
+    # `Crank`, `Crank.Check.CompileTime`, `Crank.Typing`, etc. Under
     # `type: :strict` Boundary would otherwise reject every one of those
     # references as a forbidden external-dep call. Naming `Crank` in deps
     # creates an implicit boundary covering every `Crank.*` submodule, so

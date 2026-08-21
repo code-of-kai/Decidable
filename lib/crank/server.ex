@@ -98,6 +98,41 @@ defmodule Crank.Server do
   end
 
   @doc """
+  Supervisor child spec. The machine module is domain data; this adapter
+  is the process.
+
+      children = [
+        {Crank.Server, MyApp.VendingMachine},
+        {Crank.Server, {MyApp.VendingMachine, [price: 75]}},
+        {Crank.Server, {MyApp.VendingMachine, [], [name: :vm, restart: :transient]}}
+      ]
+
+  `:restart` and `:shutdown` are spec fields and are not forwarded to
+  `start_link/3`. Child id is the machine module.
+  """
+  @spec child_spec(module() | {module(), term()} | {module(), term(), keyword()}) ::
+          Supervisor.child_spec()
+  def child_spec(module) when is_atom(module) do
+    child_spec({module, [], []})
+  end
+
+  def child_spec({module, args}) when is_atom(module) do
+    child_spec({module, args, []})
+  end
+
+  def child_spec({module, args, opts}) when is_atom(module) and is_list(opts) do
+    {restart, opts} = Keyword.pop(opts, :restart, :permanent)
+    {shutdown, opts} = Keyword.pop(opts, :shutdown, 5_000)
+
+    %{
+      id: module,
+      start: {__MODULE__, :start_link, [module, args, opts]},
+      restart: restart,
+      shutdown: shutdown
+    }
+  end
+
+  @doc """
   Starts a supervised process from a snapshot. Skips `c:Crank.start/1`,
   re-arms the resumed state's wants (consulting the journal when one is
   given), emits `[:crank, :resume]` telemetry.

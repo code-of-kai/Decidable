@@ -83,6 +83,9 @@ Crank.Server.turn(pid, {:coin, 25})
 
 Crank.Server.reading(pid)
 #=> %{status: :accepting, balance: 25}
+
+# Under a supervisor:
+# children = [{Crank.Server, {MyApp.VendingMachine, [price: 75]}}]
 ```
 
 `Crank.Server.turn/2` advances the machine and replies with the new reading. `Crank.Server.reading/1` projects without advancing. Same module, different caller.

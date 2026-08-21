@@ -113,7 +113,7 @@ defmodule Crank do
   @optional_callbacks wants: 2, reading: 2, transitions: 0
 
   # ──────────────────────────────────────────────────────────────────────────
-  # Using macro — child_spec for supervision trees
+  # Using macro — domain marker, Boundary tag, purity and typing hooks
   # ──────────────────────────────────────────────────────────────────────────
 
   defmacro __using__(opts) do
@@ -167,17 +167,6 @@ defmodule Crank do
       unquote(state_type_ast)
       unquote(memory_type_ast)
       @before_compile Crank.Typing
-
-      def child_spec(args) do
-        %{
-          id: __MODULE__,
-          start: {Crank.Server, :start_link, [__MODULE__, args, []]},
-          restart: unquote(Keyword.get(opts, :restart, :permanent)),
-          shutdown: unquote(Keyword.get(opts, :shutdown, 5_000))
-        }
-      end
-
-      defoverridable child_spec: 1
     end
   end
 
