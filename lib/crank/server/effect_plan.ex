@@ -1,18 +1,21 @@
 defmodule Crank.Server.EffectPlan do
   @moduledoc """
-  Pure translation from a machine image plus shell pending into a Store
-  snapshot and enqueue-only delta.
+  Pure translation from a machine image plus an ordered live pending list
+  into a Store snapshot and enqueue-only delta.
 
   `Crank.Recovery.Store` is the atomic load/commit port. It does not
   inspect Adapter pending. This module lives on the shell.
+
+  Pending is a list in declaration order. The Store live set keeps that
+  order. `plan/2` does not sort by id and does not attach a status.
 
   Live `turn/2` does not call this. Does not commit.
   """
 
   alias Crank.Recovery.Store
 
-  @spec plan(map(), map()) :: {Store.snapshot(), Store.delta()}
-  def plan(image, pending) when is_map(image) and is_map(pending) do
+  @spec plan(map(), [map()]) :: {Store.snapshot(), Store.delta()}
+  def plan(image, pending) when is_map(image) and is_list(pending) do
     snapshot =
       Store.snapshot!(%{
         module: image.module,
@@ -22,25 +25,20 @@ defmodule Crank.Server.EffectPlan do
         engine: image.engine
       })
 
-    enqueue =
-      pending
-      |> Enum.sort_by(fn {id, _entry} -> id end)
-      |> Enum.map(&intent!/1)
-
-    {snapshot, %{enqueue: enqueue}}
+    {snapshot, %{enqueue: Enum.map(pending, &intent!/1)}}
   end
 
-  defp intent!({id, %{id: id, want: want} = entry}) do
-    %{id: id, want: want, status: :pending, due_at: Map.get(entry, :deadline)}
-  end
-
-  defp intent!({key, %{id: id} = entry}) when key != id do
+  def plan(_image, pending) do
     raise ArgumentError,
-          "EffectPlan pending key #{inspect(key)} does not match entry.id #{inspect(id)}, entry: #{inspect(entry)}"
+          "EffectPlan.plan/2 pending must be a list in declaration order, got: #{inspect(pending)}"
   end
 
-  defp intent!({key, other}) do
+  defp intent!(%{id: id, want: want} = entry) do
+    %{id: id, want: want, due_at: Map.get(entry, :deadline, Map.get(entry, :due_at))}
+  end
+
+  defp intent!(other) do
     raise ArgumentError,
-          "EffectPlan pending entry for #{inspect(key)} requires :id and :want, got: #{inspect(other)}"
+          "EffectPlan pending entry requires :id and :want, got: #{inspect(other)}"
   end
 end

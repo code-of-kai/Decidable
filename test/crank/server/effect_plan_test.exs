@@ -21,9 +21,9 @@ defmodule Crank.Server.EffectPlanTest do
     want = {:after, :shot, 60_000, :fired}
     id = Journal.effect_id(:door, 1, want)
 
-    pending = %{
-      id => %{id: id, want: want, deadline: 70_000, event: :fired, kind: {:named, :shot}}
-    }
+    pending = [
+      %{id: id, want: want, deadline: 70_000, event: :fired, kind: {:named, :shot}}
+    ]
 
     image =
       snap(1, state: :later)
@@ -38,7 +38,7 @@ defmodule Crank.Server.EffectPlanTest do
     assert %{enqueue: [intent]} = delta
     assert intent.id == id
     assert intent.want == want
-    assert intent.status == :pending
+    refute Map.has_key?(intent, :status)
     assert intent.due_at == 70_000
 
     assert {:ok, 1} == Store.commit(store, :door, 0, snapshot, delta)
@@ -46,38 +46,30 @@ defmodule Crank.Server.EffectPlanTest do
   end
 
   test "plan/2 with empty pending enqueues nothing" do
-    {snapshot, delta} = EffectPlan.plan(snap(0), %{})
+    {snapshot, delta} = EffectPlan.plan(snap(0), [])
     assert snapshot == snap(0)
     assert delta == %{enqueue: []}
   end
 
-  test "plan/2 enqueues in sorted id order" do
+  test "plan/2 preserves declaration order, not id order" do
     want_a = {:after, :a, 1_000, :a}
     want_b = {:after, :b, 1_000, :b}
     id_a = Journal.effect_id(:door, 1, want_a)
     id_b = Journal.effect_id(:door, 1, want_b)
     {lo, hi} = if id_a <= id_b, do: {id_a, id_b}, else: {id_b, id_a}
 
-    pending = %{
-      hi => %{id: hi, want: :later, deadline: 2},
-      lo => %{id: lo, want: :first, deadline: 1}
-    }
+    pending = [
+      %{id: hi, want: :later, deadline: 2},
+      %{id: lo, want: :first, deadline: 1}
+    ]
 
     {_snapshot, %{enqueue: enqueue}} = EffectPlan.plan(snap(1), pending)
-    assert Enum.map(enqueue, & &1.id) == [lo, hi]
+    assert Enum.map(enqueue, & &1.id) == [hi, lo]
   end
 
-  test "plan/2 raises when the map key does not match entry.id" do
-    want = {:after, :shot, 60_000, :fired}
-    id = Journal.effect_id(:door, 1, want)
-    other = Journal.effect_id(:door, 2, want)
-
-    pending = %{
-      id => %{id: other, want: want, deadline: 70_000}
-    }
-
-    assert_raise ArgumentError, ~r/does not match entry.id/, fn ->
-      EffectPlan.plan(snap(1), pending)
+  test "plan/2 raises when pending is a map" do
+    assert_raise ArgumentError, ~r/declaration order/, fn ->
+      EffectPlan.plan(snap(1), %{})
     end
   end
 
@@ -85,15 +77,15 @@ defmodule Crank.Server.EffectPlanTest do
     id = Journal.effect_id(:door, 1, {:after, :shot, 1, :fired})
 
     assert_raise ArgumentError, ~r/requires :id and :want/, fn ->
-      EffectPlan.plan(snap(1), %{id => %{id: id, deadline: 1}})
+      EffectPlan.plan(snap(1), [%{id: id, deadline: 1}])
     end
 
     assert_raise ArgumentError, ~r/requires :id and :want/, fn ->
-      EffectPlan.plan(snap(1), %{id => %{want: {:after, :shot, 1, :fired}}})
+      EffectPlan.plan(snap(1), [%{want: {:after, :shot, 1, :fired}}])
     end
 
     assert_raise ArgumentError, ~r/requires :id and :want/, fn ->
-      EffectPlan.plan(snap(1), %{id => :not_a_map})
+      EffectPlan.plan(snap(1), [:not_a_map])
     end
   end
 end

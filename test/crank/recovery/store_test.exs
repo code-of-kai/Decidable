@@ -15,12 +15,11 @@ defmodule Crank.Recovery.StoreTest do
     }
   end
 
-  defp intent(visit, want) do
+  defp intent(visit, want, opts \\ []) do
     %{
-      id: Journal.effect_id(:door, visit, want),
+      id: Keyword.get(opts, :id, Journal.effect_id(:door, visit, want)),
       want: want,
-      status: :pending,
-      due_at: nil
+      due_at: Keyword.get(opts, :due_at)
     }
   end
 
@@ -173,6 +172,111 @@ defmodule Crank.Recovery.StoreTest do
       assert {:ok, 1} == Store.commit(store, :b, 0, b, %{})
       assert {:ok, 1, ^a, []} = Store.load(store, :a)
       assert {:ok, 1, ^b, []} = Store.load(store, :b)
+    end
+
+    test "enqueue preserves declaration order, not id order" do
+      store = ETS.new()
+      first = intent(1, {:send, :a, 1}, id: {:z, 2})
+      second = intent(1, {:send, :b, 1}, id: {:a, 1})
+
+      assert {:ok, 1} ==
+               Store.commit(store, :door, 0, snap(1), %{enqueue: [first, second]})
+
+      assert {:ok, 1, _, [^first, ^second]} = Store.load(store, :door)
+    end
+
+    test "re-enqueue of a live id fails and does not touch the row" do
+      store = ETS.new()
+      live = intent(1, {:send, :x, :y})
+      assert {:ok, 1} == Store.commit(store, :door, 0, snap(1), %{enqueue: [live]})
+
+      assert {:error, {:invalid_delta, {:duplicate, live.id}}} ==
+               Store.commit(store, :door, 1, snap(2), %{enqueue: [live]})
+
+      assert {:ok, 1, stored, [^live]} = Store.load(store, :door)
+      assert stored == snap(1)
+    end
+
+    test "unknown complete fails and does not touch the row" do
+      store = ETS.new()
+      live = intent(1, {:send, :x, :y})
+      assert {:ok, 1} == Store.commit(store, :door, 0, snap(1), %{enqueue: [live]})
+
+      assert {:error, {:invalid_delta, {:unknown, :nope}}} ==
+               Store.commit(store, :door, 1, snap(1), %{complete: [:nope]})
+
+      assert {:ok, 1, _, [^live]} = Store.load(store, :door)
+    end
+
+    test "unknown cancel fails and does not touch the row" do
+      store = ETS.new()
+      assert {:ok, 1} == Store.commit(store, :door, 0, snap(0), %{})
+
+      assert {:error, {:invalid_delta, {:unknown, :nope}}} ==
+               Store.commit(store, :door, 1, snap(0), %{cancel: [:nope]})
+
+      assert {:ok, 1, _, []} = Store.load(store, :door)
+    end
+
+    test "complete and cancel of the same id conflict without writing" do
+      store = ETS.new()
+      live = intent(1, {:send, :x, :y})
+      assert {:ok, 1} == Store.commit(store, :door, 0, snap(1), %{enqueue: [live]})
+
+      assert {:error, {:invalid_delta, {:conflict, live.id}}} ==
+               Store.commit(store, :door, 1, snap(1), %{
+                 complete: [live.id],
+                 cancel: [live.id]
+               })
+
+      assert {:ok, 1, _, [^live]} = Store.load(store, :door)
+    end
+
+    test "malformed enqueue fails before the first insert" do
+      store = ETS.new()
+
+      assert {:error, {:invalid_delta, {:malformed, :nope}}} ==
+               Store.commit(store, :door, 0, snap(0), %{enqueue: [:nope]})
+
+      assert :not_found == Store.load(store, :door)
+    end
+
+    test "status on an intent is malformed, not stored as a live flag" do
+      store = ETS.new()
+      bad = Map.put(intent(1, {:send, :x, :y}), :status, :pending)
+
+      assert {:error, {:invalid_delta, {:malformed, ^bad}}} =
+               Store.commit(store, :door, 0, snap(1), %{enqueue: [bad]})
+
+      assert :not_found == Store.load(store, :door)
+    end
+
+    test "CAS update works when the machine id is :_ or :\"$1\"" do
+      Enum.each([:_, :"$1"], fn id ->
+        store = ETS.new()
+        first = snap(0)
+        second = snap(1, state: :unlocked)
+
+        assert {:ok, 1} == Store.commit(store, id, 0, first, %{})
+        assert {:ok, 2} == Store.commit(store, id, 1, second, %{})
+        assert {:error, :conflict} == Store.commit(store, id, 1, first, %{})
+        assert {:ok, 2, ^second, []} = Store.load(store, id)
+      end)
+    end
+  end
+
+  describe "apply_delta/2" do
+    test "enqueue then complete of the same id in one delta leaves nothing live" do
+      pending = intent(1, {:send, :x, :y})
+
+      assert {:ok, []} ==
+               Store.apply_delta([], %{enqueue: [pending], complete: [pending.id]})
+    end
+
+    test "duplicate id inside one enqueue list fails" do
+      a = intent(1, {:send, :x, :y}, id: :same)
+      b = intent(1, {:send, :z, :y}, id: :same)
+      assert {:error, {:duplicate, :same}} == Store.apply_delta([], %{enqueue: [a, b]})
     end
   end
 end

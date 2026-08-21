@@ -5,9 +5,14 @@ defmodule Crank.Recovery.Store.ETS do
   One row per `machine_id`: `{id, version, snapshot, pending_intents}`.
   The table is `:public` with write concurrency so many processes can CAS
   the same id. Creation is `:ets.insert_new/2`. Updates are
-  `:ets.select_replace/2` on the expected version.
+  `:ets.select_replace/2` with the key bound as `:"$1"` and an `=:=`
+  guard, so ids that are match-spec atoms (`:_`, `:"$1"`) compare as data.
+  Deltas go through `Crank.Recovery.Store.apply_delta/2` before the CAS;
+  an invalid delta does not write.
   """
   @behaviour Crank.Recovery.Store
+
+  alias Crank.Recovery.Store
 
   defstruct [:table]
 
@@ -46,12 +51,18 @@ defmodule Crank.Recovery.Store.ETS do
 
   @impl true
   def commit(%__MODULE__{table: table}, id, 0, snapshot, delta) do
-    row = {id, 1, snapshot, apply_delta([], delta)}
+    case Store.apply_delta([], delta) do
+      {:ok, pending} ->
+        row = {id, 1, snapshot, pending}
 
-    if :ets.insert_new(table, row) do
-      {:ok, 1}
-    else
-      {:error, :conflict}
+        if :ets.insert_new(table, row) do
+          {:ok, 1}
+        else
+          {:error, :conflict}
+        end
+
+      {:error, reason} ->
+        {:error, {:invalid_delta, reason}}
     end
   end
 
@@ -59,29 +70,35 @@ defmodule Crank.Recovery.Store.ETS do
       when is_integer(expected) and expected > 0 do
     case :ets.lookup(table, id) do
       [{^id, ^expected, _snap, pending}] ->
-        next = expected + 1
-        new_pending = apply_delta(pending, delta)
+        case Store.apply_delta(pending, delta) do
+          {:ok, new_pending} ->
+            cas_replace(table, id, expected, snapshot, new_pending)
 
-        replaced =
-          :ets.select_replace(table, [
-            {{id, expected, :_, :_}, [], [{:const, {id, next, snapshot, new_pending}}]}
-          ])
-
-        if replaced == 1, do: {:ok, next}, else: {:error, :conflict}
+          {:error, reason} ->
+            {:error, {:invalid_delta, reason}}
+        end
 
       _ ->
         {:error, :conflict}
     end
   end
 
-  defp apply_delta(pending, delta) do
-    enqueued = Map.get(delta, :enqueue, [])
-    completed = MapSet.new(Map.get(delta, :complete, []))
-    canceled = MapSet.new(Map.get(delta, :cancel, []))
-    drop = MapSet.union(completed, canceled)
+  # Bind the key as `:"$1"` and require `=:=` against `{const, id}` so keys
+  # that are match-spec atoms (`:_`, `:"$1"`) compare as data. Reuse `:"$1"`
+  # in the replacement tuple: `{const, whole_row}` is not a valid
+  # select_replace body.
+  defp cas_replace(table, id, expected, snapshot, new_pending) do
+    next = expected + 1
 
-    kept = Enum.reject(pending, fn %{id: intent_id} -> MapSet.member?(drop, intent_id) end)
-    added = Enum.reject(enqueued, fn %{id: intent_id} -> MapSet.member?(drop, intent_id) end)
-    kept ++ added
+    replaced =
+      :ets.select_replace(table, [
+        {
+          {:"$1", expected, :"$2", :"$3"},
+          [{:"=:=", :"$1", {:const, id}}],
+          [{{:"$1", {:const, next}, {:const, snapshot}, {:const, new_pending}}}]
+        }
+      ])
+
+    if replaced == 1, do: {:ok, next}, else: {:error, :conflict}
   end
 end
