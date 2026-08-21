@@ -71,6 +71,14 @@ defmodule Crank.JournalTest do
       assert {:ok, 12_345} == Journal.get_deadline(journal, id)
     end
 
+    test "delete_deadline/2 drops a stored deadline" do
+      journal = ETS.new()
+      id = Journal.effect_id(:vm, 2, {:after, 60_000, :timeout})
+      assert :ok == Journal.put_deadline(journal, id, 12_345)
+      assert :ok == Journal.delete_deadline(journal, id)
+      assert :error == Journal.get_deadline(journal, id)
+    end
+
     test "prune_through/3 drops visits strictly before the snapshot visit" do
       journal = ETS.new()
       old = Journal.effect_id(:vm, 0, {:send, :a, :b})

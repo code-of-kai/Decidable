@@ -86,23 +86,39 @@ defmodule Crank.Server.Effects do
   end
 
   @doc """
-  Drops named-timeout entries that `actions` cancel, then merges `new`.
-  Re-arming the same name replaces the previous pending row; gen_statem
-  replaces the timer by name the same way.
+  Drops named-timeout entries that `actions` cancel (and tombstones them
+  in the journal), then merges `new`. Re-arming the same name replaces
+  the previous pending row; gen_statem replaces the timer by name the
+  same way.
   """
-  @spec apply_pending(pending(), [term()], pending()) :: pending()
-  def apply_pending(old, actions, new) do
+  @spec apply_pending(pending(), [term()], pending(), Journal.t() | nil) :: pending()
+  def apply_pending(old, actions, new, journal \\ nil) do
     old
-    |> drop_cancels(actions)
+    |> drop_cancels(actions, journal)
     |> merge_named(new)
     |> Map.merge(new)
   end
 
-  defp drop_cancels(pending, actions) do
+  defp drop_cancels(pending, actions, journal) do
     Enum.reduce(actions, pending, fn
-      {{:timeout, name}, :cancel}, acc -> drop_named(acc, name)
+      {{:timeout, name}, :cancel}, acc -> cancel_named(acc, name, journal)
       _, acc -> acc
     end)
+  end
+
+  defp cancel_named(pending, name, journal) do
+    {dropped, kept} =
+      Enum.split_with(pending, fn
+        {_id, %{kind: {:named, ^name}}} -> true
+        _ -> false
+      end)
+
+    Enum.each(dropped, fn {id, _entry} ->
+      Journal.record_fired(journal, id)
+      Journal.delete_deadline(journal, id)
+    end)
+
+    Map.new(kept)
   end
 
   defp merge_named(old, new) do
@@ -116,15 +132,6 @@ defmodule Crank.Server.Effects do
     old
     |> Enum.reject(fn
       {_id, %{kind: {:named, name}}} -> MapSet.member?(names, name)
-      _ -> false
-    end)
-    |> Map.new()
-  end
-
-  defp drop_named(pending, name) do
-    pending
-    |> Enum.reject(fn
-      {_id, %{kind: {:named, ^name}}} -> true
       _ -> false
     end)
     |> Map.new()

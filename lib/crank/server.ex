@@ -845,7 +845,9 @@ defmodule Crank.Server.Adapter do
     }
 
     {actions, pending} = Effects.interpret(wants, ctx)
-    {actions, %{data | pending: Effects.apply_pending(data.pending, actions, pending)}}
+
+    {actions,
+     %{data | pending: Effects.apply_pending(data.pending, actions, pending, data.journal)}}
   end
 
   defp reading_of(module, state, memory) do

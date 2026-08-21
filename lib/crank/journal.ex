@@ -40,8 +40,9 @@ defmodule Crank.Journal do
   @callback put_deadline(t(), effect_id(), integer()) :: t() | :ok
   @callback get_deadline(t(), effect_id()) :: {:ok, integer()} | :error
   @callback prune_through(t(), machine_id(), non_neg_integer()) :: t() | :ok
+  @callback delete_deadline(t(), effect_id()) :: t() | :ok
 
-  @optional_callbacks prune_through: 3, put_deadline: 3, get_deadline: 2
+  @optional_callbacks prune_through: 3, put_deadline: 3, get_deadline: 2, delete_deadline: 2
 
   @doc """
   Deterministic digest of a want term. Uses `:erlang.term_to_binary/2` with
@@ -114,6 +115,18 @@ defmodule Crank.Journal do
     else
       :error
     end
+  end
+
+  @doc "Drops a persisted deadline. No-op when `journal` is `nil`."
+  @spec delete_deadline(t() | nil, effect_id()) :: :ok
+  def delete_deadline(nil, _id), do: :ok
+
+  def delete_deadline(%mod{} = journal, id) do
+    if function_exported?(mod, :delete_deadline, 2) do
+      _ = mod.delete_deadline(journal, id)
+    end
+
+    :ok
   end
 
   @doc """

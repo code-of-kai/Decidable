@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`{:cancel, name}` tombstones the named pending row** (journal `record_fired` + `delete_deadline`) so a manual `sync_clock` cannot deliver it.
 - **`Crank.Server.turn_with_engine/3`** replies `{reading, engine}` so `Crank.Server.Turns` halt-on-stop does not race a `:DOWN` window. `turn/3` is unchanged.
 - **`child_spec/1` lives on `Crank.Server`**, not on `use Crank`. Supervisor children are `{Crank.Server, Mod}`, `{Crank.Server, {Mod, args}}`, or `{Crank.Server, {Mod, args, opts}}`.
 - **Pending effects are keyed by effect id**, not gen_statem event shape. Distinct wants that share a payload no longer `Map.merge` into one row. Timeout and internal payloads wrap `{:crank_effect, id, event}` in the adapter and unwrap before `turn/3`.

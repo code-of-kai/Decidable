@@ -62,13 +62,20 @@ defmodule Crank.Server.EffectsTest do
       refute Map.has_key?(merged, first_id)
     end
 
-    test "cancel drops a named pending row" do
-      {_a1, p1} = Effects.interpret([{:after, :t, 1_000, :a}], ctx())
-      {actions, p2} = Effects.interpret([{:cancel, :t}], ctx(visit_seq: 2))
-      merged = Effects.apply_pending(p1, actions, p2)
+    test "cancel drops a named pending row, records fired, and deletes deadline" do
+      journal = ETS.new()
+      want = {:after, :t, 1_000, :a}
+      id = Journal.effect_id(:m, 1, want)
+      {_a1, p1} = Effects.interpret([want], ctx(journal: journal, visit_seq: 1))
+      assert {:ok, _} = Journal.get_deadline(journal, id)
+
+      {actions, p2} = Effects.interpret([{:cancel, :t}], ctx(journal: journal, visit_seq: 2))
+      merged = Effects.apply_pending(p1, actions, p2, journal)
 
       assert merged == %{}
       assert [{{:timeout, :t}, :cancel}] == actions
+      assert Journal.fired?(journal, id)
+      assert :error == Journal.get_deadline(journal, id)
     end
   end
 end

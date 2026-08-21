@@ -121,4 +121,41 @@ defmodule Crank.ServerDeadlinesTest do
     assert Crank.Server.reading(pid) == :expired
     Crank.Server.stop(pid)
   end
+
+  defmodule NamedTimed do
+    @moduledoc false
+    use Crank
+
+    @impl true
+    def start(_), do: {:ok, :idle, %{armed: false}}
+
+    @impl true
+    def turn(:arm, :idle, m), do: {:next, :waiting, %{m | armed: true}}
+    def turn(:disarm, :waiting, m), do: {:next, :waiting, %{m | armed: false}}
+    def turn(:fired, :waiting, m), do: {:next, :expired, m}
+
+    @impl true
+    def wants(:waiting, %{armed: true}), do: [{:after, :shot, 60_000, :fired}]
+    def wants(:waiting, %{armed: false}), do: [{:cancel, :shot}]
+    def wants(_, _), do: []
+  end
+
+  test "manual-clock cancel drops pending so sync_clock does not deliver", %{
+    clock: clock,
+    journal: journal
+  } do
+    {:ok, pid} =
+      Crank.Server.start_link(NamedTimed, [],
+        journal: journal,
+        id: :named,
+        clock: clock
+      )
+
+    Crank.Server.turn(pid, :arm)
+    Crank.Server.turn(pid, :disarm)
+    Manual.advance(clock, 60_000)
+    Crank.Server.sync_clock(pid)
+    assert Crank.Server.reading(pid) == :waiting
+    Crank.Server.stop(pid)
+  end
 end

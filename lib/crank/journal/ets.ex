@@ -60,6 +60,12 @@ defmodule Crank.Journal.ETS do
   end
 
   @impl true
+  def delete_deadline(%__MODULE__{table: table} = journal, id) do
+    true = :ets.delete(table, {:deadline, id})
+    journal
+  end
+
+  @impl true
   def prune_through(%__MODULE__{table: table} = journal, machine_id, visit_seq)
       when is_integer(visit_seq) and visit_seq >= 0 do
     keys =
