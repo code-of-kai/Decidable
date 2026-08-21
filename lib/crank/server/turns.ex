@@ -363,13 +363,9 @@ defmodule Crank.Server.Turns do
           {:error, name, reason, Map.put(results, name, reading)}
 
         {reading, :running} ->
-          case check_for_down(ref) do
-            nil ->
-              do_apply(rest, Map.put(results, name, reading), monitors, call_key, timeout)
-
-            reason ->
-              {:error, name, reason, Map.put(results, name, reading)}
-          end
+          # Domain stop is in the reply. Crashes without a reply hit `catch`.
+          # Do not wait 25ms per live step for :DOWN.
+          do_apply(rest, Map.put(results, name, reading), monitors, call_key, timeout)
       end
     catch
       :exit, exit_reason ->
@@ -475,7 +471,7 @@ defmodule Crank.Server.Turns do
   # registered-name targets the underlying pid can change between
   # steps (e.g. supervisor restart) — the cached ref points at the
   # dead prior incarnation, leaks a stale `:DOWN` into the mailbox,
-  # and the next step's `check_for_down/1` falsely attributes that
+  # and the next step's mailbox drain falsely attributes that
   # stop to the wrong (succeeding) turn.
   #
   # `Process.demonitor(old_ref)` is called WITHOUT `[:flush]`. The
@@ -502,43 +498,6 @@ defmodule Crank.Server.Turns do
         Process.demonitor(old_ref)
         ref = Process.monitor(server)
         {ref, Map.put(monitors, server, ref)}
-    end
-  end
-
-  # Wait briefly for a :DOWN on this specific ref. Erlang's
-  # monitor-ordering guarantee says :DOWN arrives after the last
-  # message from the monitored process, so if the server stopped
-  # during this turn (reply-then-stop), the :DOWN is in-transit
-  # immediately after our call returned.
-  #
-  # `:erlang.yield/0` gives up scheduler time so the dying server's
-  # termination can complete before we check. The single bounded
-  # `receive` then either picks up the :DOWN or returns nil.
-  #
-  # **Why a single short wait, not a longer poll loop.** A previous
-  # iteration tried a 100ms deadline polled in 20ms slices to absorb
-  # extreme scheduler latency. Codex flagged that as a per-step
-  # latency tax: the alive-path NEVER matches `:DOWN`, so every
-  # successful turn paid the full budget — ~100ms per step in the
-  # happy path, O(steps) latency on multi-step pipelines. The fix
-  # is the v2.1 reply-contract change tracked in ROADMAP; for v2.0.x
-  # we keep the wait short (single 25ms window, slightly above the
-  # original 10ms for margin). The residual race under extreme load
-  # is the price of keeping process-mode turns fast.
-  #
-  # Returns the exit reason if :DOWN arrived, or nil if the server is
-  # alive. Messages for other refs are left in the mailbox untouched.
-  # Domain `{:stop, reason, memory}` is detected via `turn_with_engine/3`.
-  # This window is the fallback for crashes that still replied.
-  @down_wait_ms 25
-
-  defp check_for_down(ref) do
-    :erlang.yield()
-
-    receive do
-      {:DOWN, ^ref, _, _, reason} -> reason
-    after
-      @down_wait_ms -> nil
     end
   end
 end
