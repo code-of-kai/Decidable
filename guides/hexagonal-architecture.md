@@ -2,7 +2,7 @@
 
 ## An observer in 20 lines
 
-This module **listens**. It is not a fail-closed persistence port. Installed `:telemetry` will catch a raised `Repo.insert!`, detach this handler, and let the machine continue. Use it for best-effort writes; put restorable snapshots on an explicit caller/`Crank.Server` persist step.
+This module **listens**. It is not a fail-closed persistence port. Installed `:telemetry` will catch a raised `Repo.insert!`, detach this handler, and let the machine continue. Use it for best-effort writes. An explicit caller `save(snapshot)` after `turn/2` can restore state; that is still not the later atomic state-plus-intent recovery commit.
 
 ```elixir
 defmodule MyApp.VendingPersistence do
@@ -15,12 +15,12 @@ defmodule MyApp.VendingPersistence do
     )
   end
 
-  def handle(_event, _measurements, %{module: MyApp.VendingMachine, to: state, memory: memory} = meta, _config) do
+  def handle(_event, _measurements, %{module: MyApp.VendingMachine, to: state, memory: memory, visit_seq: visit_seq}, _config) do
     snapshot = %{
       module: MyApp.VendingMachine,
       state: state,
       memory: memory,
-      visit_seq: Map.get(meta, :visit_seq, 0)
+      visit_seq: visit_seq
     }
 
     MyApp.Repo.insert!(
@@ -80,7 +80,7 @@ Crank enforces this boundary automatically. `turn/3` returns data — it cannot 
                     └─────────────────────────────┘
 ```
 
-The inbound ports are `turn/3` (advance) and `reading/2` (observe). Telemetry is an outbound **observation** port: every process-shell transition emits `[:crank, :transition]`, and adapters may listen. It is not a durability port. A restorable snapshot belongs in an explicit persist step owned by the caller or `Crank.Server`, not in a handler that `:telemetry` will swallow.
+The inbound ports are `turn/3` (advance) and `reading/2` (observe). Telemetry is an outbound **observation** port: every process-shell transition emits `[:crank, :transition]`, and adapters may listen. It is not a durability port. A caller-side snapshot save can restore state; it is not the later atomic state-plus-intent recovery commit.
 
 The domain model doesn't know who's listening or what they do. It just declares what happened.
 
@@ -110,15 +110,15 @@ Two other telemetry events complete the picture:
 
 ## When persistence fails
 
-Installed `:telemetry` does **not** fail closed. If a handler raises, exits, or throws, telemetry catches it, detaches that handler, emits `[:telemetry, :handler, :failure]`, logs, runs remaining handlers, and returns `:ok` (`telemetry.erl` `execute/3`). The machine transition is already locally applied. The failed handler is gone for every later transition.
+Installed `:telemetry` does **not** fail closed. If a handler raises, exits, or throws, telemetry catches it, detaches that handler, emits `[:telemetry, :handler, :failure]`, logs, runs remaining handlers, and returns `:ok` (`telemetry.erl` `execute/3`). The failed handler is gone for every later transition.
 
-So this is **not** true:
+Exact ordering on current `Crank.Server`: local adapter data for the new state has been constructed; then `[:crank, :transition]` runs; then `reading/2`; then `wants/2` / effect planning; then the callback returns `{:next_state, ...}` to `gen_statem`. So:
 
-- `Repo.insert!` in a `[:crank, :transition]` handler does not abort the transition.
-- A raised insert does not crash `Crank.Server`.
-- Telemetry cannot be the atomic coordinator for snapshot plus outbox plus audit.
+- Handler failure is swallowed and detached, so the machine may still continue through reading, wants, and the gen_statem commit.
+- Conversely, a handler that successfully persists can be followed by a `reading/2` or `wants/2` failure, leaving durable state ahead of the process commit.
+- Telemetry is not "after the transition committed" and not "before any local change." That ambiguity is why it cannot be a durability port.
 
-Use telemetry for observation (metrics, logs, notifications that may drop). Persist a restorable snapshot (including `visit_seq`) in an explicit port whose failure you control: the caller after `turn/2`, or a `Crank.Server` persist hook that runs as part of the process callback *before* you treat the visit as committed. A `save(snapshot)`-only observer still leaves a crash window between state and effects; that cutover is later work.
+Use telemetry for observation (metrics, logs, notifications that may drop). A caller-side `save(snapshot)` after a successful `turn/2` can restore module/state/memory/`visit_seq`. It is not the later atomic snapshot-plus-effect-intent commit.
 
 Handler order is unspecified. Do not chain "persist then dispatch" as two handlers and expect a sequence.
 
