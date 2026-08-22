@@ -16,13 +16,22 @@ defmodule Crank.Server.Durable.RuntimeTest do
     }
   end
 
+  defp amo(visit, want) do
+    %{
+      id: Journal.effect_id(:door, visit, want),
+      want: want,
+      due_at: nil,
+      delivery: :at_most_once
+    }
+  end
+
   describe "cause/3" do
     test "call, cast, and info wrappers are domain data" do
       live = intent(0, {:after, 10, :t})
       wrapper = {:crank_effect, live.id, :t}
-      assert :none = Runtime.cause(:cast, wrapper, [live])
-      assert :none = Runtime.cause({:call, :from}, wrapper, [live])
-      assert :none = Runtime.cause(:info, wrapper, [live])
+      assert :domain = Runtime.cause(:cast, wrapper, [live])
+      assert :domain = Runtime.cause({:call, :from}, wrapper, [live])
+      assert :domain = Runtime.cause(:info, wrapper, [live])
     end
 
     test "state_timeout matches anonymous after by ===" do
@@ -48,7 +57,7 @@ defmodule Crank.Server.Durable.RuntimeTest do
     test "stale id is ignored; present mismatch fails" do
       live = intent(0, {:after, 10, :t})
       stale = Journal.effect_id(:door, 9, {:after, 10, :gone})
-      assert :none = Runtime.cause(:state_timeout, {:crank_effect, stale, :gone}, [live])
+      assert :stale = Runtime.cause(:state_timeout, {:crank_effect, stale, :gone}, [live])
 
       assert_raise ArgumentError, fn ->
         Runtime.cause(:state_timeout, {:crank_effect, live.id, :other}, [live])
@@ -61,9 +70,56 @@ defmodule Crank.Server.Durable.RuntimeTest do
       assert {:delivered, nxt.id, :go} ==
                Runtime.cause(:internal, {:crank_effect, nxt.id, :go}, [nxt])
     end
+
+    test "internal envelope matches an expired timer" do
+      expired = intent(0, {:after, 10, :due}, due_at: 500)
+
+      assert {:delivered, expired.id, :due} ==
+               Runtime.cause(:internal, {:crank_effect, expired.id, :due}, [expired])
+    end
+
+    test "internal envelope matches a named expired timer" do
+      named = intent(0, {:after, :beat, 10, :tick}, due_at: 500)
+
+      assert {:delivered, named.id, :tick} ==
+               Runtime.cause(:internal, {:crank_effect, named.id, :tick}, [named])
+    end
+
+    test "internal send is rejected" do
+      send_i = amo(0, {:send, :mailbox, :a})
+
+      assert_raise ArgumentError, fn ->
+        Runtime.cause(:internal, {:crank_effect, send_i.id, :a}, [send_i])
+      end
+    end
+
+    test "internal telemetry is rejected" do
+      telem =
+        amo(0, {:telemetry, [:crank, :test], %{}, %{}})
+
+      assert_raise ArgumentError, fn ->
+        Runtime.cause(:internal, {:crank_effect, telem.id, :x}, [telem])
+      end
+    end
+
+    test "malformed actual wrappers raise" do
+      live = intent(0, {:after, 10, :t})
+
+      assert_raise ArgumentError, fn ->
+        Runtime.cause(:state_timeout, :t, [live])
+      end
+
+      assert_raise ArgumentError, fn ->
+        Runtime.cause({:timeout, :beat}, :t, [live])
+      end
+
+      assert_raise ArgumentError, fn ->
+        Runtime.cause(:internal, :go, [live])
+      end
+    end
   end
 
-  describe "compile_arms/2" do
+  describe "compile_arms/4" do
     test "carried id is not rearmed; removed slots cancel" do
       first = intent(0, {:after, 10, :a}, due_at: 5_000)
       named = intent(0, {:after, :beat, 10, :b}, due_at: 6_000)
@@ -72,7 +128,8 @@ defmodule Crank.Server.Durable.RuntimeTest do
       {actions, armed} =
         Runtime.compile_arms(
           [{:arm_timer, first, 4_000}, {:arm_timer, named, 5_000}],
-          Runtime.new_armed()
+          Runtime.new_armed(),
+          [first, named]
         )
 
       assert {:state_timeout, 4_000, {:crank_effect, first.id, :a}} in actions
@@ -81,17 +138,131 @@ defmodule Crank.Server.Durable.RuntimeTest do
       assert armed.named[:beat] === named.id
 
       {carried, armed2} =
-        Runtime.compile_arms([{:arm_timer, first, 3_000}, {:arm_timer, named, 4_000}], armed)
+        Runtime.compile_arms(
+          [{:arm_timer, first, 3_000}, {:arm_timer, named, 4_000}],
+          armed,
+          [first, named]
+        )
 
       assert carried == []
       assert armed2 == armed
 
-      {replaced, armed3} = Runtime.compile_arms([{:arm_timer, later, 1_000}], armed2)
+      {replaced, armed3} = Runtime.compile_arms([{:arm_timer, later, 1_000}], armed2, [later])
       assert {:state_timeout, :cancel} in replaced
       assert {{:timeout, :beat}, :cancel} in replaced
       assert {:state_timeout, 1_000, {:crank_effect, later.id, :c}} in replaced
       assert armed3.anonymous === later.id
       assert armed3.named == %{}
+    end
+
+    test "due-first retains a carried future timer" do
+      expired = intent(0, {:after, 10, :due}, due_at: 500)
+      future = intent(0, {:after, :beat, 10, :later}, due_at: 5_000)
+
+      {_armed_actions, armed} =
+        Runtime.compile_arms(
+          [{:arm_timer, expired, 1}, {:arm_timer, future, 4_000}],
+          Runtime.new_armed(),
+          [expired, future]
+        )
+
+      {actions, armed2} =
+        Runtime.compile_arms([{:deliver_expired, expired}], armed, [expired, future])
+
+      assert {:next_event, :internal, {:crank_effect, expired.id, :due}} in actions
+      assert {:state_timeout, :cancel} in actions
+      refute Enum.any?(actions, &match?({{:timeout, :beat}, :cancel}, &1))
+
+      refute Enum.any?(
+               actions,
+               &match?({{:timeout, :beat}, remaining, _} when remaining != :cancel, &1)
+             )
+
+      assert armed2.named[:beat] === future.id
+      assert armed2.anonymous == nil
+    end
+
+    test "due-first cancels a removed or replaced timer" do
+      expired = intent(0, {:after, 10, :due}, due_at: 500)
+      old = intent(0, {:after, :beat, 10, :old}, due_at: 5_000)
+      replaced = intent(1, {:after, :beat, 10, :new}, due_at: 6_000)
+
+      {_armed_actions, armed} =
+        Runtime.compile_arms(
+          [{:arm_timer, expired, 1}, {:arm_timer, old, 4_000}],
+          Runtime.new_armed(),
+          [expired, old]
+        )
+
+      {actions, armed2} =
+        Runtime.compile_arms([{:deliver_expired, expired}], armed, [expired, replaced])
+
+      assert {:state_timeout, :cancel} in actions
+      assert {{:timeout, :beat}, :cancel} in actions
+
+      refute Enum.any?(
+               actions,
+               &match?({{:timeout, :beat}, remaining, _} when remaining != :cancel, &1)
+             )
+
+      assert armed2.named == %{}
+      assert armed2.anonymous == nil
+    end
+
+    test "manual clock suppresses OTP arms and still emits next_event" do
+      expired = intent(0, {:after, 10, :due}, due_at: 500)
+      future = intent(0, {:after, :beat, 10, :later}, due_at: 5_000)
+
+      {native, armed} =
+        Runtime.compile_arms(
+          [{:arm_timer, future, 4_000}],
+          Runtime.new_armed(),
+          [future]
+        )
+
+      assert {{:timeout, :beat}, 4_000, {:crank_effect, future.id, :later}} in native
+
+      {manual_arms, manual_armed} =
+        Runtime.compile_arms(
+          [{:arm_timer, expired, 1}, {:arm_timer, future, 4_000}],
+          Runtime.new_armed(),
+          [expired, future],
+          clock: :manual
+        )
+
+      assert manual_arms == []
+      assert manual_armed == Runtime.new_armed()
+
+      {manual_due, armed2} =
+        Runtime.compile_arms(
+          [{:deliver_expired, expired}, {:arm_timer, future, 4_000}],
+          armed,
+          [expired, future],
+          clock: {Crank.Clock.Manual, :clock}
+        )
+
+      assert {:next_event, :internal, {:crank_effect, expired.id, :due}} in manual_due
+
+      refute Enum.any?(
+               manual_due,
+               &match?({:state_timeout, remaining, _} when remaining != :cancel, &1)
+             )
+
+      refute Enum.any?(
+               manual_due,
+               &match?({{:timeout, :beat}, remaining, _} when remaining != :cancel, &1)
+             )
+
+      assert armed2.named[:beat] === future.id
+    end
+
+    test "queue_next compiles to an internal next_event" do
+      nxt = intent(0, {:next, :go})
+
+      {actions, armed} = Runtime.compile_arms([{:queue_next, nxt}], Runtime.new_armed(), [nxt])
+
+      assert actions == [{:next_event, :internal, {:crank_effect, nxt.id, :go}}]
+      assert armed == Runtime.new_armed()
     end
   end
 end
