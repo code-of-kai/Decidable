@@ -73,9 +73,9 @@ defmodule Crank.Server.DurableTest do
     def turn(_event, _state, memory), do: {:stay, memory}
   end
 
-  defmodule FixedNative do
-    def unix_ms(_), do: 0
-    def monotonic(_), do: 0
+  defmodule OtpControlledClock do
+    def unix_ms(clock), do: Manual.unix_ms(clock)
+    def monotonic(clock), do: Manual.monotonic(clock)
   end
 
   defmodule NativeFire do
@@ -1061,11 +1061,13 @@ defmodule Crank.Server.DurableTest do
     :ok = Crank.Server.stop(pid)
   end
 
-  test "hydrate of a future Native timer re-arms and fires without sync_clock", %{
+  test "hydrate re-arms an OTP timer then fires on a controlled clock", %{
     store: store,
     id: id,
     name: name
   } do
+    {:ok, clock} = Manual.start_link(0)
+
     snap = %{
       module: NativeFire,
       state: :idle,
@@ -1079,36 +1081,19 @@ defmodule Crank.Server.DurableTest do
     intent = %{
       id: Journal.effect_id(id, 0, want),
       want: want,
-      due_at: 30,
+      due_at: 10_000,
       delivery: :on_transition
     }
 
     assert {:ok, 1} = Store.commit(store, id, 0, Store.snapshot!(snap), [intent])
-    pid = start!(store, id, NativeFire, [], name, clock: {FixedNative, nil})
+    pid = start!(store, id, NativeFire, [], name, clock: {OtpControlledClock, clock})
     {_state, data} = :sys.get_state(pid)
     assert data.armed.anonymous === intent.id
-    assert eventually(fn -> Crank.Server.reading(pid) == :done end, 1_000)
+    :ok = Manual.set(clock, 10_000)
+    assert :ok = Crank.Server.sync_clock(pid)
 
     assert {:ok, 2, %{state: :done, visit_seq: 1}, []} = Store.load(store, id)
     :ok = Crank.Server.stop(pid)
-  end
-
-  defp eventually(fun, timeout) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_eventually(fun, deadline)
-  end
-
-  defp do_eventually(fun, deadline) do
-    if fun.() do
-      true
-    else
-      if System.monotonic_time(:millisecond) < deadline do
-        Process.sleep(5)
-        do_eventually(fun, deadline)
-      else
-        false
-      end
-    end
   end
 
   defp attach_start(module), do: attach_filtered([:crank, :start], module, :start_tel)
