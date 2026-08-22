@@ -145,21 +145,23 @@ defmodule Crank.Server.Durable.Adapter do
     if stored !== module do
       {:stop, {:crank_durable_module_mismatch, id, stored, module}}
     else
-      with {:ok, machine} <- hydrate_machine(id, snapshot) do
-        emit(:resume, %{module: machine.module, state: machine.state, memory: machine.memory})
+      case hydrate_machine(id, snapshot) do
+        {:ok, machine} ->
+          emit(:resume, %{module: machine.module, state: machine.state, memory: machine.memory})
 
-        data = %__MODULE__{
-          store: store,
-          clock: clock,
-          delivery: delivery,
-          base: base,
-          machine: machine,
-          armed: Runtime.new_armed()
-        }
+          data = %__MODULE__{
+            store: store,
+            clock: clock,
+            delivery: delivery,
+            base: base,
+            machine: machine,
+            armed: Runtime.new_armed()
+          }
 
-        finish_init(data)
-      else
-        {:error, reason} -> {:stop, reason}
+          finish_init(data)
+
+        {:error, reason} ->
+          {:stop, reason}
       end
     end
   end
@@ -217,16 +219,18 @@ defmodule Crank.Server.Durable.Adapter do
   end
 
   defp after_cas(data, from, reading, reply) do
-    with {:ok, data} <- drain(data) do
-      case engine(data) do
-        {:off, _} ->
-          stop_off(data, from, reading, reply)
+    case drain(data) do
+      {:ok, data} ->
+        case engine(data) do
+          {:off, _} ->
+            stop_off(data, from, reading, reply)
 
-        :running ->
-          keep_running(data, from, reading, reply)
-      end
-    else
-      {:error, reason} -> {:stop, unwrap_stop(reason), data}
+          :running ->
+            keep_running(data, from, reading, reply)
+        end
+
+      {:error, reason} ->
+        {:stop, unwrap_stop(reason), data}
     end
   end
 
@@ -251,16 +255,18 @@ defmodule Crank.Server.Durable.Adapter do
   end
 
   defp sync_loop(data, from, fixed_now) do
-    with {:ok, data} <- drain(data) do
-      case engine(data) do
-        {:off, _} ->
-          {:stop_and_reply, :normal, [{:reply, from, :ok}], data}
+    case drain(data) do
+      {:ok, data} ->
+        case engine(data) do
+          {:off, _} ->
+            {:stop_and_reply, :normal, [{:reply, from, :ok}], data}
 
-        :running ->
-          sync_running(data, from, fixed_now)
-      end
-    else
-      {:error, reason} -> {:stop, unwrap_stop(reason), data}
+          :running ->
+            sync_running(data, from, fixed_now)
+        end
+
+      {:error, reason} ->
+        {:stop, unwrap_stop(reason), data}
     end
   end
 
@@ -349,17 +355,15 @@ defmodule Crank.Server.Durable.Adapter do
   end
 
   defp guarded_turn(id, machine, event) do
-    try do
-      {:ok, Crank.turn(machine, event)}
-    rescue
-      e ->
-        emit_exception(machine, event, :error, e, __STACKTRACE__)
-        {:error, {:crank_durable_callback_failure, id, :turn, :error, e}}
-    catch
-      kind, reason when kind in [:exit, :throw] ->
-        emit_exception(machine, event, kind, reason, __STACKTRACE__)
-        {:error, {:crank_durable_callback_failure, id, :turn, kind, reason}}
-    end
+    {:ok, Crank.turn(machine, event)}
+  rescue
+    e ->
+      emit_exception(machine, event, :error, e, __STACKTRACE__)
+      {:error, {:crank_durable_callback_failure, id, :turn, :error, e}}
+  catch
+    kind, reason when kind in [:exit, :throw] ->
+      emit_exception(machine, event, kind, reason, __STACKTRACE__)
+      {:error, {:crank_durable_callback_failure, id, :turn, kind, reason}}
   end
 
   defp sample_clock(id, clock) do
@@ -376,15 +380,13 @@ defmodule Crank.Server.Durable.Adapter do
   end
 
   defp guarded(id, phase, fun) do
-    try do
-      {:ok, fun.()}
-    rescue
-      e ->
-        {:error, {:crank_durable_callback_failure, id, phase, :error, e}}
-    catch
-      kind, reason when kind in [:exit, :throw] ->
-        {:error, {:crank_durable_callback_failure, id, phase, kind, reason}}
-    end
+    {:ok, fun.()}
+  rescue
+    e ->
+      {:error, {:crank_durable_callback_failure, id, phase, :error, e}}
+  catch
+    kind, reason when kind in [:exit, :throw] ->
+      {:error, {:crank_durable_callback_failure, id, phase, kind, reason}}
   end
 
   defp drain(%{store: store, base: base} = data) do

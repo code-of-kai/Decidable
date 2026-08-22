@@ -1,6 +1,7 @@
 defmodule Crank.Server.DurableTest do
   use ExUnit.Case, async: true
 
+  alias Crank.Clock.Manual
   alias Crank.Journal
   alias Crank.Recovery.Store
   alias Crank.Recovery.Store.ETS
@@ -665,12 +666,12 @@ defmodule Crank.Server.DurableTest do
     id: id,
     name: name
   } do
-    {:ok, clock} = Crank.Clock.Manual.start_link(0)
+    {:ok, clock} = Manual.start_link(0)
     pid = start!(store, id, Ticker, [], name, clock: clock)
     assert 0 = Crank.Server.reading(pid)
     assert :ok = Crank.Server.sync_clock(pid)
     assert 0 = Crank.Server.reading(pid)
-    :ok = Crank.Clock.Manual.set(clock, 10)
+    :ok = Manual.set(clock, 10)
     assert :ok = Crank.Server.sync_clock(pid)
     assert 1 = Crank.Server.reading(pid)
     assert {:ok, _v, %{state: :done, memory: %{n: 1}}, []} = Store.load(store, id)
