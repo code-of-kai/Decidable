@@ -7,7 +7,7 @@ defmodule Mix.Tasks.Crank.Check do
   Canonical CI gate. Wraps the underlying tools that comprise the
   Crank purity-enforcement discipline:
 
-    1. **Setup verification** — `:crank` is in `:compilers`, OTP >= 26.
+    1. **Setup verification** — `:crank` is in `:compilers`, OTP >= 27.
        Failures surface as `CRANK_SETUP_001` / `CRANK_SETUP_002`.
     2. **`mix compile --warnings-as-errors`** — runs Boundary's topology
        check (via the `:crank` Mix compiler) and the `@before_compile`
