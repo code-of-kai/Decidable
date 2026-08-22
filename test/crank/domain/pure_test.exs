@@ -92,23 +92,26 @@ defmodule Crank.Domain.PureTest do
     end
 
     test "sets the @__crank_domain_pure__ marker attribute" do
-      probe = marker_probe()
+      probe = Crank.Domain.PureTest.MarkerProbe
 
-      Code.eval_string("""
-      defmodule #{inspect(probe)} do
-        use Crank.Domain.Pure
+      {result, _} =
+        Code.eval_string("""
+        defmodule #{inspect(probe)} do
+          use Crank.Domain.Pure
 
-        def add(a, b), do: a + b
+          def add(a, b), do: a + b
 
-        @marker_probe Module.get_attribute(__MODULE__, :__crank_domain_pure__)
-        def marker, do: @marker_probe
-      end
-      """)
+          @marker_probe Module.get_attribute(__MODULE__, :__crank_domain_pure__)
+          def marker, do: @marker_probe
+        end
 
-      assert probe.marker() == true
+        #{inspect(probe)}.marker()
+        """)
+
+      assert result == true
     after
-      :code.purge(marker_probe())
-      :code.delete(marker_probe())
+      :code.purge(Crank.Domain.PureTest.MarkerProbe)
+      :code.delete(Crank.Domain.PureTest.MarkerProbe)
     end
 
     test "build_boundary_opts/1 builds the expected options (Crank auto-added to deps)" do
@@ -202,8 +205,6 @@ defmodule Crank.Domain.PureTest do
       :code.delete(Crank.Domain.PureTest.AttemptedTamper)
     end
   end
-
-  defp marker_probe, do: Module.concat(__MODULE__, MarkerProbe)
 
   defp boundary_attribute(module) do
     case Keyword.get(module.__info__(:attributes), Boundary) do
