@@ -44,7 +44,9 @@ defmodule Crank.PurityTrace.Session do
     end)
   end
 
-  @spec trace_sequence(term(), [term()], (term(), term() -> term()), keyword()) ::
+  @type sequence_step :: (term(), term() -> {:cont, term()} | {:halt, term()})
+
+  @spec trace_sequence(term(), [term()], sequence_step(), keyword()) ::
           {:ok, term(), [term()]}
           | {:halt, term(), [term()], [PurityTrace.trace_event()], term()}
           | {:impurity, [Crank.Errors.Violation.t()], [term()], [PurityTrace.trace_event()],

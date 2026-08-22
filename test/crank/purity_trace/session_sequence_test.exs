@@ -583,6 +583,17 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       :erlang.trace(coordinator, false, [:receive])
     end
 
+    # Flush the trace buffer into the collector before :done. Sending
+    # :done from this process without the barrier can beat in-flight
+    # :receive traces and undercount Coordinator.exec.
+    delivered = :erlang.trace_delivered(coordinator)
+
+    receive do
+      {:trace_delivered, ^coordinator, ^delivered} -> :ok
+    after
+      1_000 -> flunk(":erlang.trace_delivered/1 did not confirm within 1000ms")
+    end
+
     send(collector, {:done, self()})
 
     receive do
