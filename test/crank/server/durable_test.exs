@@ -153,6 +153,35 @@ defmodule Crank.Server.DurableTest do
     def commit(_store, _id, _expected, _snapshot, _pending), do: {:error, :disk}
   end
 
+  defmodule LoadGate do
+    defstruct [:inner, :parent, :loads]
+
+    def load(%{inner: inner, parent: parent, loads: loads}, id) do
+      n = Agent.get_and_update(loads, fn n -> {n, n + 1} end)
+      send(parent, {:load, n})
+
+      if n > 0 do
+        {:error, :reload_forbidden}
+      else
+        Store.ETS.load(inner, id)
+      end
+    end
+
+    def commit(%{inner: inner}, id, expected, snapshot, pending) do
+      Store.ETS.commit(inner, id, expected, snapshot, pending)
+    end
+  end
+
+  defmodule BoomTurn do
+    use Crank
+
+    @impl true
+    def start(_), do: {:ok, :idle, %{}}
+
+    @impl true
+    def turn(:boom, :idle, _memory), do: raise("turn boom")
+  end
+
   defmodule OrderStore do
     defstruct [:inner, :parent]
 
@@ -536,6 +565,72 @@ defmodule Crank.Server.DurableTest do
     assert 1 = Crank.Server.reading(pid)
     assert {:ok, _v, %{state: :done, memory: %{n: 1}}, []} = Store.load(store, id)
     :ok = Crank.Server.stop(pid)
+  end
+
+  test "turn never reloads: load after init is forbidden and still CASes", %{
+    id: id,
+    name: name
+  } do
+    inner = ETS.new()
+    {:ok, loads} = Agent.start_link(fn -> 0 end)
+    store = %LoadGate{inner: inner, parent: self(), loads: loads}
+    pid = start!(store, id, Door, [], name)
+    assert_receive {:load, 0}
+    assert :unlocked = Crank.Server.turn(pid, :unlock)
+    refute_received {:load, _}
+    assert {:ok, 2, %{state: :unlocked, visit_seq: 1}, []} = Store.load(inner, id)
+    :ok = Crank.Server.stop(pid)
+  end
+
+  test "empty pending off recovery is :ignore with no machine or Clock", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    parent = self()
+
+    snap = %{
+      module: OffProbe,
+      state: :idle,
+      memory: %{},
+      visit_seq: 0,
+      engine: {:off, :quiet}
+    }
+
+    assert {:ok, 1} = Store.commit(store, id, 0, Store.snapshot!(snap), [])
+    {h1, h2} = attach_lifecycle(OffProbe)
+
+    assert :ignore =
+             Durable.start_link(store, id, OffProbe, parent, name: name, clock: {BoomClock, nil})
+
+    refute_received :machine_start
+    refute_received :machine_wants
+    refute_received {:start_tel, _}
+    refute_received {:resume_tel, _}
+    assert {:ok, 1, %{engine: {:off, :quiet}}, []} = Store.load(store, id)
+    :telemetry.detach(h1)
+    :telemetry.detach(h2)
+  end
+
+  test "turn callback failure is abnormal, emits exception, and does not CAS", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    handler = attach_filtered([:crank, :exception], BoomTurn, :exc_tel)
+    pid = start!(store, id, BoomTurn, [], name)
+    ref = Process.monitor(pid)
+
+    catch_exit do
+      Crank.Server.turn(pid, :boom)
+    end
+
+    assert_receive {:DOWN, ^ref, :process, ^pid,
+                    {:crank_durable_callback_failure, ^id, :turn, :error, %RuntimeError{}}}
+
+    assert_received {:exc_tel, %{module: BoomTurn, event: :boom, kind: :error}}
+    assert {:ok, 1, %{state: :idle, engine: :running}, []} = Store.load(store, id)
+    :telemetry.detach(handler)
   end
 
   defp attach_start(module), do: attach_filtered([:crank, :start], module, :start_tel)
