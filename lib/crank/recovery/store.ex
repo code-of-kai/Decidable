@@ -106,21 +106,18 @@ defmodule Crank.Recovery.Store do
           {:malformed, term()}
           | {:duplicate, term()}
           | {:duplicate_timer, term()}
-          | {:runtime_handle, [term()], term()}
-          | {:improper_list, [term()], term()}
 
   @typedoc """
   Why `validate/3` rejected a row. Used as the `{:error, reason}` of both
-  `commit/5` and `load/2`.
+  `commit/5` and `load/2`. Snapshot shape/module/visit/engine failures are
+  `{:invalid_snapshot, snapshot}`. Runtime handles and improper lists from
+  `Crank.Persistence.Term` are top-level.
   """
   @type row_error ::
           {:invalid_pending, pending_error()}
           | {:invalid_snapshot, term()}
           | {:invalid_id, term()}
           | {:invalid_version, term()}
-          | {:invalid_module, term()}
-          | {:invalid_visit, term()}
-          | {:invalid_engine, term()}
           | {:runtime_handle, [term()], term()}
           | {:improper_list, [term()], term()}
 
