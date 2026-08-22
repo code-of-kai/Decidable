@@ -6,6 +6,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
   alias Crank.PurityTrace.Coordinator
   alias Crank.PurityTrace.Session
   alias Crank.PurityTrace.SessionSequenceTest.LifecycleObserver
+  alias Crank.PurityTrace.CoordinatorLedgerTest.DestroyObserver
 
   @rand_only [:rand]
   @datetime_only [{DateTime, :utc_now, :_}]
@@ -439,22 +440,41 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       assert_stack_origin(raised, :compute_deadline)
       assert counts.creates == 1
       assert counts.destroys == 1
-      [worker] = spawned
+      %{owners: owners, workers: workers} = spawned
+      [owner] = owners
+      [worker] = workers
+      assert Process.alive?(owner) == false
       assert Process.alive?(worker) == false
-      # Without demonitor, the collect-monitor DOWN and the cleanup DOWN
-      # can arrive in either order. after 0 only sees what is already in
-      # the mailbox; 100ms quiescence lets a late original DOWN show.
+      refute_receive {:DOWN, _, :process, ^owner, _}, 100
       refute_receive {:DOWN, _, :process, ^worker, _}, 100
     end
   end
 
+  describe "caller and Guardian :kill integration" do
+    test "caller :kill after handshake: trace/2, first sequence, later sequence" do
+      for _ <- 1..3 do
+        assert_kill_integration(:caller, &hang_trace/1, handshakes: 1)
+        assert_kill_integration(:caller, &hang_first_sequence/1, handshakes: 1)
+        assert_kill_integration(:caller, &hang_later_sequence/1, handshakes: 2)
+      end
+    end
+
+    test "Guardian :kill after handshake: trace/2, first sequence, later sequence" do
+      for _ <- 1..3 do
+        assert_kill_integration(:guardian, &hang_trace/1, handshakes: 1)
+        assert_kill_integration(:guardian, &hang_first_sequence/1, handshakes: 1)
+        assert_kill_integration(:guardian, &hang_later_sequence/1, handshakes: 2)
+      end
+    end
+  end
+
   describe "Coordinator setup batching" do
-    test "trace/2 is two Coordinator.exec calls: one setup batch plus destroy" do
+    test "trace/2 is two Coordinator trips: open plus close" do
       execs = count_coordinator_execs(fn -> Session.trace(fn -> 1 + 1 end, @closed) end)
       assert execs == 2
     end
 
-    test "one-event sequence matches trace/2 Coordinator.exec count" do
+    test "one-event sequence matches trace/2 Coordinator trip count" do
       seq_execs =
         count_coordinator_execs(fn ->
           seq(0, [:e], fn current, _event -> {:cont, current + 1} end)
@@ -583,6 +603,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
 
       refute Session in exports
       refute Crank.PurityTrace.Session in exports
+      refute Crank.PurityTrace.Guardian in exports
     end
 
     test "PropertyTest files stay byte-identical to bb1493a" do
@@ -595,7 +616,8 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
 
   defp assert_preload_failure(fun) do
     {raised, spawned, counts} = invoke_with_lifecycle(fun)
-    assert spawned == []
+    assert spawned.owners == []
+    assert spawned.workers == []
     assert_original_function_clause(raised)
     assert_stack_origin(raised, :preload_target)
     assert counts.creates == 0
@@ -608,8 +630,11 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     assert_stack_origin(raised, :arm_pattern)
     assert counts.creates == 1
     assert counts.destroys == 1
-    [worker] = spawned
+    [owner] = spawned.owners
+    [worker] = spawned.workers
+    assert Process.alive?(owner) == false
     assert Process.alive?(worker) == false
+    refute_receive {:DOWN, _, :process, ^owner, _}, 100
     refute_receive {:DOWN, _, :process, ^worker, _}, 100
   end
 
@@ -619,7 +644,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     observer = LifecycleObserver.open()
 
     try do
-      {raised, spawned} =
+      {raised, %{owners: owners, workers: workers}} =
         with_spawn_tracer(fn ->
           try do
             fun.()
@@ -629,13 +654,17 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
           end
         end)
 
+      Enum.each(owners ++ workers, fn pid ->
+        assert Process.alive?(pid) == false
+      end)
+
       assert Process.whereis(Coordinator) == coordinator
       refute_received {:DOWN, ^mon, :process, ^coordinator, _}
 
       messages = LifecycleObserver.flush(observer)
       counts = LifecycleObserver.count_subject(messages, coordinator, self())
       assert {:ok, :clean, []} = Session.trace(fn -> :clean end, @closed)
-      {raised, spawned, counts}
+      {raised, %{owners: owners, workers: workers}, counts}
     after
       Process.demonitor(mon, [:flush])
       LifecycleObserver.close(observer)
@@ -651,20 +680,15 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     )
   end
 
+  defp assert_stack_origin({_kind, _reason, stack}, :arm_pattern) do
+    {Crank.PurityTrace.Coordinator, :arm_pattern, _, _} = hd(stack)
+  end
+
   defp assert_stack_origin({_kind, _reason, stack}, fun) when is_list(stack) do
     {top_mod, _top_fun, _arity, _info} = hd(stack)
 
     refute top_mod in [GenServer, Crank.PurityTrace.Coordinator],
            "setup failure originated in #{inspect(top_mod)}, not Session.#{fun}/_"
-
-    session_frame =
-      Enum.find(stack, fn
-        {Crank.PurityTrace.Session, ^fun, _, _} -> true
-        _ -> false
-      end)
-
-    assert session_frame,
-           "expected Session.#{fun} on the stack, got: #{inspect(Enum.take(stack, 8))}"
 
     {Crank.PurityTrace.Session, first_session_fun, _, _} =
       Enum.find(stack, fn
@@ -681,7 +705,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     collector = spawn(fn -> spawn_collect_loop([]) end)
 
     try do
-      1 = :erlang.trace(caller, true, [:procs, {:tracer, collector}])
+      1 = :erlang.trace(caller, true, [:procs, :set_on_spawn, {:tracer, collector}])
 
       raised =
         try do
@@ -700,14 +724,15 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
 
       send(collector, {:done, caller})
 
-      spawned =
+      pairs =
         receive do
           {:spawns, pids} -> pids
         after
           1_000 -> flunk("spawn collector did not reply")
         end
 
-      {raised, spawned}
+      {owners, workers} = partition_spawns(pairs, caller)
+      {raised, %{owners: owners, workers: workers}}
     after
       :erlang.trace(caller, false, [:procs])
       stop_collector(collector)
@@ -728,8 +753,8 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
 
   defp spawn_collect_loop(acc) do
     receive do
-      {:trace, _parent, :spawn, pid, _mfa} when is_pid(pid) ->
-        spawn_collect_loop([pid | acc])
+      {:trace, from, :spawn, pid, _mfa} when is_pid(pid) ->
+        spawn_collect_loop([{from, pid} | acc])
 
       {:trace, _pid, :exit, _reason} ->
         spawn_collect_loop(acc)
@@ -737,6 +762,177 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       {:done, from} ->
         send(from, {:spawns, Enum.reverse(acc)})
     end
+  end
+
+  defp partition_spawns(pairs, caller) do
+    owners = for {^caller, pid} <- pairs, do: pid
+    owner_set = MapSet.new(owners)
+    workers = for {parent, pid} <- pairs, MapSet.member?(owner_set, parent), do: pid
+    {owners, workers}
+  end
+
+  defp hang_trace(parent) do
+    Session.trace(
+      fn ->
+        Process.flag(:trap_exit, true)
+        send(parent, {:handshake, self()})
+
+        receive do
+          :never -> :ok
+        end
+      end,
+      @closed
+    )
+  end
+
+  defp hang_first_sequence(parent) do
+    seq(0, [:e], fn current, _event ->
+      Process.flag(:trap_exit, true)
+      send(parent, {:handshake, self()})
+
+      receive do
+        :never -> :ok
+      end
+
+      {:cont, current + 1}
+    end)
+  end
+
+  defp hang_later_sequence(parent) do
+    seq(0, [:a, :b], fn current, event ->
+      send(parent, {:handshake, self()})
+
+      if event == :b do
+        Process.flag(:trap_exit, true)
+
+        receive do
+          :never -> :ok
+        end
+      end
+
+      {:cont, current + 1}
+    end)
+  end
+
+  defp assert_kill_integration(kind, runner, opts) do
+    handshakes = Keyword.fetch!(opts, :handshakes)
+    coordinator = Process.whereis(Coordinator)
+    baseline = crank_sessions()
+    parent = self()
+    observer = DestroyObserver.open()
+    token = make_ref()
+
+    caller =
+      spawn(fn ->
+        receive do
+          :go -> runner.(parent)
+        end
+      end)
+
+    collector = spawn(fn -> spawn_collect_loop([]) end)
+
+    try do
+      Process.put(token, [caller])
+      1 = :erlang.trace(caller, true, [:procs, :set_on_spawn, {:tracer, collector}])
+      send(caller, :go)
+
+      handshake_workers =
+        for _ <- 1..handshakes do
+          assert_receive {:handshake, worker}, 1_000
+          worker
+        end
+
+      delivered = :erlang.trace_delivered(caller)
+
+      receive do
+        {:trace_delivered, ^caller, ^delivered} -> :ok
+      after
+        1_000 -> flunk("kill-probe :erlang.trace_delivered/1 did not confirm")
+      end
+
+      send(collector, {:done, parent})
+
+      pairs =
+        receive do
+          {:spawns, p} -> p
+        after
+          1_000 -> flunk("kill-probe spawn collector did not reply")
+        end
+
+      {owners, workers} = partition_spawns(pairs, caller)
+      assert length(owners) == 1, "expected one Guardian, got: #{inspect(owners)}"
+      [guardian] = owners
+      current = List.last(handshake_workers)
+      assert current in workers
+      Process.put(token, [caller, guardian | workers])
+
+      caller_ref = Process.monitor(caller)
+      gref = Process.monitor(guardian)
+      wref = Process.monitor(current)
+
+      case kind do
+        :caller -> Process.exit(caller, :kill)
+        :guardian -> Process.exit(guardian, :kill)
+      end
+
+      assert_receive {:DOWN, ^gref, :process, ^guardian, _}, 1_000
+      assert_receive {:DOWN, ^wref, :process, ^current, _}, 1_000
+
+      if kind == :caller do
+        assert_receive {:DOWN, ^caller_ref, :process, ^caller, :killed}, 1_000
+      else
+        assert_receive {:DOWN, ^caller_ref, :process, ^caller, _}, 1_000
+      end
+
+      assert Process.alive?(guardian) == false
+      assert Process.alive?(current) == false
+      Enum.each(workers, fn w -> assert Process.alive?(w) == false end)
+
+      refute_receive {:DOWN, _, :process, ^guardian, _}, 100
+      refute_receive {:DOWN, _, :process, ^current, _}, 100
+
+      assert crank_sessions() == baseline
+      assert Process.whereis(Coordinator) == coordinator
+      assert Process.alive?(coordinator)
+
+      counts = DestroyObserver.count(observer, coordinator)
+      assert counts.attempts == 1
+      assert counts.trues == 1
+      assert counts.falses == 0
+
+      assert {:ok, :clean, []} = Session.trace(fn -> :clean end, @closed)
+    after
+      try do
+        :erlang.trace(caller, false, [:procs])
+      rescue
+        ArgumentError -> :ok
+      end
+
+      stop_collector(collector)
+
+      for pid <- List.wrap(Process.get(token)) do
+        if is_pid(pid) and Process.alive?(pid), do: Process.exit(pid, :kill)
+      end
+
+      Process.delete(token)
+      DestroyObserver.close(observer)
+
+      extras = crank_sessions() -- baseline
+
+      Enum.each(extras, fn session ->
+        try do
+          :trace.session_destroy(session)
+        rescue
+          ArgumentError -> :ok
+        end
+      end)
+    end
+  end
+
+  defp crank_sessions do
+    :trace.session_info(:all)
+    |> List.wrap()
+    |> Enum.filter(&match?({:crank_purity_trace, _}, &1))
   end
 
   defp count_coordinator_execs(fun) do
@@ -772,8 +968,14 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
 
   defp exec_collect_loop(acc) do
     receive do
-      {:trace, _pid, :receive, {:"$gen_call", _from, {:exec, _fun}}} ->
-        exec_collect_loop([:exec | acc])
+      {:trace, _pid, :receive, {:"$gen_call", _from, {:open, _, _, _, _, _}}} ->
+        exec_collect_loop([:open | acc])
+
+      {:trace, _pid, :receive, {:"$gen_call", _from, {:replace, _, _, _, _, _}}} ->
+        exec_collect_loop([:replace | acc])
+
+      {:trace, _pid, :receive, {:"$gen_call", _from, {:close, _, _}}} ->
+        exec_collect_loop([:close | acc])
 
       {:trace, _pid, :receive, _other} ->
         exec_collect_loop(acc)

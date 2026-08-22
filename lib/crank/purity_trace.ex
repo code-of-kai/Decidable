@@ -12,13 +12,19 @@ defmodule Crank.PurityTrace.Coordinator do
   # Funnelling every API call through this GenServer's serial inbox brings
   # the loss rate to 0%.
   #
-  # The coordinator runs the trace operation itself; the user's `fun.()`
-  # still executes on the calling task's worker process so the
-  # parallelism that matters (the actual computation) is preserved.
+  # Lifecycle is three typed calls at :infinity: open, replace, close.
+  # open/replace are Guardian-only. close is the tracer's sole barrier
+  # (Guardian may close only on caller DOWN). One guardian owns at most
+  # one entry. Arm/attach after session_create commits :releasing with the
+  # original error before cleanup. One release transition kills the current
+  # worker then session_destroy: true drops and replies; false drops with
+  # {:error, :session_already_gone}; a caught destroy keeps :release_failed
+  # for retry. exec/2 keeps its 30s default and is refused while owned.
 
   use GenServer
 
   @name __MODULE__
+  @call_timeout :infinity
 
   def start_link(_opts \\ []) do
     GenServer.start_link(__MODULE__, :ok, name: @name)
@@ -27,15 +33,403 @@ defmodule Crank.PurityTrace.Coordinator do
   @doc "Execute `fun` serially with respect to all other coordinator calls."
   @spec exec((-> term()), timeout()) :: term()
   def exec(fun, timeout \\ 30_000) when is_function(fun, 0) do
-    GenServer.call(@name, {:exec, fun}, timeout)
+    case GenServer.call(@name, {:exec, fun}, timeout) do
+      {:exec_ok, result} ->
+        result
+
+      :exec_busy ->
+        raise ArgumentError, "Coordinator.exec/2 refused while a ledger entry is owned"
+
+      {:exec_raise, kind, reason, stack} ->
+        :erlang.raise(kind, reason, stack)
+    end
+  end
+
+  @spec open(reference(), pid(), pid(), [term()], pid()) ::
+          {:ok, term(), pos_integer()}
+          | {:raise, atom(), term(), list()}
+          | {:error, term()}
+  def open(op_ref, guardian, tracer, forbidden, worker)
+      when is_reference(op_ref) and is_pid(guardian) and is_pid(tracer) and is_pid(worker) do
+    GenServer.call(
+      @name,
+      {:open, op_ref, guardian, tracer, forbidden, worker},
+      @call_timeout
+    )
+  end
+
+  @spec replace(reference(), pid(), pos_integer(), pid(), pid()) ::
+          {:ok, pos_integer()} | {:raise, atom(), term(), list()} | {:error, term()}
+  def replace(op_ref, guardian, generation, prev_worker, next_worker)
+      when is_reference(op_ref) and is_pid(guardian) and is_integer(generation) and
+             generation >= 1 and
+             is_pid(prev_worker) and is_pid(next_worker) do
+    GenServer.call(
+      @name,
+      {:replace, op_ref, guardian, generation, prev_worker, next_worker},
+      @call_timeout
+    )
+  end
+
+  @spec close(reference(), pid()) :: :ok | {:error, term()}
+  def close(op_ref, guardian) when is_reference(op_ref) and is_pid(guardian) do
+    GenServer.call(@name, {:close, op_ref, guardian}, @call_timeout)
   end
 
   @impl true
-  def init(:ok), do: {:ok, %{}}
+  def init(:ok), do: {:ok, %{ops: %{}, by_guardian: %{}, monitors: %{}}}
 
   @impl true
   def handle_call({:exec, fun}, _from, state) do
-    {:reply, fun.(), state}
+    if ledger_occupied?(state) do
+      {:reply, :exec_busy, state}
+    else
+      try do
+        {:reply, {:exec_ok, fun.()}, state}
+      catch
+        kind, reason ->
+          {:reply, {:exec_raise, kind, reason, __STACKTRACE__}, state}
+      end
+    end
+  end
+
+  def handle_call({:open, op_ref, guardian, tracer, forbidden, worker}, from, state) do
+    {from_pid, _} = from
+
+    cond do
+      from_pid != guardian ->
+        {:reply, {:error, :not_owner}, state}
+
+      Map.has_key?(state.by_guardian, guardian) ->
+        {:reply, {:error, :guardian_busy}, state}
+
+      Map.has_key?(state.ops, op_ref) ->
+        {:reply, {:error, :already_open}, state}
+
+      true ->
+        mon = Process.monitor(guardian)
+        pending_key = {:pending_session, op_ref}
+
+        try do
+          session = :trace.session_create(:crank_purity_trace, tracer, [])
+          Process.put(pending_key, session)
+          Enum.each(forbidden, &arm_pattern(session, &1))
+          1 = :trace.process(session, worker, true, [:call, :arity])
+
+          entry = %{
+            guardian: guardian,
+            tracer: tracer,
+            mon: mon,
+            session: session,
+            generation: 1,
+            worker: worker,
+            phase: :active,
+            waiters: [],
+            retry: nil,
+            reply: {:reply, from, {:ok, session, 1}}
+          }
+
+          {:noreply, put_entry(state, op_ref, entry), {:continue, {:adopt, op_ref}}}
+        catch
+          kind, reason ->
+            stack = __STACKTRACE__
+
+            case Process.get(pending_key) do
+              nil ->
+                Process.demonitor(mon, [:flush])
+                {:reply, {:raise, kind, reason, stack}, state}
+
+              session ->
+                entry = %{
+                  guardian: guardian,
+                  tracer: tracer,
+                  mon: mon,
+                  session: session,
+                  generation: 1,
+                  worker: worker,
+                  phase: :releasing,
+                  waiters: [{from, {:raise, kind, reason, stack}}],
+                  retry: nil,
+                  reply: :noreply
+                }
+
+                {:noreply, put_entry(state, op_ref, entry), {:continue, {:release, op_ref}}}
+            end
+        end
+    end
+  end
+
+  def handle_call(
+        {:replace, op_ref, guardian, generation, prev_worker, next_worker},
+        {from_pid, _},
+        state
+      ) do
+    cond do
+      from_pid != guardian ->
+        {:reply, {:error, :not_owner}, state}
+
+      Map.get(state.by_guardian, guardian) != op_ref ->
+        {:reply, {:error, :wrong_ref}, state}
+
+      true ->
+        case Map.get(state.ops, op_ref) do
+          %{
+            guardian: ^guardian,
+            generation: ^generation,
+            worker: ^prev_worker,
+            phase: :active,
+            session: session
+          } = entry ->
+            if worker_dead?(prev_worker) do
+              try do
+                1 = :trace.process(session, next_worker, true, [:call, :arity])
+                next_gen = generation + 1
+                next = %{entry | generation: next_gen, worker: next_worker}
+                {:reply, {:ok, next_gen}, put_entry(state, op_ref, next)}
+              catch
+                kind, reason ->
+                  {:reply, {:raise, kind, reason, __STACKTRACE__}, state}
+              end
+            else
+              {:reply, {:error, :prior_alive}, state}
+            end
+
+          nil ->
+            {:reply, {:error, :no_op}, state}
+
+          _other ->
+            {:reply, {:error, :stale_generation}, state}
+        end
+    end
+  end
+
+  def handle_call({:close, op_ref, guardian}, from, state) do
+    {from_pid, _} = from
+
+    case Map.get(state.ops, op_ref) do
+      nil ->
+        if Map.get(state.by_guardian, guardian) do
+          {:reply, {:error, :wrong_ref}, state}
+        else
+          {:reply, :ok, state}
+        end
+
+      %{guardian: ^guardian, tracer: tracer} = entry ->
+        cond do
+          from_pid not in [guardian, tracer] ->
+            {:reply, {:error, :not_owner}, state}
+
+          entry.phase == :active ->
+            entry = %{
+              entry
+              | phase: :releasing,
+                waiters: [{from, :ok} | entry.waiters]
+            }
+
+            {:noreply, put_entry(state, op_ref, entry), {:continue, {:release, op_ref}}}
+
+          entry.phase in [:releasing, :retry_wait] ->
+            entry = %{entry | waiters: [{from, :ok} | entry.waiters]}
+            {:noreply, put_entry(state, op_ref, entry)}
+
+          true ->
+            {:reply, {:error, :wrong_phase}, state}
+        end
+
+      _other ->
+        {:reply, {:error, :wrong_guardian}, state}
+    end
+  end
+
+  @impl true
+  def handle_continue({:adopt, op_ref}, state) do
+    case Map.get(state.ops, op_ref) do
+      %{phase: :active, reply: {:reply, from, {:ok, session, 1}}} = entry ->
+        clear_pending(op_ref)
+        GenServer.reply(from, {:ok, session, 1})
+        {:noreply, put_entry(state, op_ref, %{entry | reply: :noreply})}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_continue({:release, op_ref}, state) do
+    case Map.get(state.ops, op_ref) do
+      %{phase: :releasing} = entry ->
+        kill_current_worker(entry.worker)
+
+        case destroy_session(entry.session) do
+          true ->
+            clear_pending(op_ref)
+            cancel_retry(entry)
+            reply_waiters(entry.waiters, :destroyed)
+            {:noreply, drop_entry(state, op_ref, entry)}
+
+          false ->
+            clear_pending(op_ref)
+            cancel_retry(entry)
+            reply_waiters(entry.waiters, :already_gone)
+            {:noreply, drop_entry(state, op_ref, entry)}
+
+          :failed ->
+            attempt = retry_attempt(entry)
+            delay = retry_delay(attempt)
+            tref = Process.send_after(self(), {:retry_release, op_ref, attempt + 1}, delay)
+
+            entry = %{
+              entry
+              | phase: :retry_wait,
+                retry: %{ref: tref, attempt: attempt + 1}
+            }
+
+            {:noreply, put_entry(state, op_ref, entry)}
+        end
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  @impl true
+  def handle_info({:DOWN, mon, :process, _pid, _reason}, state) do
+    case Map.get(state.monitors, mon) do
+      {:guardian, op_ref} ->
+        case Map.get(state.ops, op_ref) do
+          %{phase: :active} = entry ->
+            {:noreply, put_entry(state, op_ref, %{entry | phase: :releasing}),
+             {:continue, {:release, op_ref}}}
+
+          %{phase: :releasing} ->
+            {:noreply, state}
+
+          %{phase: :retry_wait} ->
+            {:noreply, state}
+
+          _ ->
+            {:noreply, state}
+        end
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:retry_release, op_ref, attempt}, state) do
+    case Map.get(state.ops, op_ref) do
+      %{phase: :retry_wait, retry: %{attempt: ^attempt}} = entry ->
+        {:noreply, put_entry(state, op_ref, %{entry | phase: :releasing, retry: nil}),
+         {:continue, {:release, op_ref}}}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    Enum.each(state.ops, fn {op_ref, entry} ->
+      kill_current_worker(entry.worker)
+      _ = destroy_session(entry.session)
+      clear_pending(op_ref)
+    end)
+
+    Enum.each(Process.get_keys(), fn
+      {:pending_session, _} = key ->
+        case Process.get(key) do
+          nil -> :ok
+          session -> _ = destroy_session(session)
+        end
+
+      _ ->
+        :ok
+    end)
+
+    :ok
+  end
+
+  defp ledger_occupied?(state), do: state.ops != %{}
+
+  defp worker_dead?(pid) when is_pid(pid), do: Process.info(pid) == nil
+
+  defp put_entry(state, op_ref, entry) do
+    %{
+      state
+      | ops: Map.put(state.ops, op_ref, entry),
+        by_guardian: Map.put(state.by_guardian, entry.guardian, op_ref),
+        monitors: Map.put(state.monitors, entry.mon, {:guardian, op_ref})
+    }
+  end
+
+  defp drop_entry(state, op_ref, entry) do
+    Process.demonitor(entry.mon, [:flush])
+
+    %{
+      state
+      | ops: Map.delete(state.ops, op_ref),
+        by_guardian: Map.delete(state.by_guardian, entry.guardian),
+        monitors: Map.delete(state.monitors, entry.mon)
+    }
+  end
+
+  defp reply_waiters(waiters, :destroyed) do
+    Enum.each(List.wrap(waiters), fn
+      {from, :ok} -> GenServer.reply(from, :ok)
+      {from, {:raise, kind, reason, stack}} -> GenServer.reply(from, {:raise, kind, reason, stack})
+    end)
+  end
+
+  defp reply_waiters(waiters, :already_gone) do
+    Enum.each(List.wrap(waiters), fn {from, _} ->
+      GenServer.reply(from, {:error, :session_already_gone})
+    end)
+  end
+
+  defp cancel_retry(%{retry: %{ref: tref}}) when is_reference(tref) do
+    _ = Process.cancel_timer(tref)
+    :ok
+  end
+
+  defp cancel_retry(_entry), do: :ok
+
+  defp retry_attempt(%{retry: %{attempt: n}}) when is_integer(n), do: n
+  defp retry_attempt(_entry), do: 0
+
+  @retry_cap_ms 250
+  defp retry_delay(attempt) when is_integer(attempt) and attempt >= 0 do
+    min(@retry_cap_ms, 10 * :erlang.bsl(1, min(attempt, 5)))
+  end
+
+  defp kill_current_worker(worker) when is_pid(worker) do
+    ref = Process.monitor(worker)
+    Process.exit(worker, :kill)
+
+    receive do
+      {:DOWN, ^ref, :process, ^worker, _} -> :ok
+    end
+  end
+
+  defp destroy_session(session) do
+    try do
+      case :trace.session_destroy(session) do
+        true -> true
+        false -> false
+      end
+    catch
+      _kind, _reason -> :failed
+    end
+  end
+
+  defp clear_pending(op_ref), do: Process.delete({:pending_session, op_ref})
+
+  defp arm_pattern(session, mod) when is_atom(mod) do
+    :trace.function(session, {mod, :_, :_}, true, [])
+  end
+
+  defp arm_pattern(session, {m, f, a}) when is_atom(m) and is_atom(f) do
+    :trace.function(session, {m, f, a}, true, [])
   end
 end
 
