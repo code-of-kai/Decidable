@@ -31,6 +31,7 @@ defmodule Crank.Recovery.Store do
   """
 
   alias Crank.Journal
+  alias Crank.Persistence.Term
   alias Crank.Snapshot.Payload
 
   @typedoc "Monotonic store version for one `machine_id`. `0` means not stored."
@@ -152,12 +153,18 @@ defmodule Crank.Recovery.Store do
   def load(nil, _id), do: {:error, :no_store}
 
   def load(%mod{} = store, id) do
-    case mod.load(store, id) do
-      {:ok, version, snapshot, pending} ->
-        load_row(id, version, snapshot, pending)
+    case Term.portable(id, [:machine_id]) do
+      :ok ->
+        case mod.load(store, id) do
+          {:ok, version, snapshot, pending} ->
+            load_row(id, version, snapshot, pending)
 
-      other ->
-        other
+          other ->
+            other
+        end
+
+      {:error, reason} ->
+        {:error, {:invalid_id, reason}}
     end
   end
 
@@ -221,7 +228,8 @@ defmodule Crank.Recovery.Store do
           {:ok, snapshot(), [intent()]} | {:error, row_error()}
   def validate(machine_id, snapshot, pending) do
     with :ok <- portable_id(machine_id),
-         {:ok, snapshot} <- Payload.validate(snapshot),
+         :ok <- Term.portable(pending, [:pending]),
+         {:ok, snapshot} <- snapshot_envelope(snapshot),
          {:ok, pending} <- validate_pending(machine_id, snapshot, pending) do
       {:ok, snapshot, pending}
     end
@@ -242,9 +250,25 @@ defmodule Crank.Recovery.Store do
   defp valid_load_version?(_version), do: false
 
   defp portable_id(id) do
-    case Payload.portable(id, [:machine_id]) do
+    case Term.portable(id, [:machine_id]) do
       :ok -> :ok
       {:error, reason} -> {:error, {:invalid_id, reason}}
+    end
+  end
+
+  defp snapshot_envelope(snapshot) do
+    case Payload.validate(snapshot) do
+      {:ok, payload} ->
+        {:ok, payload}
+
+      {:error, {:runtime_handle, _, _}} = error ->
+        error
+
+      {:error, {:improper_list, _, _}} = error ->
+        error
+
+      {:error, _reason} ->
+        {:error, {:invalid_snapshot, snapshot}}
     end
   end
 
@@ -324,22 +348,12 @@ defmodule Crank.Recovery.Store do
         {:error, {:invalid_pending, {:malformed, intent}}}
 
       true ->
-        portable_want(intent)
+        {:ok, %{id: id, want: want, due_at: due_at, delivery: delivery}}
     end
   end
 
   defp normalize_intent(other, _machine_id, _snapshot) do
     {:error, {:invalid_pending, {:malformed, other}}}
-  end
-
-  defp portable_want(%{id: id, want: want, due_at: due_at, delivery: delivery}) do
-    case Payload.portable(want, [:want]) do
-      :ok ->
-        {:ok, %{id: id, want: want, due_at: due_at, delivery: delivery}}
-
-      {:error, reason} ->
-        {:error, {:invalid_pending, reason}}
-    end
   end
 
   defp valid_effect_id?(machine_id, visit_seq, want, id) do

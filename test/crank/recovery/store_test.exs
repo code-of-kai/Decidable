@@ -74,9 +74,6 @@ defmodule Crank.Recovery.StoreTest do
   defp tagged_row_error?({:invalid_snapshot, _}), do: true
   defp tagged_row_error?({:invalid_id, _}), do: true
   defp tagged_row_error?({:invalid_version, _}), do: true
-  defp tagged_row_error?({:invalid_module, _}), do: true
-  defp tagged_row_error?({:invalid_engine, _}), do: true
-  defp tagged_row_error?({:invalid_visit, _}), do: true
   defp tagged_row_error?({:runtime_handle, _, _}), do: true
   defp tagged_row_error?({:improper_list, _, _}), do: true
   defp tagged_row_error?(_), do: false
@@ -521,19 +518,25 @@ defmodule Crank.Recovery.StoreTest do
       store = ETS.new()
       atom_i = intent(1, {:send, :mailbox, :y})
       pair_i = intent(1, {:send, {:mailbox, node()}, :y})
-      pid_i = intent(1, {:send, self(), :y})
+      pid = self()
+      pid_i = intent(1, {:send, pid, :y})
 
       assert {:ok, 1} == Store.commit(store, :door, 0, snap(1), [atom_i, pair_i])
       assert {:ok, 1, _, [^atom_i, ^pair_i]} = Store.load(store, :door)
 
-      assert {:invalid_pending, {:malformed, ^pid_i}} =
+      assert {:runtime_handle, [:pending, 0, :want, 1], ^pid} =
                refute_write(store, :door, 1, snap(1), [pid_i])
     end
 
     test "invalid send dest is malformed and does not write" do
       store = ETS.new()
+      pid = self()
+      pid_i = intent(1, {:send, pid, :y})
 
-      for dest <- [self(), "name", 123, {1, node()}, {:mailbox, "node"}, {:via, :mod, :x}] do
+      assert {:runtime_handle, [:pending, 0, :want, 1], ^pid} =
+               refute_write(store, :door, 0, snap(1), [pid_i])
+
+      for dest <- ["name", 123, {1, node()}, {:mailbox, "node"}, {:via, :mod, :x}] do
         bad = intent(1, {:send, dest, :y})
         reason = refute_write(store, :door, 0, snap(1), [bad])
         assert {:invalid_pending, {:malformed, ^bad}} = reason
@@ -545,7 +548,12 @@ defmodule Crank.Recovery.StoreTest do
       good = intent(1, {:telemetry, [:crank, :user, :event], %{}, %{}})
       assert {:ok, 1} == Store.commit(store, :door, 0, snap(1), [good])
 
-      for name <- [[], [:crank | :event], ["crank"], [:crank, "event"], "crank", [:crank, 1]] do
+      improper = intent(1, {:telemetry, [:crank | :event], %{}, %{}})
+
+      assert {:improper_list, [:pending, 0, :want, 1, {:tail, 1}], :event} =
+               refute_write(store, :door, 0, snap(1), [improper])
+
+      for name <- [[], ["crank"], [:crank, "event"], "crank", [:crank, 1]] do
         bad = intent(1, {:telemetry, name, %{}, %{}})
         reason = refute_write(store, :door, 0, snap(1), [bad])
         assert {:invalid_pending, {:malformed, ^bad}} = reason
@@ -589,7 +597,7 @@ defmodule Crank.Recovery.StoreTest do
       store = ETS.new()
       bad = snap(0, engine: :bogus)
       reason = refute_write(store, :door, 0, bad, [])
-      assert {:invalid_engine, :bogus} = reason
+      assert {:invalid_snapshot, ^bad} = reason
       assert :not_found == Store.load(store, :door)
     end
 
@@ -617,12 +625,12 @@ defmodule Crank.Recovery.StoreTest do
 
     test "engine :bogus is the same error on validate, commit, and load" do
       bad = snap(0, engine: :bogus)
-      assert {:invalid_engine, :bogus} = assert_shared_error(:door, bad, [])
+      assert {:invalid_snapshot, ^bad} = assert_shared_error(:door, bad, [])
     end
 
     test "module \"not-an-atom\" is the same error on validate, commit, and planted load" do
       bad = %{module: "not-an-atom", state: :s, memory: %{}, visit_seq: 0, engine: :running}
-      assert {:invalid_module, "not-an-atom"} = assert_shared_error(:door, bad, [])
+      assert {:invalid_snapshot, ^bad} = assert_shared_error(:door, bad, [])
     end
 
     test "Store has no public apply_delta" do
@@ -641,7 +649,7 @@ defmodule Crank.Recovery.StoreTest do
     test "engine :bogus does not call backend commit" do
       store = %Probe{from: self()}
       bad = snap(0, engine: :bogus)
-      assert {:error, {:invalid_engine, :bogus}} = Store.commit(store, :door, 0, bad, [])
+      assert {:error, {:invalid_snapshot, ^bad}} = Store.commit(store, :door, 0, bad, [])
       refute_received :backend_commit
     end
 
@@ -657,7 +665,7 @@ defmodule Crank.Recovery.StoreTest do
     test "non-atom module does not call backend commit" do
       store = %Probe{from: self()}
       bad = %{module: "not-an-atom", state: :s, memory: %{}, visit_seq: 0, engine: :running}
-      assert {:error, {:invalid_module, "not-an-atom"}} = Store.commit(store, :door, 0, bad, [])
+      assert {:error, {:invalid_snapshot, ^bad}} = Store.commit(store, :door, 0, bad, [])
       refute_received :backend_commit
     end
 
@@ -766,7 +774,7 @@ defmodule Crank.Recovery.StoreTest do
       bad = snap(0, engine: :bogus)
       plant(store, :door, 1, bad, [])
 
-      assert {:error, {:invalid_engine, :bogus}} = Store.load(store, :door)
+      assert {:error, {:invalid_snapshot, ^bad}} = Store.load(store, :door)
     end
 
     test "planted version 0 fails closed" do
@@ -984,7 +992,7 @@ defmodule Crank.Recovery.StoreTest do
       store = ETS.new()
       bad = %{module: "not-an-atom", state: :s, memory: %{}, visit_seq: 0, engine: :running}
       reason = refute_write(store, :door, 0, bad, [])
-      assert {:invalid_module, "not-an-atom"} = reason
+      assert {:invalid_snapshot, ^bad} = reason
 
       assert_raise ArgumentError, fn ->
         Store.snapshot!(bad)
@@ -1030,32 +1038,83 @@ defmodule Crank.Recovery.StoreTest do
       assert_raise ArgumentError, fn -> Store.snapshot!(bad) end
     end
 
-    test "machine_id pid, send message pid, timer ref, and telemetry fun do not write" do
+    test "load of a pid id does not call the backend" do
+      pid = self()
+      store = %Probe{from: self()}
+
+      assert {:error, {:invalid_id, {:runtime_handle, [:machine_id], ^pid}}} =
+               Store.load(store, pid)
+
+      refute_received :backend_load
+    end
+
+    test "machine_id pid, send/timer/next/telemetry handles, map keys, and off reason" do
       store = ETS.new()
       snapshot = snap(0)
       pid = self()
       ref = make_ref()
       fun = fn -> :ok end
+      port = Port.open({:spawn, "true"}, [])
 
-      assert {:error, {:invalid_id, {:runtime_handle, [:machine_id], ^pid}}} =
-               Store.commit(store, pid, 0, snapshot, [])
+      try do
+        assert {:error, {:invalid_id, {:runtime_handle, [:machine_id], ^pid}}} =
+                 Store.commit(store, pid, 0, snapshot, [])
 
-      send_i = intent(0, {:send, :mailbox, pid})
+        send_i = intent(0, {:send, :mailbox, pid})
 
-      assert {:error, {:invalid_pending, {:runtime_handle, [:want, 2], ^pid}}} =
-               Store.commit(store, :door, 0, snapshot, [send_i])
+        assert {:error, {:runtime_handle, [:pending, 0, :want, 2], ^pid}} =
+                 Store.commit(store, :door, 0, snapshot, [send_i])
 
-      timer = intent(0, {:after, 10, ref}, due_at: 1)
+        timer = intent(0, {:after, 10, ref}, due_at: 1)
 
-      assert {:error, {:invalid_pending, {:runtime_handle, [:want, 2], ^ref}}} =
-               Store.commit(store, :door, 0, snap(0), [timer])
+        assert {:error, {:runtime_handle, [:pending, 0, :want, 2], ^ref}} =
+                 Store.commit(store, :door, 0, snap(0), [timer])
 
-      telem = intent(0, {:telemetry, [:door, :x], %{}, %{k: fun}})
+        nxt = intent(0, {:next, ref})
 
-      assert {:error, {:invalid_pending, {:runtime_handle, [:want, 3, :k], ^fun}}} =
-               Store.commit(store, :door, 0, snap(0), [telem])
+        assert {:error, {:runtime_handle, [:pending, 0, :want, 1], ^ref}} =
+                 Store.commit(store, :door, 0, snap(0), [nxt])
 
-      assert :not_found == Store.load(store, :door)
+        telem = intent(0, {:telemetry, [:door, :x], %{}, %{k: fun}})
+
+        assert {:error, {:runtime_handle, [:pending, 0, :want, 3, :k], ^fun}} =
+                 Store.commit(store, :door, 0, snap(0), [telem])
+
+        keyed = snap(0, memory: %{pid => :v})
+
+        assert {:error, {:runtime_handle, [:memory, {:key, ^pid}], ^pid}} =
+                 Store.commit(store, :door, 0, keyed, [])
+
+        off = snap(0, engine: {:off, port})
+
+        assert {:error, {:runtime_handle, [:engine, :off], ^port}} =
+                 Store.commit(store, :door, 0, off, [])
+
+        assert :not_found == Store.load(store, :door)
+      after
+        if Port.info(port), do: Port.close(port)
+      end
+    end
+
+    test "improper pending is tagged, never FunctionClauseError" do
+      live = intent(0, {:send, :x, :y})
+      improper = [live | :tail]
+      snapshot = snap(0)
+      probe = %Probe{from: self()}
+
+      assert {:error, {:improper_list, [:pending, {:tail, 1}], :tail}} =
+               Store.validate(:door, snapshot, improper)
+
+      assert {:error, {:improper_list, [:pending, {:tail, 1}], :tail}} =
+               Store.commit(probe, :door, 0, snapshot, improper)
+
+      refute_received :backend_commit
+
+      ets = ETS.new()
+      plant(ets, :door, 1, snapshot, improper)
+
+      assert {:error, {:improper_list, [:pending, {:tail, 1}], :tail}} =
+               Store.load(ets, :door)
     end
 
     test "off validation never invokes module callbacks" do
