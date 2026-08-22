@@ -482,8 +482,10 @@ defmodule Crank.Server.Durable.Adapter do
   defp plan_cause(:none), do: :none
   defp plan_cause({:delivered, id, event}), do: {:delivered, id, event}
 
-  defp clock_kind({Crank.Clock.Manual, _}), do: :manual
-  defp clock_kind(_clock), do: :native
+  # Only Native arms OTP timers. Manual and custom `{module, state}` clocks
+  # are virtual; `sync_clock` delivers due work from the sampled unix_ms.
+  defp clock_kind({Crank.Clock.Native, _}), do: :native
+  defp clock_kind(_clock), do: :manual
 
   defp machine_id(%{base: {id, _, _, _}}), do: id
   defp pending(%{base: {_, _, _, pending}}), do: pending

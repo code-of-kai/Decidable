@@ -169,6 +169,7 @@ defmodule Crank.MixProject do
         "Crank.Recovery",
         "Crank.Mix",
         "Crank.PurityTrace.Coordinator",
+        "Crank.PurityTrace.Session.trace_sequence/4",
         "Crank.Server.Durable.Child.start_link/5",
         "Crank.Server.Durable.Transaction",
         "Crank.Server.Durable.Runtime",
