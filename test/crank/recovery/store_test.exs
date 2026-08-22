@@ -518,25 +518,19 @@ defmodule Crank.Recovery.StoreTest do
       store = ETS.new()
       atom_i = intent(1, {:send, :mailbox, :y})
       pair_i = intent(1, {:send, {:mailbox, node()}, :y})
-      pid = self()
-      pid_i = intent(1, {:send, pid, :y})
+      pid_i = intent(1, {:send, self(), :y})
 
       assert {:ok, 1} == Store.commit(store, :door, 0, snap(1), [atom_i, pair_i])
       assert {:ok, 1, _, [^atom_i, ^pair_i]} = Store.load(store, :door)
 
-      assert {:runtime_handle, [:pending, 0, :want, 1], ^pid} =
+      assert {:invalid_pending, {:malformed, ^pid_i}} =
                refute_write(store, :door, 1, snap(1), [pid_i])
     end
 
     test "invalid send dest is malformed and does not write" do
       store = ETS.new()
-      pid = self()
-      pid_i = intent(1, {:send, pid, :y})
 
-      assert {:runtime_handle, [:pending, 0, :want, 1], ^pid} =
-               refute_write(store, :door, 0, snap(1), [pid_i])
-
-      for dest <- ["name", 123, {1, node()}, {:mailbox, "node"}, {:via, :mod, :x}] do
+      for dest <- [self(), "name", 123, {1, node()}, {:mailbox, "node"}, {:via, :mod, :x}] do
         bad = intent(1, {:send, dest, :y})
         reason = refute_write(store, :door, 0, snap(1), [bad])
         assert {:invalid_pending, {:malformed, ^bad}} = reason
@@ -548,12 +542,7 @@ defmodule Crank.Recovery.StoreTest do
       good = intent(1, {:telemetry, [:crank, :user, :event], %{}, %{}})
       assert {:ok, 1} == Store.commit(store, :door, 0, snap(1), [good])
 
-      improper = intent(1, {:telemetry, [:crank | :event], %{}, %{}})
-
-      assert {:improper_list, [:pending, 0, :want, 1, {:tail, 1}], :event} =
-               refute_write(store, :door, 0, snap(1), [improper])
-
-      for name <- [[], ["crank"], [:crank, "event"], "crank", [:crank, 1]] do
+      for name <- [[], [:crank | :event], ["crank"], [:crank, "event"], "crank", [:crank, 1]] do
         bad = intent(1, {:telemetry, name, %{}, %{}})
         reason = refute_write(store, :door, 0, snap(1), [bad])
         assert {:invalid_pending, {:malformed, ^bad}} = reason
@@ -1115,6 +1104,16 @@ defmodule Crank.Recovery.StoreTest do
 
       assert {:error, {:improper_list, [:pending, {:tail, 1}], :tail}} =
                Store.load(ets, :door)
+    end
+
+    test "invalid snapshot beats invalid pending and does not call backend" do
+      bad = snap(0, engine: :bogus)
+      probe = %Probe{from: self()}
+      live = intent(0, {:send, self(), :y})
+
+      assert {:error, {:invalid_snapshot, ^bad}} = Store.validate(:door, bad, [live])
+      assert {:error, {:invalid_snapshot, ^bad}} = Store.commit(probe, :door, 0, bad, [live])
+      refute_received :backend_commit
     end
 
     test "off validation never invokes module callbacks" do

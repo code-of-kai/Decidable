@@ -228,9 +228,9 @@ defmodule Crank.Recovery.Store do
           {:ok, snapshot(), [intent()]} | {:error, row_error()}
   def validate(machine_id, snapshot, pending) do
     with :ok <- portable_id(machine_id),
-         :ok <- Term.portable(pending, [:pending]),
          {:ok, snapshot} <- snapshot_envelope(snapshot),
-         {:ok, pending} <- validate_pending(machine_id, snapshot, pending) do
+         {:ok, pending} <- validate_pending(machine_id, snapshot, pending),
+         :ok <- Term.portable(pending, [:pending]) do
       {:ok, snapshot, pending}
     end
   end
@@ -274,15 +274,29 @@ defmodule Crank.Recovery.Store do
 
   # MapSet membership is `=:=` (`===`): `1` and `1.0` are distinct ids and names.
   defp validate_pending(machine_id, snapshot, pending) when is_list(pending) do
-    pending
-    |> Enum.reduce_while({:ok, {[], MapSet.new(), false, MapSet.new()}}, fn intent, acc ->
-      take_intent(intent, acc, machine_id, snapshot)
-    end)
-    |> finish_pending()
+    reduce_pending(pending, machine_id, snapshot, {[], MapSet.new(), false, MapSet.new()}, 0)
   end
 
   defp validate_pending(_machine_id, _snapshot, other) do
     {:error, {:invalid_pending, {:malformed, other}}}
+  end
+
+  defp reduce_pending([], _machine_id, _snapshot, acc, _index) do
+    finish_pending({:ok, acc})
+  end
+
+  defp reduce_pending([intent | tail], machine_id, snapshot, acc, index) do
+    case take_intent(intent, {:ok, acc}, machine_id, snapshot) do
+      {:cont, {:ok, next}} ->
+        reduce_pending(tail, machine_id, snapshot, next, index + 1)
+
+      {:halt, {:error, reason}} ->
+        {:error, reason}
+    end
+  end
+
+  defp reduce_pending(improper, _machine_id, _snapshot, _acc, index) do
+    {:error, {:improper_list, [:pending, {:tail, index}], improper}}
   end
 
   defp take_intent(intent, {:ok, acc}, machine_id, snapshot) do
@@ -319,7 +333,6 @@ defmodule Crank.Recovery.Store do
   end
 
   defp finish_pending({:ok, {acc, _seen, _anon, _names}}), do: {:ok, Enum.reverse(acc)}
-  defp finish_pending({:error, reason}), do: {:error, reason}
 
   defp normalize_intent(
          %{id: id, want: want, due_at: due_at, delivery: delivery} = intent,
