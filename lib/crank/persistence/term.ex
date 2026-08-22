@@ -12,10 +12,16 @@ defmodule Crank.Persistence.Term do
           {:runtime_handle, [term()], term()}
           | {:improper_list, [term()], term()}
 
-  @doc "Walks `term` from `path` (built in reverse, reported reversed)."
+  @doc """
+  Walks `term` under a prefix given in reported order.
+
+  `portable(pid, [:engine, :off])` reports `[:engine, :off]`. Nested
+  steps are prepended onto the reversed prefix internally and reversed
+  once at the error.
+  """
   @spec portable(term(), [term()]) :: :ok | {:error, error()}
-  def portable(term, path \\ []) when is_list(path) do
-    reject_handles(term, path)
+  def portable(term, prefix \\ []) when is_list(prefix) do
+    reject_handles(term, Enum.reverse(prefix))
   end
 
   defp reject_handles(term, path)

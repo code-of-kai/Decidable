@@ -57,5 +57,5 @@ defmodule Crank.Snapshot.Payload do
   defp engine(other), do: {:error, {:invalid_engine, other}}
 
   defp engine_handles(:running), do: :ok
-  defp engine_handles({:off, reason}), do: Term.portable(reason, [:off, :engine])
+  defp engine_handles({:off, reason}), do: Term.portable(reason, [:engine, :off])
 end
