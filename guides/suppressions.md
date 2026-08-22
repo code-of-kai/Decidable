@@ -10,9 +10,11 @@ This guide documents all three side-by-side, explains when each fires, and shows
 |---|---|---|---|
 | **A** | AST walk (Credo, `@before_compile`) | Source-adjacent `# crank-allow:` comment | `CRANK_PURITY_001..006`, `CRANK_TYPE_001..003`, `CRANK_META_001..004` |
 | **B** | Boundary post-compile graph check | Boundary config `:exceptions` entry | `CRANK_DEP_001..003` |
-| **C** | Runtime trace (`Crank.PurityTrace`) | Programmatic `:allow` opt | `CRANK_PURITY_007`, `CRANK_RUNTIME_001..002`, `CRANK_TRACE_001..002` |
+| **C** | Runtime call trace (`Crank.PurityTrace`) | Programmatic `:allow` opt | `CRANK_PURITY_007` |
 
 Setup codes (`CRANK_SETUP_001..002`) are not suppressible — they are the boot-time guards that ensure Crank is wired correctly.
+
+Runtime resource outcomes (`CRANK_RUNTIME_001..002`) and state-diff outcomes (`CRANK_TRACE_001..002`) are also not suppressible. They are not call MFAs, so an `:allow` matcher cannot match them. Change the code or, where appropriate, configure the documented timeout, heap, or atom-table check option.
 
 ## Layer A: source-adjacent comments
 
@@ -86,7 +88,7 @@ Boundary's existing users already use this config-level mechanism. Crank's wrapp
 
 ## Layer C: programmatic `:allow` opt
 
-For runtime trace observations — a transitive impure call, a heap exhaustion, an atom-table mutation — the suppression goes on the test helper that's running the trace.
+For a configured runtime call-trace observation, the suppression goes on the test helper that's running the trace.
 
 ```elixir
 Crank.PropertyTest.assert_pure_turn(machine, events,
@@ -101,7 +103,8 @@ Crank.PropertyTest.assert_pure_turn(machine, events,
 
 - Each entry is a `{module, function, arity, opts}` tuple. Use `:_` for any function name or any arity.
 - The `:reason` opt is **required** on every entry.
-- Each suppression emits a `[:crank, :suppression]` telemetry event with `layer: :c` when the trace runs.
+- The matching MFA remains in the returned trace; `:allow` suppresses only creation of its `CRANK_PURITY_007` violation.
+- Each active declaration emits a `[:crank, :suppression]` telemetry event with `layer: :c` when a trace step runs, whether or not that step observes a matching call. This makes the scope auditable without pretending the event counts matches.
 - Source comments cannot suppress runtime violations. Attempting raises `CRANK_META_004`.
 
 ### Why programmatic
@@ -139,17 +142,17 @@ Same for runtime codes:
 
 A Boundary config exception that names a runtime code is not an error (Boundary doesn't see runtime codes anyway), but it is logged as a setup-time warning so misconfigurations show up.
 
-## Telemetry on every suppression
+## Suppression telemetry
 
-All three layers emit `[:crank, :suppression]` events when they silence a violation:
+All three layers emit `[:crank, :suppression]` events. For Layer C, the event records activation of a declared suppression scope, not a matched call:
 
 ```elixir
 :telemetry.attach(
   "audit-suppressions",
   [:crank, :suppression],
   fn _event, _measurements, metadata, _config ->
-    # metadata: %{layer: :a | :b | :c, code: "CRANK_X_NNN", reason: "...", file: ..., line: ...}
-    Logger.info("Crank suppression: #{metadata.code} — #{metadata.reason}", metadata)
+    # Layer C metadata includes module/function/arity/reason.
+    Logger.info("Crank suppression scope active", metadata)
   end,
   nil
 )

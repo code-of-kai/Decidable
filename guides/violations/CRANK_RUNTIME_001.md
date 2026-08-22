@@ -50,15 +50,14 @@ Crank.Server.start_link(MyMachine, init_args,
 )
 ```
 
-## How to suppress at this layer
+## How to resolve at this layer
 
-Layer C — programmatic `:allow` opt on test helpers. Source comments cannot suppress this code (the violation has no static source line); attempting raises `CRANK_META_004`.
+This outcome is not suppressible. Layer C `:allow` matches call MFAs and cannot match a heap kill. Source comments also cannot suppress this code; attempting raises `CRANK_META_004`.
 
 ```elixir
 test "computation that needs the larger heap" do
   Crank.PropertyTest.assert_pure_turn(machine, events,
-    max_heap_size: 200_000_000,
-    allow: []
+    max_heap_size: 200_000_000
   )
 end
 ```

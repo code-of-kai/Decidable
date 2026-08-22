@@ -104,6 +104,91 @@ defmodule Crank.Check.BlacklistTest do
       assert {:violation, "CRANK_PURITY_006", _, _} = Blacklist.match_call(ast)
     end
 
+    test "matches Process.get_keys/0 and raw process-dictionary BIFs" do
+      calls = [
+        quote(do: Process.get_keys()),
+        quote(do: :erlang.put(:key, :value)),
+        quote(do: :erlang.get()),
+        quote(do: :erlang.get(:key)),
+        quote(do: :erlang.get_keys()),
+        quote(do: :erlang.get_keys(:value)),
+        quote(do: :erlang.erase()),
+        quote(do: :erlang.erase(:key)),
+        quote(do: Process.info(self())),
+        quote(do: Process.info(self(), :status)),
+        quote(do: :erlang.process_info(self())),
+        quote(do: :erlang.process_info(self(), :status)),
+        quote(do: Process.group_leader()),
+        quote(do: Process.group_leader(self(), self())),
+        quote(do: :erlang.group_leader()),
+        quote(do: :erlang.group_leader(self(), self()))
+      ]
+
+      for ast <- calls do
+        assert {:violation, "CRANK_PURITY_006", _, _} = Blacklist.match_call(ast)
+      end
+    end
+
+    test "matches local, explicit Kernel, and raw Erlang identity calls" do
+      calls = [
+        quote(do: make_ref()),
+        quote(do: Kernel.make_ref()),
+        quote(do: self()),
+        quote(do: Kernel.self()),
+        quote(do: node()),
+        quote(do: node(self())),
+        quote(do: Kernel.node()),
+        quote(do: Kernel.node(self())),
+        quote(do: :erlang.make_ref()),
+        quote(do: :erlang.self()),
+        quote(do: :erlang.node()),
+        quote(do: :erlang.node(self()))
+      ]
+
+      for ast <- calls do
+        assert {:violation, "CRANK_PURITY_004", _, _} = Blacklist.match_call(ast)
+      end
+    end
+
+    test "matches process-registry and VM ambient state calls" do
+      calls = [
+        quote(do: Process.alive?(self())),
+        quote(do: Process.list()),
+        quote(do: Process.registered()),
+        quote(do: Process.whereis(:worker)),
+        quote(do: Process.register(self(), :worker)),
+        quote(do: Process.unregister(:worker)),
+        quote(do: Process.flag(:priority, :normal)),
+        quote(do: :erlang.is_process_alive(self())),
+        quote(do: :erlang.processes()),
+        quote(do: :erlang.registered()),
+        quote(do: :erlang.whereis(:worker)),
+        quote(do: :erlang.register(:worker, self())),
+        quote(do: :erlang.unregister(:worker)),
+        quote(do: :erlang.process_flag(self(), :priority, :normal)),
+        quote(do: :erlang.system_info(:process_count)),
+        quote(do: :erlang.memory(:total)),
+        quote(do: :erlang.statistics(:run_queue))
+      ]
+
+      for ast <- calls do
+        assert {:violation, "CRANK_PURITY_006", _, _} = Blacklist.match_call(ast)
+      end
+    end
+
+    test "matches application configuration mutations" do
+      calls = [
+        quote(do: Application.put_env(:app, :key, :value)),
+        quote(do: Application.delete_env(:app, :key)),
+        quote(do: :application.set_env(:app, :key, :value)),
+        quote(do: :application.unset_env(:app, :key))
+      ]
+
+      for ast <- calls do
+        assert {:violation, "CRANK_PURITY_006", _, _} = Blacklist.match_call(ast)
+      end
+    end
+
     test "matches String.to_atom/1" do
       ast = quote do: String.to_atom("foo")
       assert {:violation, "CRANK_PURITY_006", _, _} = Blacklist.match_call(ast)

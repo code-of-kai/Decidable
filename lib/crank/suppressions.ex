@@ -4,9 +4,10 @@ defmodule Crank.Suppressions do
   `# crank-allow:` comments that silence AST-level violations from Credo
   (Phase 1.1) and the `@before_compile` check (Phase 1.3).
 
-  Layer B (topology) suppression lives in the Boundary configuration; Layer C
-  (runtime trace) suppression is the `:allow` opt on `Crank.PropertyTest`
-  and `Crank.PurityTrace`. This module concerns Layer A only.
+  Layer B (topology) suppression lives in the Boundary configuration. Layer C
+  call-trace suppression is the `:allow` opt on `Crank.PropertyTest` and
+  `Crank.PurityTrace`; resource and state-diff outcomes are not suppressible.
+  This module concerns Layer A only.
 
   ## Syntax
 
@@ -355,8 +356,16 @@ defmodule Crank.Suppressions do
 
     case entry.layer do
       :static_topology -> "Boundary configuration `:exceptions` entry"
-      :runtime -> "the `:allow` opt on `Crank.PropertyTest.assert_pure_turn/3`"
+      :runtime -> runtime_mechanism_hint(code)
       _ -> "the appropriate suppression mechanism for this layer"
+    end
+  end
+
+  defp runtime_mechanism_hint(code) do
+    if code in Catalog.suppressible_by(:layer_c) do
+      "the `:allow` opt on `Crank.PropertyTest.assert_pure_turn/3`"
+    else
+      "the code or the corresponding runtime limit/check option; this outcome is not suppressible"
     end
   end
 end

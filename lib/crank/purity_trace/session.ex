@@ -7,6 +7,7 @@ defmodule Crank.PurityTrace.Session do
   # attach separately. Step results are strictly `{:cont, next} | {:halt, payload}`.
   # The parent prefix includes the initial machine, matching PropertyTest acc-before.
 
+  alias Crank.Check.Blacklist
   alias Crank.Errors
   alias Crank.PurityTrace
   alias Crank.PurityTrace.Coordinator
@@ -15,16 +16,24 @@ defmodule Crank.PurityTrace.Session do
   @default_timeout 1_000
   @default_max_heap_size_bytes 10_000_000
   @flush_timeout_ms 5_000
+  @default_prefix_tracker :crank_default_prefix_tracker
+  @required_target :crank_required_trace_target
+  @unobservable_exact_targets [
+    {:erlang, :get, 1},
+    {:erlang, :apply, 2},
+    {:erlang, :apply, 3},
+    {Kernel, :apply, 2},
+    {Kernel, :apply, 3}
+  ]
 
   @spec trace((-> term()), keyword()) :: Crank.PurityTrace.result()
   def trace(fun, opts) when is_function(fun, 0) do
     timeout = Keyword.get(opts, :timeout, @default_timeout)
     max_heap_bytes = Keyword.get(opts, :max_heap_size, @default_max_heap_size_bytes)
-    forbidden = Keyword.get(opts, :forbidden_modules, PurityTrace.default_forbidden_targets())
-    allow = Keyword.get(opts, :allow, [])
+    forbidden = forbidden_targets(opts)
+    allow = opts |> Keyword.get(:allow, []) |> normalize_allow!()
     check_atom_table = Keyword.get(opts, :atom_table_check, false)
 
-    validate_allow!(allow)
     emit_allow_telemetry(allow)
 
     parent = self()
@@ -32,20 +41,24 @@ defmodule Crank.PurityTrace.Session do
 
     Enum.each(forbidden, &preload_target/1)
     coordinator = required_coordinator!()
-    {:ok, guardian, op_ref} = Guardian.start(parent, coordinator)
+    {guardian, op_ref} = start_guardian!(parent, coordinator)
     gmon = Process.monitor(guardian)
 
     try do
-      {session, worker, gen} =
+      {worker, gen, result_ref} =
         Guardian.setup(guardian, parent, forbidden, fun, heap_words, check_atom_table)
 
       collect_attached(worker, %{
-        session: session,
+        coordinator: coordinator,
+        op_ref: op_ref,
         timeout: timeout,
         allow: allow,
+        check_atom_table: check_atom_table,
         guardian: guardian,
         gen: gen,
-        gmon: gmon
+        result_ref: result_ref,
+        gmon: gmon,
+        default_prefix_tracker: prefix_tracker(forbidden)
       })
     after
       barrier_close(coordinator, op_ref, guardian, gmon)
@@ -69,11 +82,9 @@ defmodule Crank.PurityTrace.Session do
       when is_list(events) and is_function(step, 2) do
     timeout = Keyword.get(opts, :timeout, @default_timeout)
     max_heap_bytes = Keyword.get(opts, :max_heap_size, @default_max_heap_size_bytes)
-    forbidden = Keyword.get(opts, :forbidden_modules, PurityTrace.default_forbidden_targets())
-    allow = Keyword.get(opts, :allow, [])
+    forbidden = forbidden_targets(opts)
+    allow = opts |> Keyword.get(:allow, []) |> normalize_allow!()
     check_atom_table = Keyword.get(opts, :atom_table_check, false)
-
-    validate_allow!(allow)
 
     parent = self()
     heap_words = div(max_heap_bytes, :erlang.system_info(:wordsize))
@@ -82,11 +93,11 @@ defmodule Crank.PurityTrace.Session do
     Enum.each(forbidden, &preload_target/1)
     emit_allow_telemetry(allow)
     coordinator = required_coordinator!()
-    {:ok, guardian, op_ref} = Guardian.start(parent, coordinator)
+    {guardian, op_ref} = start_guardian!(parent, coordinator)
     gmon = Process.monitor(guardian)
 
     try do
-      {session, first_worker, gen} =
+      {first_worker, gen, result_ref} =
         Guardian.setup(
           guardian,
           parent,
@@ -99,14 +110,17 @@ defmodule Crank.PurityTrace.Session do
       scan_from_attached(first, rest, initial, %{
         first_worker: first_worker,
         gen: gen,
+        result_ref: result_ref,
         step: step,
-        session: session,
+        coordinator: coordinator,
+        op_ref: op_ref,
         heap_words: heap_words,
         check_atom_table: check_atom_table,
         timeout: timeout,
         allow: allow,
         guardian: guardian,
-        gmon: gmon
+        gmon: gmon,
+        default_prefix_tracker: prefix_tracker(forbidden)
       })
     after
       barrier_close(coordinator, op_ref, guardian, gmon)
@@ -129,31 +143,46 @@ defmodule Crank.PurityTrace.Session do
     end
   end
 
-  defp barrier_close(coordinator, op_ref, guardian, gmon) do
-    close_result =
-      try do
-        Coordinator.close(coordinator, op_ref, guardian)
-      catch
-        kind, reason ->
-          join_guardian(guardian, gmon)
-          :erlang.raise(kind, reason, __STACKTRACE__)
-      end
+  defp start_guardian!(caller, coordinator) do
+    case Guardian.start(caller, coordinator) do
+      {:ok, guardian, op_ref} ->
+        {guardian, op_ref}
 
-    join_guardian(guardian, gmon)
+      {:error, :coordinator_missing} ->
+        exit({:guardian_down, {:shutdown, :coordinator_down}})
 
-    case close_result do
-      :ok ->
-        :ok
-
-      {:error, :session_already_gone} ->
-        raise ArgumentError, "Coordinator.close found session already gone"
-
-      other ->
-        raise ArgumentError, "Coordinator.close failed: #{inspect(other)}"
+      {:error, reason} ->
+        raise ArgumentError, "PurityTrace Guardian failed to start: #{inspect(reason)}"
     end
   end
 
-  defp join_guardian(guardian, gmon) do
+  defp barrier_close(coordinator, op_ref, guardian, gmon) do
+    case committed_close(coordinator, op_ref, guardian) do
+      :ok ->
+        join_committed(guardian, gmon)
+        :ok
+
+      {:error, :session_already_gone} ->
+        join_committed(guardian, gmon)
+        raise ArgumentError, "Coordinator.close found session already gone"
+
+      {:error, other} ->
+        join_committed(guardian, gmon)
+        raise ArgumentError, "Coordinator.close failed: #{inspect(other)}"
+
+      {:unavailable, reason} ->
+        await_failed_close(guardian, gmon, reason)
+    end
+  end
+
+  defp committed_close(coordinator, op_ref, guardian) do
+    Coordinator.close(coordinator, op_ref, guardian)
+  catch
+    :exit, reason ->
+      {:unavailable, reason}
+  end
+
+  defp join_committed(guardian, gmon) do
     if Process.alive?(guardian) do
       try do
         GenServer.stop(guardian, :normal, :infinity)
@@ -166,13 +195,24 @@ defmodule Crank.PurityTrace.Session do
       {:DOWN, ^gmon, :process, ^guardian, :killed} ->
         exit(:killed)
 
-      {:DOWN, ^gmon, :process, ^guardian, reason}
-      when reason in [:normal, :shutdown] or
-             (is_tuple(reason) and elem(reason, 0) == :shutdown) ->
+      {:DOWN, ^gmon, :process, ^guardian, {:shutdown, :coordinator_down}} ->
+        :ok
+
+      {:DOWN, ^gmon, :process, ^guardian, reason} when reason in [:normal, :shutdown] ->
         :ok
 
       {:DOWN, ^gmon, :process, ^guardian, reason} ->
         exit({:guardian_down, reason})
+    end
+  end
+
+  defp await_failed_close(guardian, gmon, original) do
+    receive do
+      {:DOWN, ^gmon, :process, ^guardian, {:shutdown, :coordinator_down}} ->
+        exit({:guardian_down, {:shutdown, :coordinator_down}})
+
+      {:DOWN, ^gmon, :process, ^guardian, _reason} ->
+        exit({:close_failed, original})
     end
   end
 
@@ -206,8 +246,13 @@ defmodule Crank.PurityTrace.Session do
            ctx.heap_words,
            ctx.check_atom_table
          ) do
-      {worker, gen} when is_pid(worker) and is_integer(gen) ->
-        decide_step(collect_attached(worker, %{ctx | gen: gen}), event, acc)
+      {worker, gen, result_ref}
+      when is_pid(worker) and is_integer(gen) and is_reference(result_ref) ->
+        decide_step(
+          collect_attached(worker, %{ctx | gen: gen, result_ref: result_ref}),
+          event,
+          acc
+        )
 
       other ->
         raise ArgumentError, "Guardian.replace failed: #{inspect(other)}"
@@ -241,14 +286,231 @@ defmodule Crank.PurityTrace.Session do
     monitor_ref = Process.monitor(worker)
 
     try do
-      send(worker, :start)
-      collect_loop(worker, monitor_ref, ctx, [])
+      start_worker_deadline!(worker, ctx)
+      collect_loop(worker, monitor_ref, ctx, [], :no_result, false)
     after
       Process.demonitor(monitor_ref, [:flush])
     end
   end
 
+  defp start_worker_deadline!(worker, ctx) do
+    case Guardian.start_current(
+           ctx.guardian,
+           ctx.gen,
+           worker,
+           ctx.result_ref,
+           ctx.timeout
+         ) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        raise ArgumentError, "Guardian.start_current rejected: #{inspect(reason)}"
+    end
+  end
+
   # ── Pattern setup ─────────────────────────────────────────────────────────
+
+  defp forbidden_targets(opts) do
+    case {Keyword.fetch(opts, :forbidden_modules),
+          Keyword.fetch(opts, :additional_forbidden_modules)} do
+      {{:ok, _targets}, {:ok, _additional}} ->
+        raise ArgumentError,
+              ":forbidden_modules and :additional_forbidden_modules are mutually exclusive"
+
+      {{:ok, targets}, :error} when is_list(targets) ->
+        targets
+        |> Enum.map(&normalize_forbidden_target!/1)
+        |> Enum.uniq()
+
+      {{:ok, invalid}, :error} ->
+        raise ArgumentError,
+              ":forbidden_modules must be a list of modules or MFA tuples, got: #{inspect(invalid)}"
+
+      {:error, {:ok, additional}} when is_list(additional) ->
+        default_targets(additional)
+
+      {:error, {:ok, invalid}} ->
+        raise ArgumentError,
+              ":additional_forbidden_modules must be a list of modules or MFA tuples, got: #{inspect(invalid)}"
+
+      {:error, :error} ->
+        default_targets([])
+    end
+  end
+
+  defp default_targets(additional) do
+    defaults =
+      PurityTrace.default_forbidden_targets()
+      |> Enum.map(&normalize_forbidden_target!/1)
+      |> Enum.uniq()
+
+    required =
+      additional
+      |> Enum.map(&normalize_forbidden_target!/1)
+      |> Enum.uniq()
+      |> Enum.reject(&(&1 in defaults))
+      |> Enum.map(&{@required_target, &1})
+
+    [{@default_prefix_tracker, make_ref()} | defaults ++ required]
+  end
+
+  defp normalize_forbidden_target!({System, :os_time, arity}) do
+    normalize_forbidden_target!({:os, :system_time, arity})
+  end
+
+  defp normalize_forbidden_target!({System, function, arity})
+       when function in [:system_time, :monotonic_time, :unique_integer, :time_offset] do
+    normalize_forbidden_target!({:erlang, function, arity})
+  end
+
+  defp normalize_forbidden_target!({Kernel, :make_ref, arity}),
+    do: normalize_forbidden_target!({:erlang, :make_ref, arity})
+
+  defp normalize_forbidden_target!({Kernel, :send, arity}),
+    do: normalize_forbidden_target!({:erlang, :send, arity})
+
+  defp normalize_forbidden_target!({Kernel, :spawn, arity}) when arity in [1, 3],
+    do: normalize_forbidden_target!({:erlang, :spawn, arity})
+
+  defp normalize_forbidden_target!({Kernel, :spawn_monitor, 1}),
+    do: normalize_forbidden_target!({:erlang, :spawn_monitor, 1})
+
+  defp normalize_forbidden_target!({Kernel, :spawn_monitor, 3}),
+    do: normalize_forbidden_target!({:erlang, :spawn_monitor, 3})
+
+  defp normalize_forbidden_target!({Kernel, :spawn_link, arity}) when arity in [1, 3],
+    do: normalize_forbidden_target!({:erlang, :spawn_link, arity})
+
+  defp normalize_forbidden_target!({Kernel, :exit, 1}),
+    do: normalize_forbidden_target!({:erlang, :exit, 1})
+
+  defp normalize_forbidden_target!({Kernel, :throw, 1}),
+    do: normalize_forbidden_target!({:erlang, :throw, 1})
+
+  defp normalize_forbidden_target!({Process, :get, 0}),
+    do: normalize_forbidden_target!({:erlang, :get, 0})
+
+  defp normalize_forbidden_target!({Process, :get, :_} = target),
+    do: reject_ambiguous_target!(target, [0, 1, 2])
+
+  defp normalize_forbidden_target!({Process, :alive?, arity}),
+    do: normalize_forbidden_target!({:erlang, :is_process_alive, arity})
+
+  defp normalize_forbidden_target!({Process, :list, arity}),
+    do: normalize_forbidden_target!({:erlang, :processes, arity})
+
+  defp normalize_forbidden_target!({Process, :registered, arity}),
+    do: normalize_forbidden_target!({:erlang, :registered, arity})
+
+  defp normalize_forbidden_target!({Process, :whereis, arity}),
+    do: normalize_forbidden_target!({:erlang, :whereis, arity})
+
+  defp normalize_forbidden_target!({Process, :register, arity}),
+    do: normalize_forbidden_target!({:erlang, :register, arity})
+
+  defp normalize_forbidden_target!({Process, :unregister, arity}),
+    do: normalize_forbidden_target!({:erlang, :unregister, arity})
+
+  defp normalize_forbidden_target!({Process, :info, arity}),
+    do: normalize_forbidden_target!({:erlang, :process_info, arity})
+
+  defp normalize_forbidden_target!({Process, :group_leader, arity}),
+    do: normalize_forbidden_target!({:erlang, :group_leader, arity})
+
+  defp normalize_forbidden_target!({Process, :flag, arity}),
+    do: normalize_forbidden_target!({:erlang, :process_flag, arity})
+
+  defp normalize_forbidden_target!({Process, :get_keys, arity}),
+    do: normalize_forbidden_target!({:erlang, :get_keys, arity})
+
+  defp normalize_forbidden_target!({Process, :put, arity}),
+    do: normalize_forbidden_target!({:erlang, :put, arity})
+
+  defp normalize_forbidden_target!({Process, :delete, arity}),
+    do: normalize_forbidden_target!({:erlang, :erase, arity})
+
+  defp normalize_forbidden_target!({Process, function, arity})
+       when function in [
+              :read_timer,
+              :cancel_timer,
+              :link,
+              :unlink,
+              :send,
+              :send_after,
+              :exit,
+              :alias,
+              :unalias
+            ],
+       do: normalize_forbidden_target!({:erlang, function, arity})
+
+  defp normalize_forbidden_target!({Process, :monitor, 1}),
+    do: normalize_forbidden_target!({:erlang, :monitor, 2})
+
+  defp normalize_forbidden_target!({Process, :monitor, 2}),
+    do: normalize_forbidden_target!({:erlang, :monitor, 3})
+
+  defp normalize_forbidden_target!({Process, :monitor, :_} = target),
+    do: reject_ambiguous_target!(target, [1, 2])
+
+  defp normalize_forbidden_target!({Process, :demonitor, 2}),
+    do: normalize_forbidden_target!({:erlang, :demonitor, 2})
+
+  defp normalize_forbidden_target!({Process, :spawn, 2}),
+    do: normalize_forbidden_target!({:erlang, :spawn_opt, 2})
+
+  defp normalize_forbidden_target!({Process, :spawn, 4}),
+    do: normalize_forbidden_target!({:erlang, :spawn_opt, 4})
+
+  defp normalize_forbidden_target!({Process, :spawn, :_} = target),
+    do: reject_ambiguous_target!(target, [2, 4])
+
+  defp normalize_forbidden_target!(target) when target in @unobservable_exact_targets do
+    reject_unobservable_target!(target)
+  end
+
+  defp normalize_forbidden_target!({module, function, arity} = target)
+       when module in [Kernel, :erlang] and is_atom(function) and is_integer(arity) and arity >= 0 do
+    if :erl_internal.guard_bif(function, arity) do
+      reject_unobservable_target!(target)
+    else
+      target
+    end
+  end
+
+  defp normalize_forbidden_target!(module) when is_atom(module), do: module
+
+  defp normalize_forbidden_target!({module, function, arity} = target)
+       when is_atom(module) and is_atom(function) and
+              (arity == :_ or (is_integer(arity) and arity >= 0)),
+       do: target
+
+  defp normalize_forbidden_target!(invalid) do
+    raise ArgumentError,
+          "invalid forbidden trace target #{inspect(invalid)}; expected a module or {module, function, arity | :_}"
+  end
+
+  defp reject_unobservable_target!(target) do
+    raise ArgumentError,
+          "forbidden trace target #{inspect(target)} is not runtime-observable in compiled code; use Crank.Domain.Pure static checks for this call"
+  end
+
+  defp reject_ambiguous_target!(target, arities) do
+    suggestions = Enum.map_join(arities, ", ", &inspect(put_elem(target, 2, &1)))
+
+    raise ArgumentError,
+          "forbidden trace target #{inspect(target)} has no single runtime-observable wildcard; use exact targets: #{suggestions}"
+  end
+
+  defp prefix_tracker(forbidden) do
+    Enum.find_value(forbidden, fn
+      {@default_prefix_tracker, token} when is_reference(token) -> token
+      _other -> nil
+    end)
+  end
+
+  defp preload_target({@default_prefix_tracker, token}) when is_reference(token), do: :ok
+  defp preload_target({@required_target, target}), do: preload_target(target)
 
   # Split into (a) `preload_target` — runs in the caller's process,
   # uses `:erlang.module_loaded/1` (BIF, no roundtrip) before falling
@@ -271,103 +533,236 @@ defmodule Crank.PurityTrace.Session do
 
   # ── Collection loop ───────────────────────────────────────────────────────
 
-  defp collect_loop(worker, monitor_ref, ctx, trace_acc) do
-    deadline = compute_deadline(ctx.timeout)
-    do_collect(worker, monitor_ref, deadline, trace_acc, ctx)
-  end
-
-  # `:infinity` is a valid Erlang timeout shape and was previously
-  # accepted by the `receive ... after timeout` form. Preserve that
-  # contract: when no deadline is configured, we still iterate but
-  # the after-clause uses `:infinity` directly.
-  defp compute_deadline(:infinity), do: :infinity
-
-  defp compute_deadline(timeout) when is_integer(timeout) and timeout >= 0,
-    do: monotonic_ms() + timeout
-
-  # Each iteration computes the *remaining* time until the absolute
-  # deadline rather than using the original timeout. Without this, a
-  # user fun that emits traced calls forever resets the after-clock on
-  # every message and the timeout path is unreachable. With absolute
-  # deadlines, the timeout fires regardless of trace volume.
-  defp do_collect(worker, monitor_ref, deadline, trace_acc, ctx) do
-    remaining = remaining_ms(deadline)
-    %{guardian: guardian, gmon: gmon} = ctx
+  # Guardian owns the deadline and kills the exact generation even when this
+  # collector is suspended. The outer selective receive skips any call/GC
+  # backlog to consume authenticated result/DOWN evidence first; the inner
+  # receive consumes one trace event only when no terminal evidence is queued.
+  defp collect_loop(worker, monitor_ref, ctx, trace_acc, result, heap_limit_hit?) do
+    %{guardian: guardian, gmon: gmon, result_ref: result_ref} = ctx
 
     receive do
-      {:trace, ^worker, :call, mfa} ->
-        do_collect(worker, monitor_ref, deadline, [{:call, mfa} | trace_acc], ctx)
-
-      {:trace, ^worker, :return_to, _} ->
-        do_collect(worker, monitor_ref, deadline, trace_acc, ctx)
+      {:crank_trace_result, ^result_ref, ^worker, captured, dict_before, dict_after, atom_before,
+       atom_after, sensitive_before_reset, completed_at} ->
+        collect_result(
+          worker,
+          monitor_ref,
+          ctx,
+          trace_acc,
+          result,
+          heap_limit_hit?,
+          {captured, dict_before, dict_after, atom_before, atom_after, sensitive_before_reset,
+           completed_at}
+        )
 
       {:DOWN, ^gmon, :process, ^guardian, reason} ->
         send(self(), {:DOWN, gmon, :process, guardian, reason})
         exit(killed_or_guardian_down(reason))
 
       {:DOWN, ^monitor_ref, :process, ^worker, reason} ->
-        finalize_worker_down(worker, monitor_ref, reason, trace_acc, ctx)
+        finalize_worker_down(
+          worker,
+          monitor_ref,
+          reason,
+          result,
+          trace_acc,
+          heap_limit_hit?,
+          ctx
+        )
     after
-      remaining ->
-        timeout_collect(worker, monitor_ref, trace_acc, ctx)
+      0 -> receive_trace(worker, monitor_ref, ctx, trace_acc, result, heap_limit_hit?)
     end
   end
 
-  defp finalize_worker_down(worker, _monitor_ref, reason, trace_acc, ctx) do
-    %{guardian: guardian, gmon: gmon, gen: gen, allow: allow, session: session} = ctx
+  defp receive_trace(worker, monitor_ref, ctx, trace_acc, result, heap_limit_hit?) do
+    %{
+      guardian: guardian,
+      gmon: gmon,
+      result_ref: result_ref,
+      default_prefix_tracker: prefix_tracker
+    } = ctx
 
-    case flush_trace(session, worker) do
-      :ok ->
-        exit_if_guardian_dead(guardian, gmon)
-        :ok = Guardian.retire(guardian, gen, worker)
-        final_trace = drain_trace(worker, trace_acc)
-        finalize_down(reason, Enum.reverse(final_trace), allow, guardian)
+    receive do
+      {:trace, ^worker, :call, {m, f, a}, ^prefix_tracker}
+      when not is_nil(prefix_tracker) and is_atom(m) and is_atom(f) and is_integer(a) and a >= 0 ->
+        collect_loop(
+          worker,
+          monitor_ref,
+          ctx,
+          maybe_collect_cold_prefix_call(trace_acc, {m, f, a}),
+          result,
+          heap_limit_hit?
+        )
 
-      :timeout ->
-        exit_if_guardian_dead(guardian, gmon)
-        final_trace = drain_trace(worker, trace_acc)
-        {:resource_exhausted, :trace_sync_timeout, Enum.reverse(final_trace)}
+      {:trace, ^worker, :call, mfa} ->
+        collect_loop(
+          worker,
+          monitor_ref,
+          ctx,
+          [{:call, mfa} | trace_acc],
+          result,
+          heap_limit_hit?
+        )
+
+      {:trace, ^worker, :return_to, return_mfa} ->
+        collect_loop(
+          worker,
+          monitor_ref,
+          ctx,
+          reconcile_return_to(trace_acc, return_mfa),
+          result,
+          heap_limit_hit?
+        )
+
+      {:trace, ^worker, :gc_max_heap_size, _info} ->
+        collect_loop(worker, monitor_ref, ctx, trace_acc, result, true)
+
+      {:trace, ^worker, gc_event, _info}
+      when gc_event in [:gc_minor_end, :gc_major_end] ->
+        collect_loop(worker, monitor_ref, ctx, trace_acc, result, false)
+
+      {:trace, ^worker, gc_event, _info}
+      when gc_event in [:gc_minor_start, :gc_major_start] ->
+        collect_loop(worker, monitor_ref, ctx, trace_acc, result, heap_limit_hit?)
+
+      {:crank_trace_result, ^result_ref, ^worker, captured, dict_before, dict_after, atom_before,
+       atom_after, sensitive_before_reset, completed_at} ->
+        collect_result(
+          worker,
+          monitor_ref,
+          ctx,
+          trace_acc,
+          result,
+          heap_limit_hit?,
+          {captured, dict_before, dict_after, atom_before, atom_after, sensitive_before_reset,
+           completed_at}
+        )
+
+      {:DOWN, ^gmon, :process, ^guardian, reason} ->
+        send(self(), {:DOWN, gmon, :process, guardian, reason})
+        exit(killed_or_guardian_down(reason))
+
+      {:DOWN, ^monitor_ref, :process, ^worker, reason} ->
+        finalize_worker_down(
+          worker,
+          monitor_ref,
+          reason,
+          result,
+          trace_acc,
+          heap_limit_hit?,
+          ctx
+        )
     end
   end
 
-  defp timeout_collect(worker, monitor_ref, trace_acc, ctx) do
-    %{guardian: guardian, gmon: gmon, gen: gen, session: session} = ctx
+  defp collect_result(
+         worker,
+         monitor_ref,
+         ctx,
+         trace_acc,
+         :no_result,
+         heap_limit_hit?,
+         payload
+       ) do
+    collect_loop(
+      worker,
+      monitor_ref,
+      ctx,
+      trace_acc,
+      {:result, payload},
+      heap_limit_hit?
+    )
+  end
+
+  defp collect_result(
+         _worker,
+         _monitor_ref,
+         _ctx,
+         _trace_acc,
+         {:result, _payload},
+         _heap_limit_hit?,
+         _duplicate
+       ) do
+    exit({:worker_protocol, :duplicate_result})
+  end
+
+  defp finalize_worker_down(
+         worker,
+         _monitor_ref,
+         reason,
+         result,
+         trace_acc,
+         heap_limit_hit?,
+         ctx
+       ) do
+    %{guardian: guardian, gmon: gmon, allow: allow} = ctx
+
+    retirement = retire_trace(ctx, worker, result)
     exit_if_guardian_dead(guardian, gmon)
-    await_killed_worker(worker, monitor_ref, guardian, gmon, gen)
+    {final_trace, heap_limit_hit?} = drain_trace(worker, trace_acc, heap_limit_hit?, ctx)
 
-    case flush_trace(session, worker) do
-      :ok ->
-        exit_if_guardian_dead(guardian, gmon)
-        :ok = Guardian.retire(guardian, gen, worker)
+    final_trace =
+      final_trace
+      |> Enum.reverse()
+      |> normalize_terminal_trace(reason, result, ctx.check_atom_table)
 
-      _ ->
-        exit_if_guardian_dead(guardian, gmon)
+    cond do
+      reason == :killed and heap_limit_hit? ->
+        {:resource_exhausted, :heap, final_trace}
+
+      retirement_deadline_status(retirement) == :expired ->
+        {:resource_exhausted, :timeout, final_trace}
+
+      preserve_captured_exception?(result, retirement) ->
+        finalize_down(
+          reason,
+          result,
+          final_trace,
+          allow,
+          guardian,
+          heap_limit_hit?
+        )
+
+      match?({:ok, :within_deadline}, retirement) ->
+        finalize_down(
+          reason,
+          result,
+          final_trace,
+          allow,
+          guardian,
+          heap_limit_hit?
+        )
+
+      match?({:timeout, :within_deadline}, retirement) ->
+        {:resource_exhausted, :trace_sync_timeout, final_trace}
+
+      match?({{:error, _reason}, :within_deadline}, retirement) ->
+        {{:error, retirement_reason}, :within_deadline} = retirement
+        raise ArgumentError, "Guardian.retire failed: #{inspect(retirement_reason)}"
     end
-
-    final_trace = drain_trace(worker, trace_acc)
-    {:resource_exhausted, :timeout, Enum.reverse(final_trace)}
   end
 
-  defp await_killed_worker(worker, monitor_ref, guardian, gmon, gen) do
-    case Guardian.kill_current(guardian, gen, worker) do
-      :ok ->
-        receive do
-          {:DOWN, ^gmon, :process, ^guardian, reason} ->
-            send(self(), {:DOWN, gmon, :process, guardian, reason})
-            exit(killed_or_guardian_down(reason))
+  defp retirement_deadline_status({_attestation, deadline_status}), do: deadline_status
 
-          {:DOWN, ^monitor_ref, :process, ^worker, _} ->
-            :ok
-        end
+  defp captured_exception?(
+         {:result,
+          {{:raised, _kind, _reason, _stacktrace}, _dict_before, _dict_after, _atom_before,
+           _atom_after, _sensitive_before_reset, _completed_at}}
+       ),
+       do: true
 
-      {:error, reason} ->
-        raise ArgumentError,
-              "Guardian.kill_current rejected (#{inspect(reason)}) for #{inspect(worker)}"
-    end
+  defp captured_exception?(_result), do: false
+
+  defp preserve_captured_exception?(result, retirement) do
+    captured_exception?(result) and attestation_only_or_successful?(retirement)
   end
 
-  defp remaining_ms(:infinity), do: :infinity
-  defp remaining_ms(deadline), do: max(deadline - monotonic_ms(), 0)
+  defp attestation_only_or_successful?({:ok, :within_deadline}), do: true
+  defp attestation_only_or_successful?({:timeout, :within_deadline}), do: true
+
+  defp attestation_only_or_successful?({{:error, :trace_delivery_failed}, :within_deadline}),
+    do: true
+
+  defp attestation_only_or_successful?(_retirement), do: false
 
   defp monotonic_ms, do: :erlang.monotonic_time(:millisecond)
 
@@ -384,46 +779,186 @@ defmodule Crank.PurityTrace.Session do
   # would be unreliable. `[:crank, :purity_trace, :flush_timeout]`
   # telemetry still fires for monitoring/debugging.
   @flush_timeout_ms 5_000
-  defp flush_trace(session, worker) do
-    # `:trace.delivered/2` posts the reply `{:trace_delivered, worker, ref}`
-    # to the caller's mailbox. Call it directly from this process (not
-    # through the coordinator), or the reply ends up in the wrong inbox.
-    flush_ref = :trace.delivered(session, worker)
+  defp retire_trace(ctx, worker, result) do
     started_at = monotonic_ms()
 
-    receive do
-      {:trace_delivered, ^worker, ^flush_ref} -> :ok
-    after
-      @flush_timeout_ms ->
+    case guardian_retire(ctx, worker, completion_time(result)) do
+      {:ok, deadline_status} ->
+        {:ok, deadline_status}
+
+      {:timeout, deadline_status} ->
         :telemetry.execute(
           [:crank, :purity_trace, :flush_timeout],
           %{elapsed_ms: monotonic_ms() - started_at},
-          %{worker: worker, session: session, timeout_ms: @flush_timeout_ms}
+          %{worker: worker, timeout_ms: @flush_timeout_ms}
         )
 
-        :timeout
+        {:timeout, deadline_status}
+
+      {{:error, reason}, deadline_status} ->
+        {{:error, reason}, deadline_status}
     end
   end
 
-  defp drain_trace(worker, acc) do
-    receive do
-      {:trace, ^worker, :call, mfa} ->
-        drain_trace(worker, [{:call, mfa} | acc])
+  defp completion_time(:no_result), do: :no_completion
 
-      {:trace, ^worker, :return_to, _} ->
-        drain_trace(worker, acc)
+  defp completion_time(
+         {:result,
+          {_captured, _dict_before, _dict_after, _atom_before, _atom_after,
+           _sensitive_before_reset, completed_at}}
+       ),
+       do: completed_at
+
+  defp guardian_retire(ctx, worker, completion) do
+    Guardian.retire(ctx.guardian, ctx.gen, worker, ctx.result_ref, completion)
+  catch
+    :exit, reason ->
+      exit_if_guardian_dead(ctx.guardian, ctx.gmon)
+      exit(reason)
+  end
+
+  defp drain_trace(worker, acc, heap_limit_hit?, ctx) do
+    prefix_tracker = ctx.default_prefix_tracker
+
+    receive do
+      {:trace, ^worker, :call, {m, f, a}, ^prefix_tracker}
+      when not is_nil(prefix_tracker) and is_atom(m) and is_atom(f) and is_integer(a) and a >= 0 ->
+        drain_trace(
+          worker,
+          maybe_collect_cold_prefix_call(acc, {m, f, a}),
+          heap_limit_hit?,
+          ctx
+        )
+
+      {:trace, ^worker, :call, mfa} ->
+        drain_trace(worker, [{:call, mfa} | acc], heap_limit_hit?, ctx)
+
+      {:trace, ^worker, :return_to, return_mfa} ->
+        drain_trace(worker, reconcile_return_to(acc, return_mfa), heap_limit_hit?, ctx)
+
+      {:trace, ^worker, :gc_max_heap_size, _info} ->
+        drain_trace(worker, acc, true, ctx)
+
+      {:trace, ^worker, gc_event, _info}
+      when gc_event in [:gc_minor_end, :gc_major_end] ->
+        drain_trace(worker, acc, false, ctx)
+
+      {:trace, ^worker, gc_event, _info}
+      when gc_event in [:gc_minor_start, :gc_major_start] ->
+        drain_trace(worker, acc, heap_limit_hit?, ctx)
     after
-      0 -> acc
+      0 -> {acc, heap_limit_hit?}
+    end
+  end
+
+  defp maybe_collect_cold_prefix_call(acc, {m, f, a}) do
+    if Blacklist.runtime_prefix_module?(m), do: [{:call, {m, f, a}} | acc], else: acc
+  end
+
+  defp normalize_terminal_trace(
+         trace,
+         _reason,
+         {:result,
+          {_captured, _dict_before, _dict_after, _atom_before, _atom_after,
+           sensitive_before_reset, _completed_at}},
+         check_atom_table
+       ),
+       do: normalize_worker_trace(trace, check_atom_table, sensitive_before_reset)
+
+  defp normalize_terminal_trace(trace, _reason, _result, check_atom_table),
+    do: normalize_partial_worker_trace(trace, check_atom_table)
+
+  defp normalize_worker_trace(trace, check_atom_table, sensitive_before_reset) do
+    trace = strip_last(trace, {:call, {:erlang, :monotonic_time, 0}})
+    trace = maybe_strip_sensitive_reset(trace, sensitive_before_reset)
+    trace = strip_wrapper_pair(trace, {:call, {:erlang, :get_keys, 0}})
+
+    if check_atom_table do
+      strip_wrapper_pair(trace, {:call, {:erlang, :system_info, 1}})
+    else
+      trace
+    end
+  end
+
+  defp maybe_strip_sensitive_reset(trace, false),
+    do: strip_last(trace, {:call, {:erlang, :process_flag, 2}})
+
+  defp maybe_strip_sensitive_reset(trace, true), do: trace
+
+  defp normalize_partial_worker_trace(trace, check_atom_table) do
+    trace = strip_first(trace, {:call, {:erlang, :get_keys, 0}})
+
+    if check_atom_table do
+      strip_first(trace, {:call, {:erlang, :system_info, 1}})
+    else
+      trace
+    end
+  end
+
+  defp reconcile_return_to(
+         [{:call, {:persistent_term, :get, arity}} | rest],
+         {loader, _function, _return_arity}
+       )
+       when arity in [1, 2] and loader in [:code_server, :erl_prim_loader],
+       do: rest
+
+  defp reconcile_return_to(
+         [{:call, {:erlang, :whereis, 1}} | rest],
+         {loader, _function, _return_arity}
+       )
+       when loader in [:code_server, :erl_prim_loader, :error_handler],
+       do: rest
+
+  defp reconcile_return_to(trace, _return_mfa), do: trace
+
+  defp strip_first(trace, target) do
+    case Enum.split_while(trace, &(&1 != target)) do
+      {_before, []} -> trace
+      {before, [_target | rest]} -> before ++ rest
+    end
+  end
+
+  defp strip_last(trace, target) do
+    trace
+    |> Enum.reverse()
+    |> strip_first(target)
+    |> Enum.reverse()
+  end
+
+  defp strip_wrapper_pair(trace, target) do
+    indexes =
+      trace
+      |> Enum.with_index()
+      |> Enum.flat_map(fn
+        {^target, index} -> [index]
+        {_event, _index} -> []
+      end)
+
+    case indexes do
+      [first, second | rest] ->
+        last = List.last(rest, second)
+
+        trace
+        |> Enum.with_index()
+        |> Enum.reject(fn {_event, index} -> index in [first, last] end)
+        |> Enum.map(&elem(&1, 0))
+
+      _ ->
+        trace
     end
   end
 
   # ── Verdict construction ──────────────────────────────────────────────────
 
   defp finalize_down(
-         {:crank_trace_result, captured, dict_before, dict_after, atom_before, atom_after},
+         _reason,
+         {:result,
+          {captured, dict_before, dict_after, atom_before, atom_after, _sensitive_before_reset,
+           _completed_at}},
          trace,
          allow,
-         _guardian
+         _guardian,
+         _heap_limit_hit?
        ) do
     case captured do
       {:ok, result} ->
@@ -440,7 +975,7 @@ defmodule Crank.PurityTrace.Session do
 
   # The BEAM kills the worker with reason `:killed` when the
   # `Process.flag(:max_heap_size, %{kill: true})` cap is hit.
-  defp finalize_down(:killed, trace, _allow, guardian) do
+  defp finalize_down(:killed, :no_result, trace, _allow, guardian, true) do
     if Process.alive?(guardian) do
       {:resource_exhausted, :heap, trace}
     else
@@ -448,11 +983,17 @@ defmodule Crank.PurityTrace.Session do
     end
   end
 
+  defp finalize_down(:killed, :no_result, _trace, _allow, _guardian, false), do: exit(:killed)
+
   # Shouldn't happen on supported releases — kept as a safety net for
   # any historical OTP that produced this shape. If we get here on a
   # current release, the worker died for a reason we did not expect;
   # propagate it so the failure is visible rather than masked.
-  defp finalize_down(reason, _trace, _allow, _guardian), do: exit(reason)
+  defp finalize_down(:normal, :no_result, _trace, _allow, _guardian, _heap_limit_hit?),
+    do: exit({:worker_protocol, :missing_result})
+
+  defp finalize_down(reason, :no_result, _trace, _allow, _guardian, _heap_limit_hit?),
+    do: exit(reason)
 
   defp killed_or_guardian_down(:killed), do: :killed
   defp killed_or_guardian_down(reason), do: {:guardian_down, reason}
@@ -463,9 +1004,6 @@ defmodule Crank.PurityTrace.Session do
         {:DOWN, ^gmon, :process, ^guardian, reason} ->
           send(self(), {:DOWN, gmon, :process, guardian, reason})
           exit(killed_or_guardian_down(reason))
-      after
-        0 ->
-          exit(:killed)
       end
     end
   end
@@ -474,7 +1012,7 @@ defmodule Crank.PurityTrace.Session do
     impurity = build_impurity_violations(trace, allow)
 
     diffs =
-      maybe_dict_violation(dict_before, dict_after) ++
+      maybe_dict_violation(MapSet.new(dict_before), MapSet.new(dict_after)) ++
         maybe_atom_violation(atom_before, atom_after)
 
     case impurity ++ diffs do
@@ -489,7 +1027,6 @@ defmodule Crank.PurityTrace.Session do
       {:call, {m, f, a}} -> [{m, f, normalize_arity(a)}]
       _ -> []
     end)
-    |> Enum.reject(&bookkeeping?/1)
     |> Enum.uniq()
     |> Enum.reject(fn mfa -> allowed?(mfa, allow) end)
     |> Enum.map(&build_violation/1)
@@ -498,13 +1035,7 @@ defmodule Crank.PurityTrace.Session do
   defp normalize_arity(args) when is_list(args), do: length(args)
   defp normalize_arity(arity) when is_integer(arity), do: arity
 
-  # The worker takes process-dict and atom-count snapshots after fun.() to
-  # produce the trace_001 / trace_002 diff signals. Those bookkeeping calls
-  # are themselves visible to the trace if a user-supplied forbidden list
-  # includes Process or :erlang. They are not violations of the user's code.
-  defp bookkeeping?({Process, :get_keys, _}), do: true
-  defp bookkeeping?({:erlang, :system_info, _}), do: true
-  defp bookkeeping?(_), do: false
+  defp allowed?({:erlang, :process_flag, 2}, _allow), do: false
 
   defp allowed?({m, f, a}, allow) do
     Enum.any?(allow, fn
@@ -573,12 +1104,14 @@ defmodule Crank.PurityTrace.Session do
 
   # ── Allow-list validation + telemetry ─────────────────────────────────────
 
-  defp validate_allow!(allow) do
-    Enum.each(allow, fn
-      {_m, _f, _a, opts} when is_list(opts) ->
+  defp normalize_allow!(allow) when is_list(allow) do
+    Enum.map(allow, fn
+      {m, f, a, opts} = entry
+      when is_atom(m) and is_atom(f) and
+             (a == :_ or (is_integer(a) and a >= 0)) and is_list(opts) ->
         case Keyword.fetch(opts, :reason) do
           {:ok, reason} when is_binary(reason) and reason != "" ->
-            :ok
+            normalize_allow_target(entry, m, f, a, opts)
 
           _ ->
             raise ArgumentError,
@@ -589,6 +1122,21 @@ defmodule Crank.PurityTrace.Session do
         raise ArgumentError,
               "Crank.PurityTrace :allow entry must be {module|:_, function|:_, arity|:_, [reason: ...]}, got: #{inspect(bad)}"
     end)
+  end
+
+  defp normalize_allow!(bad) do
+    raise ArgumentError,
+          "Crank.PurityTrace :allow must be a list, got: #{inspect(bad)}"
+  end
+
+  defp normalize_allow_target(entry, :_, _function, _arity, _opts), do: entry
+  defp normalize_allow_target(entry, _module, :_, _arity, _opts), do: entry
+
+  defp normalize_allow_target(_entry, module, function, arity, opts) do
+    {runtime_module, runtime_function, runtime_arity} =
+      normalize_forbidden_target!({module, function, arity})
+
+    {runtime_module, runtime_function, runtime_arity, opts}
   end
 
   defp emit_allow_telemetry(allow) do

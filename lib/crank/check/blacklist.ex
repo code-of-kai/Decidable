@@ -190,6 +190,136 @@ defmodule Crank.Check.Blacklist do
       message: "Process.delete inside turn/3 — carry state through memory"
     },
     %{
+      matcher: {:mfa_any_arity, {Process, :get_keys}},
+      code: "CRANK_PURITY_006",
+      message: "Process.get_keys inside turn/3 — process dictionary contents are ambient state"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :put}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.put inside turn/3 — carry state through memory, never via process dict"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :get}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.get inside turn/3 — process dictionary contents are ambient state"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :get_keys}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.get_keys inside turn/3 — process dictionary contents are ambient state"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :erase}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.erase inside turn/3 — carry state through memory, never via process dict"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :info}},
+      code: "CRANK_PURITY_006",
+      message: "Process.info inside turn/3 — process runtime state is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :process_info}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.process_info inside turn/3 — process runtime state is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :group_leader}},
+      code: "CRANK_PURITY_006",
+      message: "Process.group_leader inside turn/3 — process topology is ambient state"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :group_leader}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.group_leader inside turn/3 — process topology is ambient state"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :alive?}},
+      code: "CRANK_PURITY_006",
+      message: "Process.alive? inside turn/3 — process liveness is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :list}},
+      code: "CRANK_PURITY_006",
+      message: "Process.list inside turn/3 — the VM process set is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :registered}},
+      code: "CRANK_PURITY_006",
+      message: "Process.registered inside turn/3 — the process registry is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :whereis}},
+      code: "CRANK_PURITY_006",
+      message: "Process.whereis inside turn/3 — process registration is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :register}},
+      code: "CRANK_PURITY_006",
+      message: "Process.register inside turn/3 — process registration is ambient state"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :unregister}},
+      code: "CRANK_PURITY_006",
+      message: "Process.unregister inside turn/3 — process registration is ambient state"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :flag}},
+      code: "CRANK_PURITY_006",
+      message: "Process.flag inside turn/3 — process runtime configuration is ambient state"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :is_process_alive}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.is_process_alive inside turn/3 — process liveness is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :processes}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.processes inside turn/3 — the VM process set is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :registered}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.registered inside turn/3 — the process registry is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :whereis}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.whereis inside turn/3 — process registration is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :register}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.register inside turn/3 — process registration is ambient state"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :unregister}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.unregister inside turn/3 — process registration is ambient state"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :process_flag}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.process_flag inside turn/3 — process configuration is ambient state"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :system_info}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.system_info inside turn/3 — VM runtime state is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :memory}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.memory inside turn/3 — VM memory state is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :statistics}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.statistics inside turn/3 — VM scheduler state is ambient input"
+    },
+    %{
       matcher: {:erlang, :ets},
       code: "CRANK_PURITY_006",
       message: ":ets.* inside turn/3 — load needed values into memory at start"
@@ -225,6 +355,26 @@ defmodule Crank.Check.Blacklist do
       matcher: {:mfa_any_arity, {Application, :fetch_env!}},
       code: "CRANK_PURITY_006",
       message: "Application.fetch_env! inside turn/3 — pass config in via start/1"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Application, :put_env}},
+      code: "CRANK_PURITY_006",
+      message: "Application.put_env inside turn/3 — configure the application at its boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Application, :delete_env}},
+      code: "CRANK_PURITY_006",
+      message: "Application.delete_env inside turn/3 — configure the application at its boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:application, :set_env}},
+      code: "CRANK_PURITY_006",
+      message: ":application.set_env inside turn/3 — configure the application at its boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:application, :unset_env}},
+      code: "CRANK_PURITY_006",
+      message: ":application.unset_env inside turn/3 — configure the application at its boundary"
     },
 
     # ── Filesystem / OS (CRANK_PURITY_006) ──────────────────────────────────
@@ -294,6 +444,26 @@ defmodule Crank.Check.Blacklist do
       matcher: {:mfa, {Kernel, :node, 0}},
       code: "CRANK_PURITY_004",
       message: "node/0 inside turn/3 — domain logic should not depend on node identity"
+    },
+    %{
+      matcher: {:mfa, {Kernel, :node, 1}},
+      code: "CRANK_PURITY_004",
+      message: "node/1 inside turn/3 — domain logic should not depend on node identity"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :make_ref}},
+      code: "CRANK_PURITY_004",
+      message: ":erlang.make_ref inside turn/3 — pass identifiers in via the event"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :self}},
+      code: "CRANK_PURITY_004",
+      message: ":erlang.self inside turn/3 — domain logic should not depend on process identity"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :node}},
+      code: "CRANK_PURITY_004",
+      message: ":erlang.node inside turn/3 — domain logic should not depend on node identity"
     },
 
     # ── Process communication (CRANK_PURITY_005) ────────────────────────────
@@ -404,6 +574,8 @@ defmodule Crank.Check.Blacklist do
                           |> Enum.reject(&is_nil/1)
                           |> Enum.uniq()
 
+  @runtime_elixir_prefixes Enum.map(@runtime_prefix_targets, &"Elixir.#{&1}")
+
   @doc """
   Returns the prefix strings whose runtime trace coverage requires
   expansion against currently-loaded modules at trace-session setup
@@ -411,6 +583,25 @@ defmodule Crank.Check.Blacklist do
   """
   @spec runtime_prefix_targets() :: [binary()]
   def runtime_prefix_targets, do: @runtime_prefix_targets
+
+  @doc false
+  @spec runtime_prefix_module?(module()) :: boolean()
+  def runtime_prefix_module?(module) when is_atom(module) do
+    module_name = Atom.to_string(module)
+
+    Enum.any?(@runtime_elixir_prefixes, fn prefix ->
+      module_name == prefix or String.starts_with?(module_name, prefix <> ".")
+    end)
+  end
+
+  @doc false
+  @spec loaded_runtime_prefix_targets() :: [module()]
+  def loaded_runtime_prefix_targets do
+    for {module, _path} <- :code.all_loaded(),
+        runtime_prefix_module?(module),
+        uniq: true,
+        do: module
+  end
 
   @doc """
   Checks whether a remote call AST node matches any blacklist entry.
@@ -508,6 +699,18 @@ defmodule Crank.Check.Blacklist do
   defp erlang_module(_), do: nil
 
   defp kernel_call?({fun, _, args}, fun, arity)
+       when is_atom(fun) and is_list(args) and length(args) == arity,
+       do: true
+
+  defp kernel_call?(
+         {{:., _, [{:__aliases__, _, [:Kernel]}, fun]}, _, args},
+         fun,
+         arity
+       )
+       when is_atom(fun) and is_list(args) and length(args) == arity,
+       do: true
+
+  defp kernel_call?({{:., _, [Kernel, fun]}, _, args}, fun, arity)
        when is_atom(fun) and is_list(args) and length(args) == arity,
        do: true
 

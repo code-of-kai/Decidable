@@ -2,7 +2,7 @@
 
 ## What triggers this
 
-A `# crank-allow:` annotation references a code that the source-comment layer cannot suppress. Layer A handles `:static_call_site`, `:type`, and `:meta` codes only; topology codes (`CRANK_DEP_*`) and runtime codes (`CRANK_PURITY_007`, `CRANK_RUNTIME_*`, `CRANK_TRACE_*`) belong to other mechanisms.
+A `# crank-allow:` annotation references a code that the source-comment layer cannot suppress. Layer A handles `:static_call_site`, `:type`, and `:meta` codes only. Topology codes (`CRANK_DEP_*`) use Boundary configuration. Runtime call-MFA code `CRANK_PURITY_007` uses Layer C `:allow`; resource and state-diff runtime outcomes (`CRANK_RUNTIME_*`, `CRANK_TRACE_*`) are not suppressible.
 
 ```elixir
 # crank-allow: CRANK_DEP_001               # CRANK_META_004 — DEP_001 is Layer B
@@ -18,7 +18,7 @@ The three layers exist for a reason: they observe violations at fundamentally di
 
 - **Layer A** (source-adjacent comments) operates at the AST level. It can silence violations that have a direct source-line anchor.
 - **Layer B** (Boundary configuration) operates at the dependency graph. Topology violations don't have a single line — they're a fact about a module pair.
-- **Layer C** (programmatic `:allow` opt) operates at the trace level. Runtime observations may originate in a transitive helper whose source line is far from the test asserting purity.
+- **Layer C** (programmatic `:allow` opt) filters configured call-MFA observations. The matching MFA remains in the trace. Resource exhaustion and state diffs are not MFA observations and cannot be filtered this way.
 
 Letting one layer's mechanism silence another layer's violations would create the illusion of suppression while leaving the real check unaffected. `CRANK_META_004` makes the mismatch loud and points at the correct mechanism.
 
@@ -50,7 +50,7 @@ boundary [
 ]
 ```
 
-For runtime codes (`CRANK_PURITY_007`, `CRANK_RUNTIME_*`, `CRANK_TRACE_*`), use the `:allow` opt:
+For `CRANK_PURITY_007`, use the `:allow` opt:
 
 ```elixir
 Crank.PropertyTest.assert_pure_turn(machine, events,
@@ -59,6 +59,8 @@ Crank.PropertyTest.assert_pure_turn(machine, events,
   ]
 )
 ```
+
+For `CRANK_RUNTIME_*` and `CRANK_TRACE_*`, fix the code or configure the documented runtime limit/check option. There is no suppression mechanism for those outcomes.
 
 ## How to suppress at this layer
 

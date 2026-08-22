@@ -37,13 +37,13 @@ Caught natively by Elixir's struct semantics, the `@before_compile` hook, and th
 | [CRANK_TYPE_002](CRANK_TYPE_002.md) | function-in-memory | Function or module value declared in memory or state typespec. |
 | [CRANK_TYPE_003](CRANK_TYPE_003.md) | unknown-state-returned | `turn/3` returns a state not in the declared state union. |
 
-## Runtime trace (Layer C — `:allow` opt suppressible)
+## Runtime diagnostics
 
-Observed by `Crank.PurityTrace` during property tests and traced runs. Source comments cannot suppress runtime codes — attempts raise `CRANK_META_004`.
+Observed by `Crank.PurityTrace` during property tests and traced runs. Only call-MFA violations (`CRANK_PURITY_007`) can be filtered with Layer C `:allow`; resource and state-diff outcomes are not suppressible. Source comments cannot suppress runtime codes — attempts raise `CRANK_META_004`.
 
 | Code | Rule | What it catches |
 |---|---|---|
-| [CRANK_PURITY_007](CRANK_PURITY_007.md) | turn-purity-transitive | Trace observed an impure call via a helper. |
+| [CRANK_PURITY_007](CRANK_PURITY_007.md) | turn-purity-transitive | Trace observed a configured runtime-call-traceable MFA. |
 | [CRANK_RUNTIME_001](CRANK_RUNTIME_001.md) | resource-heap | Heap exhaustion observed during traced turn. |
 | [CRANK_RUNTIME_002](CRANK_RUNTIME_002.md) | resource-timeout | Turn exceeded timeout. |
 | [CRANK_TRACE_001](CRANK_TRACE_001.md) | atom-table-mutation | New atom created during turn. |

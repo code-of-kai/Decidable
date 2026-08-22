@@ -13,21 +13,34 @@ defmodule Crank.PurityTrace.Coordinator do
   # the loss rate to 0%.
   #
   # Lifecycle is three typed calls at :infinity: open, replace, close.
-  # open/replace are Guardian-only. close is the tracer's sole barrier
-  # (Guardian may close only on caller DOWN). One guardian owns at most
-  # one entry. Arm/attach after session_create commits :releasing with the
-  # original error before cleanup. One release transition kills the current
-  # worker then session_destroy: true drops and replies; false drops with
+  # open/replace are owner-only; the production owner is Guardian. close is
+  # the tracer's sole barrier (Guardian may close only on caller DOWN). One guardian owns at most
+  # one entry. The strong `:trace` session handle lives only in a private,
+  # unnamed ETS table owned by a linked raw Vault process keyed by op_ref —
+  # never in OTP system state, replies, process dictionaries, Guardian,
+  # Session, or telemetry. Vault is the sole owner and user of handles for
+  # Crank-created PurityTrace sessions; `exec/2` may serialise operations on
+  # independently owned sessions without crossing this boundary.
+  # Coordinator monitors each worker and begins a non-blocking delivered
+  # attestation on its exact DOWN. Guardian can replace only a generation
+  # whose attestation completed. Arm/attach after session_create commits a
+  # release with the sanitized original error before cleanup. One release
+  # transition kills the current worker, waits for DOWN, then destroys:
+  # true drops and replies; false drops with
   # {:error, :session_already_gone}; a caught destroy keeps :retry_wait
-  # with one timer. exec/2 keeps its 30s default and is refused while owned.
+  # with one timer. Hard Coordinator death takes the linked Vault (and the
+  # last strong handle) down with it. exec/2 keeps its 30s default and is
+  # refused while owned.
 
   use GenServer
+
+  alias Crank.PurityTrace.Vault
 
   @name __MODULE__
   @call_timeout :infinity
 
-  def start_link(_opts \\ []) do
-    GenServer.start_link(__MODULE__, :ok, name: @name)
+  def start_link(opts \\ []) do
+    GenServer.start_link(__MODULE__, opts, name: @name)
   end
 
   @doc "Execute `fun` serially with respect to all other coordinator calls."
@@ -45,29 +58,29 @@ defmodule Crank.PurityTrace.Coordinator do
     end
   end
 
-  @spec open(pid(), reference(), pid(), pid(), [term()], pid()) ::
-          {:ok, term(), pos_integer()}
+  @spec open(pid(), reference(), pid(), pid(), [term()], pid(), reference()) ::
+          {:ok, pos_integer()}
           | {:raise, atom(), term(), list()}
           | {:error, term()}
-  def open(coordinator, op_ref, guardian, tracer, forbidden, worker)
+  def open(coordinator, op_ref, guardian, tracer, forbidden, worker, result_ref)
       when is_pid(coordinator) and is_reference(op_ref) and is_pid(guardian) and is_pid(tracer) and
-             is_pid(worker) do
+             is_pid(worker) and is_reference(result_ref) do
     GenServer.call(
       coordinator,
-      {:open, op_ref, guardian, tracer, forbidden, worker},
+      {:open, op_ref, guardian, tracer, forbidden, worker, result_ref},
       @call_timeout
     )
   end
 
-  @spec replace(pid(), reference(), pid(), pos_integer(), pid(), pid()) ::
+  @spec replace(pid(), reference(), pid(), pos_integer(), pid(), pid(), reference()) ::
           {:ok, pos_integer()} | {:raise, atom(), term(), list()} | {:error, term()}
-  def replace(coordinator, op_ref, guardian, generation, prev_worker, next_worker)
+  def replace(coordinator, op_ref, guardian, generation, prev_worker, next_worker, result_ref)
       when is_pid(coordinator) and is_reference(op_ref) and is_pid(guardian) and
              is_integer(generation) and generation >= 1 and is_pid(prev_worker) and
-             is_pid(next_worker) do
+             is_pid(next_worker) and is_reference(result_ref) do
     GenServer.call(
       coordinator,
-      {:replace, op_ref, guardian, generation, prev_worker, next_worker},
+      {:replace, op_ref, guardian, generation, prev_worker, next_worker, result_ref},
       @call_timeout
     )
   end
@@ -79,14 +92,20 @@ defmodule Crank.PurityTrace.Coordinator do
   end
 
   @impl true
-  def init(:ok) do
-    case scavenge_orphaned_sessions() do
-      :ok ->
-        {:ok, %{ops: %{}, by_guardian: %{}, monitors: %{}}, {:continue, :scavenge}}
+  def init(opts) do
+    {:ok, vault} = Vault.start_link()
 
-      {:error, reason} ->
-        {:stop, {:scavenge_failed, reason}}
-    end
+    {:ok,
+     %{
+       ops: %{},
+       by_guardian: %{},
+       monitors: %{},
+       attestations: %{},
+       vault: vault,
+       destroy_failures_remaining: Keyword.get(opts, :destroy_failures_remaining, 0),
+       delivery_mode: Keyword.get(opts, :delivery_mode, :native),
+       flush_timeout_ms: Keyword.get(opts, :flush_timeout_ms, 5_000)
+     }}
   end
 
   @impl true
@@ -103,88 +122,54 @@ defmodule Crank.PurityTrace.Coordinator do
     end
   end
 
-  def handle_call({:open, op_ref, guardian, tracer, forbidden, worker}, from, state) do
-    {from_pid, _} = from
-
+  def handle_call({:open, op_ref, guardian, tracer, forbidden, worker, result_ref}, from, state) do
     cond do
-      from_pid != guardian ->
-        {:reply, {:error, :not_owner}, state}
+      not is_reference(result_ref) ->
+        {:reply, {:error, :invalid_result_ref}, state}
 
-      Map.has_key?(state.by_guardian, guardian) ->
-        {:reply, {:error, :guardian_busy}, state}
-
-      Map.has_key?(state.ops, op_ref) ->
-        {:reply, {:error, :already_open}, state}
+      valid_open_request?(op_ref, guardian, tracer, forbidden, worker) ->
+        handle_valid_open(state, op_ref, guardian, tracer, forbidden, worker, result_ref, from)
 
       true ->
-        mon = Process.monitor(guardian)
-        pending_key = {:pending_session, op_ref}
+        {:reply, {:error, :invalid_request}, state}
+    end
+  end
 
-        try do
-          session = :trace.session_create(:crank_purity_trace, tracer, [])
-          Process.put(pending_key, session)
-          Enum.each(forbidden, &arm_pattern(session, &1))
-          1 = :trace.process(session, worker, true, [:call, :arity])
+  def handle_call({:open, _op_ref, _guardian, _tracer, _forbidden, _worker}, _from, state),
+    do: {:reply, {:error, :result_ref_required}, state}
 
-          entry = %{
-            guardian: guardian,
-            tracer: tracer,
-            mon: mon,
-            session: session,
-            generation: 1,
-            worker: worker,
-            phase: :active,
-            waiters: [],
-            retry: nil,
-            reply: {:reply, from, {:ok, session, 1}}
-          }
+  def handle_call(
+        {:replace, op_ref, guardian, generation, prev_worker, next_worker, result_ref},
+        from,
+        state
+      ) do
+    cond do
+      not is_reference(result_ref) ->
+        {:reply, {:error, :invalid_result_ref}, state}
 
-          {:noreply, put_entry(state, op_ref, entry), {:continue, {:adopt, op_ref}}}
-        catch
-          kind, reason ->
-            stack = __STACKTRACE__
+      valid_replace_request?(op_ref, guardian, generation, prev_worker, next_worker) ->
+        handle_valid_replace(
+          state,
+          op_ref,
+          guardian,
+          generation,
+          prev_worker,
+          next_worker,
+          result_ref,
+          from
+        )
 
-            case Process.get(pending_key) do
-              nil ->
-                Process.demonitor(mon, [:flush])
-                {:reply, {:raise, kind, reason, stack}, state}
-
-              session ->
-                entry = %{
-                  guardian: guardian,
-                  tracer: tracer,
-                  mon: mon,
-                  session: session,
-                  generation: 1,
-                  worker: worker,
-                  phase: :releasing,
-                  waiters: [{from, {:raise, kind, reason, stack}}],
-                  retry: nil,
-                  reply: :noreply
-                }
-
-                {:noreply, put_entry(state, op_ref, entry), {:continue, {:release, op_ref}}}
-            end
-        end
+      true ->
+        {:reply, {:error, :invalid_request}, state}
     end
   end
 
   def handle_call(
-        {:replace, op_ref, guardian, generation, prev_worker, next_worker},
-        {from_pid, _},
+        {:replace, _op_ref, _guardian, _generation, _prev_worker, _next_worker},
+        _from,
         state
-      ) do
-    cond do
-      from_pid != guardian ->
-        {:reply, {:error, :not_owner}, state}
-
-      Map.get(state.by_guardian, guardian) != op_ref ->
-        {:reply, {:error, :wrong_ref}, state}
-
-      true ->
-        replace_owned(state, op_ref, guardian, generation, prev_worker, next_worker)
-    end
-  end
+      ),
+      do: {:reply, {:error, :result_ref_required}, state}
 
   def handle_call({:close, op_ref, guardian}, from, state) do
     {from_pid, _} = from
@@ -202,21 +187,12 @@ defmodule Crank.PurityTrace.Coordinator do
           from_pid not in [guardian, tracer] ->
             {:reply, {:error, :not_owner}, state}
 
-          entry.phase == :active ->
-            entry = %{
-              entry
-              | phase: :releasing,
-                waiters: [{from, :ok} | entry.waiters]
-            }
-
-            {:noreply, put_entry(state, op_ref, entry), {:continue, {:release, op_ref}}}
-
-          entry.phase in [:releasing, :retry_wait] ->
+          entry.phase in [:releasing_wait_worker, :releasing, :retry_wait] ->
             entry = %{entry | waiters: [{from, :ok} | entry.waiters]}
             {:noreply, put_entry(state, op_ref, entry)}
 
           true ->
-            {:reply, {:error, :wrong_phase}, state}
+            begin_release(state, op_ref, entry, {from, :ok})
         end
 
       _other ->
@@ -224,16 +200,27 @@ defmodule Crank.PurityTrace.Coordinator do
     end
   end
 
-  defp replace_owned(state, op_ref, guardian, generation, prev_worker, next_worker) do
+  defp replace_owned(
+         state,
+         op_ref,
+         guardian,
+         generation,
+         prev_worker,
+         next_worker,
+         result_ref,
+         from
+       ) do
     case Map.get(state.ops, op_ref) do
       %{
         guardian: ^guardian,
         generation: ^generation,
         worker: ^prev_worker,
-        phase: :active,
-        session: session
+        phase: :retired
       } = entry ->
-        replace_active(state, op_ref, entry, session, prev_worker, next_worker, generation)
+        replace_retired(state, op_ref, entry, next_worker, generation, result_ref, from)
+
+      %{guardian: ^guardian, generation: ^generation, worker: ^prev_worker} ->
+        {:reply, {:error, :not_retired}, state}
 
       nil ->
         {:reply, {:error, :no_op}, state}
@@ -243,98 +230,121 @@ defmodule Crank.PurityTrace.Coordinator do
     end
   end
 
-  defp replace_active(state, op_ref, entry, session, prev_worker, next_worker, generation) do
-    if worker_dead?(prev_worker) do
-      attach_replacement(state, op_ref, entry, session, next_worker, generation)
-    else
-      {:reply, {:error, :prior_alive}, state}
-    end
-  end
+  defp replace_retired(state, op_ref, entry, next_worker, generation, result_ref, from) do
+    worker_mon = Process.monitor(next_worker)
 
-  defp attach_replacement(state, op_ref, entry, session, next_worker, generation) do
-    1 = :trace.process(session, next_worker, true, [:call, :arity])
-    next_gen = generation + 1
-    next = %{entry | generation: next_gen, worker: next_worker}
-    {:reply, {:ok, next_gen}, put_entry(state, op_ref, next)}
-  catch
-    kind, reason ->
-      {:reply, {:raise, kind, reason, __STACKTRACE__}, state}
-  end
-
-  @impl true
-  def handle_continue(:scavenge, state) do
-    case scavenge_orphaned_sessions() do
+    case Vault.replace(
+           state.vault,
+           op_ref,
+           generation,
+           entry.worker,
+           next_worker,
+           result_ref
+         ) do
       :ok ->
-        {:noreply, state}
+        next_gen = generation + 1
 
-      {:error, reason} ->
-        {:stop, {:scavenge_failed, reason}, state}
-    end
-  end
+        next = %{
+          entry
+          | generation: next_gen,
+            worker: next_worker,
+            worker_mon: worker_mon,
+            attestation_ref: result_ref,
+            phase: :running
+        }
 
-  def handle_continue({:adopt, op_ref}, state) do
-    case Map.get(state.ops, op_ref) do
-      %{phase: :active, reply: {:reply, from, {:ok, session, 1}}} = entry ->
-        clear_pending(op_ref)
-        GenServer.reply(from, {:ok, session, 1})
-        {:noreply, put_entry(state, op_ref, %{entry | reply: :noreply})}
+        {:reply, {:ok, next_gen}, put_entry(state, op_ref, next)}
 
-      _ ->
-        {:noreply, state}
-    end
-  end
+      {:failed, failure} ->
+        next = %{
+          entry
+          | worker: next_worker,
+            worker_mon: worker_mon,
+            phase: :releasing_wait_worker,
+            waiters: [{from, failure} | entry.waiters]
+        }
 
-  def handle_continue({:release, op_ref}, state) do
-    case Map.get(state.ops, op_ref) do
-      %{phase: :releasing} = entry ->
-        kill_current_worker(entry.worker)
-
-        case destroy_session(entry.session) do
-          true ->
-            clear_pending(op_ref)
-            cancel_retry(entry)
-            reply_waiters(entry.waiters, :destroyed)
-            {:noreply, drop_entry(state, op_ref, entry)}
-
-          false ->
-            clear_pending(op_ref)
-            cancel_retry(entry)
-            reply_waiters(entry.waiters, :already_gone)
-            {:noreply, drop_entry(state, op_ref, entry)}
-
-          :failed ->
-            attempt = retry_attempt(entry)
-            delay = retry_delay(attempt)
-            tref = Process.send_after(self(), {:retry_release, op_ref, attempt + 1}, delay)
-
-            entry = %{
-              entry
-              | phase: :retry_wait,
-                retry: %{ref: tref, attempt: attempt + 1}
-            }
-
-            {:noreply, put_entry(state, op_ref, entry)}
-        end
-
-      _ ->
-        {:noreply, state}
+        Process.exit(next_worker, :kill)
+        {:noreply, put_entry(state, op_ref, next)}
     end
   end
 
   @impl true
-  def handle_info({:DOWN, mon, :process, _pid, _reason}, state) do
+  def handle_info(
+        {:DOWN, mon, :process, pid, _reason},
+        %{vault: %{pid: pid, monitor: mon}} = state
+      ) do
+    {:stop, {:shutdown, :purity_trace_vault_down}, state}
+  end
+
+  def handle_info({:DOWN, mon, :process, pid, _reason}, state) do
     case Map.get(state.monitors, mon) do
       {:guardian, op_ref} ->
+        guardian_down(state, op_ref, mon)
+
+      {:worker, op_ref, generation, ^pid} ->
+        worker_down(state, op_ref, generation, mon, pid)
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info(
+        {:crank_purity_trace_vault_delivered, vault_pid, token, op_ref, generation, worker,
+         result_ref, flush_ref},
+        %{vault: %{pid: vault_pid, token: token}} = state
+      ) do
+    complete_attestation(
+      state,
+      op_ref,
+      generation,
+      worker,
+      result_ref,
+      flush_ref
+    )
+  end
+
+  def handle_info({:trace_delivered, worker, flush_ref}, state)
+      when state.delivery_mode != :native do
+    with {op_ref, generation, ^worker} <- Map.get(state.attestations, flush_ref),
+         %{
+           generation: ^generation,
+           worker: ^worker,
+           phase: {:attesting, ^flush_ref, timer_ref}
+         } = entry <- Map.get(state.ops, op_ref) do
+      confirm_manual_attestation(
+        state,
+        op_ref,
+        generation,
+        worker,
+        flush_ref,
+        timer_ref,
+        entry
+      )
+    else
+      _other ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:trace_delivered, _worker, _flush_ref}, state), do: {:noreply, state}
+
+  def handle_info({:attestation_timeout, flush_ref}, state) do
+    case Map.get(state.attestations, flush_ref) do
+      {op_ref, generation, worker} ->
         case Map.get(state.ops, op_ref) do
-          %{phase: :active} = entry ->
-            {:noreply, put_entry(state, op_ref, %{entry | phase: :releasing}),
-             {:continue, {:release, op_ref}}}
+          %{generation: ^generation, worker: ^worker, phase: {:attesting, ^flush_ref, _}} =
+              entry ->
+            :ok = Vault.cancel_delivery(state.vault, flush_ref)
+            notify_attestation(entry, op_ref, :timeout)
 
-          %{phase: :releasing} ->
-            {:noreply, state}
+            state = %{
+              state
+              | attestations: Map.delete(state.attestations, flush_ref)
+            }
 
-          %{phase: :retry_wait} ->
-            {:noreply, state}
+            {:noreply, put_entry(state, op_ref, %{entry | phase: :attestation_timeout})}
 
           _ ->
             {:noreply, state}
@@ -348,8 +358,7 @@ defmodule Crank.PurityTrace.Coordinator do
   def handle_info({:retry_release, op_ref, attempt}, state) do
     case Map.get(state.ops, op_ref) do
       %{phase: :retry_wait, retry: %{attempt: ^attempt}} = entry ->
-        {:noreply, put_entry(state, op_ref, %{entry | phase: :releasing}),
-         {:continue, {:release, op_ref}}}
+        finish_release(state, op_ref, %{entry | phase: :releasing})
 
       _ ->
         {:noreply, state}
@@ -358,51 +367,233 @@ defmodule Crank.PurityTrace.Coordinator do
 
   def handle_info(_msg, state), do: {:noreply, state}
 
+  defp confirm_manual_attestation(
+         state,
+         op_ref,
+         generation,
+         worker,
+         flush_ref,
+         timer_ref,
+         entry
+       ) do
+    case Vault.confirm_manual_delivery(
+           state.vault,
+           op_ref,
+           generation,
+           worker,
+           entry.attestation_ref,
+           flush_ref
+         ) do
+      :ok ->
+        complete_attestation(
+          state,
+          op_ref,
+          generation,
+          worker,
+          entry.attestation_ref,
+          flush_ref
+        )
+
+      {:error, reason} ->
+        _ = Process.cancel_timer(timer_ref)
+        state = %{state | attestations: Map.delete(state.attestations, flush_ref)}
+        attestation_failed(state, op_ref, entry, reason)
+    end
+  end
+
+  defp complete_attestation(state, op_ref, generation, worker, result_ref, flush_ref) do
+    case {Map.get(state.attestations, flush_ref), Map.get(state.ops, op_ref)} do
+      {
+        {^op_ref, ^generation, ^worker},
+        %{
+          generation: ^generation,
+          worker: ^worker,
+          attestation_ref: ^result_ref,
+          phase: {:attesting, ^flush_ref, timer_ref}
+        } = entry
+      } ->
+        _ = Process.cancel_timer(timer_ref)
+        notify_attestation(entry, op_ref, :ok)
+
+        state = %{
+          state
+          | attestations: Map.delete(state.attestations, flush_ref)
+        }
+
+        {:noreply, put_entry(state, op_ref, %{entry | phase: :retired})}
+
+      _other ->
+        {:noreply, state}
+    end
+  end
+
   @impl true
-  def terminate(_reason, state) do
-    Enum.each(state.ops, fn {op_ref, entry} ->
-      kill_current_worker(entry.worker)
-      _ = destroy_session(entry.session)
-      clear_pending(op_ref)
+  def terminate(reason, state) do
+    Enum.each(state.ops, fn {_op_ref, entry} ->
+      if is_pid(entry.worker), do: Process.exit(entry.worker, :kill)
     end)
 
-    Enum.each(Process.get_keys(), fn
-      {:pending_session, _} = key ->
-        case Process.get(key) do
-          nil -> :ok
-          session -> _ = destroy_session(session)
-        end
-
-      _ ->
-        :ok
-    end)
-
+    unless vault_call_timeout?(reason), do: :ok = Vault.shutdown(state.vault)
     :ok
+  end
+
+  defp vault_call_timeout?({:shutdown, :purity_trace_vault_call_timeout}), do: true
+  defp vault_call_timeout?(_reason), do: false
+
+  defp valid_open_request?(op_ref, guardian, tracer, forbidden, worker) do
+    is_reference(op_ref) and is_pid(guardian) and is_pid(tracer) and is_list(forbidden) and
+      is_pid(worker)
+  end
+
+  defp handle_valid_open(
+         state,
+         op_ref,
+         guardian,
+         tracer,
+         forbidden,
+         worker,
+         result_ref,
+         from
+       ) do
+    {from_pid, _} = from
+
+    cond do
+      from_pid != guardian ->
+        {:reply, {:error, :not_owner}, state}
+
+      Map.has_key?(state.by_guardian, guardian) ->
+        {:reply, {:error, :guardian_busy}, state}
+
+      Map.has_key?(state.ops, op_ref) ->
+        {:reply, {:error, :already_open}, state}
+
+      true ->
+        open_owned(state, op_ref, guardian, tracer, forbidden, worker, result_ref, from)
+    end
+  end
+
+  defp open_owned(state, op_ref, guardian, tracer, forbidden, worker, result_ref, from) do
+    guardian_mon = Process.monitor(guardian)
+
+    context = %{
+      guardian: guardian,
+      tracer: tracer,
+      worker: worker,
+      guardian_mon: guardian_mon,
+      from: from
+    }
+
+    case Vault.open(state.vault, op_ref, tracer, forbidden, worker, result_ref) do
+      :ok ->
+        worker_mon = Process.monitor(worker)
+
+        entry = %{
+          guardian: guardian,
+          tracer: tracer,
+          guardian_mon: guardian_mon,
+          generation: 1,
+          worker: worker,
+          worker_mon: worker_mon,
+          attestation_ref: result_ref,
+          phase: :running,
+          waiters: [],
+          retry: nil
+        }
+
+        {:reply, {:ok, 1}, put_entry(state, op_ref, entry)}
+
+      {:failed, ownership, failure} ->
+        open_failed(state, op_ref, context, ownership, failure)
+    end
+  end
+
+  defp valid_replace_request?(op_ref, guardian, generation, prev_worker, next_worker) do
+    is_reference(op_ref) and is_pid(guardian) and is_integer(generation) and generation >= 1 and
+      is_pid(prev_worker) and is_pid(next_worker)
+  end
+
+  defp handle_valid_replace(
+         state,
+         op_ref,
+         guardian,
+         generation,
+         prev_worker,
+         next_worker,
+         result_ref,
+         {from_pid, _} = from
+       ) do
+    cond do
+      from_pid != guardian ->
+        {:reply, {:error, :not_owner}, state}
+
+      Map.get(state.by_guardian, guardian) != op_ref ->
+        {:reply, {:error, :wrong_ref}, state}
+
+      true ->
+        replace_owned(
+          state,
+          op_ref,
+          guardian,
+          generation,
+          prev_worker,
+          next_worker,
+          result_ref,
+          from
+        )
+    end
   end
 
   defp ledger_occupied?(state), do: state.ops != %{}
 
-  defp worker_dead?(pid) when is_pid(pid), do: Process.info(pid) == nil
-
   defp put_entry(state, op_ref, entry) do
+    monitors = maybe_put_monitor(state.monitors, entry.guardian_mon, {:guardian, op_ref})
+
+    monitors =
+      maybe_put_monitor(
+        monitors,
+        entry.worker_mon,
+        {:worker, op_ref, entry.generation, entry.worker}
+      )
+
     %{
       state
       | ops: Map.put(state.ops, op_ref, entry),
         by_guardian: Map.put(state.by_guardian, entry.guardian, op_ref),
-        monitors: Map.put(state.monitors, entry.mon, {:guardian, op_ref})
+        monitors: monitors
     }
   end
 
   defp drop_entry(state, op_ref, entry) do
-    Process.demonitor(entry.mon, [:flush])
+    demonitor(entry.guardian_mon)
+    demonitor(entry.worker_mon)
+
+    attestations =
+      Map.reject(state.attestations, fn {_flush_ref, {attestation_op_ref, _, _}} ->
+        attestation_op_ref == op_ref
+      end)
 
     %{
       state
       | ops: Map.delete(state.ops, op_ref),
         by_guardian: Map.delete(state.by_guardian, entry.guardian),
-        monitors: Map.delete(state.monitors, entry.mon)
+        attestations: attestations,
+        monitors:
+          state.monitors
+          |> maybe_delete_monitor(entry.guardian_mon)
+          |> maybe_delete_monitor(entry.worker_mon)
     }
   end
+
+  defp maybe_put_monitor(monitors, ref, value) when is_reference(ref),
+    do: Map.put(monitors, ref, value)
+
+  defp maybe_put_monitor(monitors, _ref, _value), do: monitors
+
+  defp maybe_delete_monitor(monitors, ref) when is_reference(ref), do: Map.delete(monitors, ref)
+  defp maybe_delete_monitor(monitors, _ref), do: monitors
+
+  defp demonitor(ref) when is_reference(ref), do: Process.demonitor(ref, [:flush])
+  defp demonitor(_ref), do: false
 
   defp reply_waiters(waiters, :destroyed) do
     Enum.each(List.wrap(waiters), fn
@@ -414,9 +605,9 @@ defmodule Crank.PurityTrace.Coordinator do
     end)
   end
 
-  defp reply_waiters(waiters, :already_gone) do
+  defp reply_waiters(waiters, error) when is_atom(error) do
     Enum.each(List.wrap(waiters), fn {from, _} ->
-      GenServer.reply(from, {:error, :session_already_gone})
+      GenServer.reply(from, {:error, error})
     end)
   end
 
@@ -435,56 +626,187 @@ defmodule Crank.PurityTrace.Coordinator do
     min(@retry_cap_ms, 10 * :erlang.bsl(1, min(attempt, 5)))
   end
 
-  defp kill_current_worker(worker) when is_pid(worker) do
-    ref = Process.monitor(worker)
-    Process.exit(worker, :kill)
+  defp guardian_down(state, op_ref, mon) do
+    state = %{state | monitors: Map.delete(state.monitors, mon)}
 
-    receive do
-      {:DOWN, ^ref, :process, ^worker, _} -> :ok
+    case Map.get(state.ops, op_ref) do
+      nil ->
+        {:noreply, state}
+
+      entry ->
+        entry = %{entry | guardian_mon: nil}
+
+        if entry.phase in [:releasing_wait_worker, :releasing, :retry_wait] do
+          {:noreply, put_entry(state, op_ref, entry)}
+        else
+          begin_release(state, op_ref, entry, nil)
+        end
     end
   end
 
-  defp destroy_session(session) do
-    case :trace.session_destroy(session) do
-      true -> true
-      false -> false
+  defp worker_down(state, op_ref, generation, mon, worker) do
+    state = %{state | monitors: Map.delete(state.monitors, mon)}
+
+    case Map.get(state.ops, op_ref) do
+      %{generation: ^generation, worker: ^worker, worker_mon: ^mon} = entry ->
+        entry = %{entry | worker_mon: nil}
+
+        case entry.phase do
+          :running -> start_attestation(state, op_ref, entry)
+          :releasing_wait_worker -> finish_release(state, op_ref, %{entry | phase: :releasing})
+          _ -> {:noreply, put_entry(state, op_ref, entry)}
+        end
+
+      _ ->
+        {:noreply, state}
     end
-  catch
-    _kind, _reason -> :failed
   end
 
-  defp clear_pending(op_ref), do: Process.delete({:pending_session, op_ref})
-
-  defp scavenge_orphaned_sessions do
-    Enum.reduce_while(crank_session_handles(), :ok, fn session, :ok ->
-      case destroy_session(session) do
-        true ->
-          {:cont, :ok}
-
-        false ->
-          {:cont, :ok}
-
-        :failed ->
-          {:halt, {:error, {:destroy_failed, session}}}
+  defp begin_release(state, op_ref, entry, waiter) do
+    entry =
+      if waiter == nil do
+        entry
+      else
+        %{entry | waiters: [waiter | entry.waiters]}
       end
-    end)
+
+    {state, entry} = cancel_attestation(state, entry)
+
+    if is_reference(entry.worker_mon) do
+      Process.exit(entry.worker, :kill)
+      {:noreply, put_entry(state, op_ref, %{entry | phase: :releasing_wait_worker})}
+    else
+      finish_release(state, op_ref, %{entry | phase: :releasing})
+    end
   end
 
-  defp crank_session_handles do
-    :trace.session_info(:all)
-    |> List.wrap()
-    |> Enum.flat_map(fn
-      {:crank_purity_trace, _id} = pair -> [pair]
-      _ -> []
-    end)
+  defp cancel_attestation(state, %{phase: {:attesting, flush_ref, timer_ref}} = entry) do
+    _ = Process.cancel_timer(timer_ref)
+    :ok = Vault.cancel_delivery(state.vault, flush_ref)
+    {%{state | attestations: Map.delete(state.attestations, flush_ref)}, entry}
   end
 
-  defp arm_pattern(session, mod) when is_atom(mod) do
-    :trace.function(session, {mod, :_, :_}, true, [])
+  defp cancel_attestation(state, entry), do: {state, entry}
+
+  defp start_attestation(state, op_ref, entry) do
+    case Vault.begin_delivery(
+           state.vault,
+           op_ref,
+           entry.generation,
+           entry.worker,
+           entry.attestation_ref,
+           state.delivery_mode
+         ) do
+      {:ok, flush_ref} when is_reference(flush_ref) ->
+        timer_ref =
+          Process.send_after(
+            self(),
+            {:attestation_timeout, flush_ref},
+            state.flush_timeout_ms
+          )
+
+        next = %{entry | phase: {:attesting, flush_ref, timer_ref}}
+
+        {:noreply,
+         %{
+           put_entry(state, op_ref, next)
+           | attestations:
+               Map.put(state.attestations, flush_ref, {
+                 op_ref,
+                 entry.generation,
+                 entry.worker
+               })
+         }}
+
+      {:error, reason} ->
+        attestation_failed(state, op_ref, entry, reason)
+    end
   end
 
-  defp arm_pattern(session, {m, f, a}) when is_atom(m) and is_atom(f) do
-    :trace.function(session, {m, f, a}, true, [])
+  defp attestation_failed(state, op_ref, entry, reason) do
+    notify_attestation(entry, op_ref, {:error, reason})
+    {:noreply, put_entry(state, op_ref, %{entry | phase: {:attestation_failed, reason}})}
+  end
+
+  defp notify_attestation(entry, op_ref, outcome) do
+    send(
+      entry.guardian,
+      {:crank_purity_trace_attestation, self(), op_ref, entry.generation, entry.worker,
+       entry.attestation_ref, outcome}
+    )
+  end
+
+  defp open_failed(state, op_ref, context, ownership, failure) do
+    case ownership do
+      :unowned ->
+        Process.demonitor(context.guardian_mon, [:flush])
+        {:reply, failure, state}
+
+      :owned ->
+        worker_mon = Process.monitor(context.worker)
+
+        entry = %{
+          guardian: context.guardian,
+          tracer: context.tracer,
+          guardian_mon: context.guardian_mon,
+          generation: 1,
+          worker: context.worker,
+          worker_mon: worker_mon,
+          attestation_ref: nil,
+          phase: :releasing_wait_worker,
+          waiters: [{context.from, failure}],
+          retry: nil
+        }
+
+        Process.exit(context.worker, :kill)
+        {:noreply, put_entry(state, op_ref, entry)}
+    end
+  end
+
+  defp finish_release(state, op_ref, entry) do
+    {outcome, state} = vault_destroy(state, op_ref)
+
+    case outcome do
+      :destroyed ->
+        cancel_retry(entry)
+        reply_waiters(entry.waiters, :destroyed)
+        {:noreply, drop_entry(state, op_ref, entry)}
+
+      :already_gone ->
+        cancel_retry(entry)
+        reply_waiters(entry.waiters, :session_already_gone)
+        {:noreply, drop_entry(state, op_ref, entry)}
+
+      :missing ->
+        cancel_retry(entry)
+        reply_waiters(entry.waiters, :session_vault_missing)
+        {:noreply, drop_entry(state, op_ref, entry)}
+
+      :failed ->
+        attempt = retry_attempt(entry)
+        delay = retry_delay(attempt)
+        tref = Process.send_after(self(), {:retry_release, op_ref, attempt + 1}, delay)
+
+        next = %{
+          entry
+          | phase: :retry_wait,
+            retry: %{ref: tref, attempt: attempt + 1}
+        }
+
+        {:noreply, put_entry(state, op_ref, next)}
+    end
+  end
+
+  defp vault_destroy(state, op_ref) do
+    if state.destroy_failures_remaining > 0 do
+      {:failed, %{state | destroy_failures_remaining: state.destroy_failures_remaining - 1}}
+    else
+      vault_destroy_now(state, op_ref)
+    end
+  end
+
+  defp vault_destroy_now(state, op_ref) do
+    {Vault.destroy(state.vault, op_ref), state}
   end
 end
 
@@ -494,7 +816,8 @@ defmodule Crank.PurityTrace do
   impure calls observed during its execution.
 
   Unlike the static call-site checks (`Crank.Check.TurnPurity`,
-  `Crank.Check.CompileTime`), this module catches **transitive** impurity:
+  `Crank.Check.CompileTime`), this module catches configured,
+  runtime-call-traceable **transitive** impurity:
   a `turn/3` clause that delegates to a helper which itself calls a forbidden
   function (e.g. `:rand.uniform/0`, `Repo.insert!/1`, `:ets.lookup/2`).
   Static checks cannot follow user helpers; runtime tracing can.
@@ -511,24 +834,28 @@ defmodule Crank.PurityTrace do
 
   ## Synchronisation barrier
 
-  Each call follows an 8-step protocol that guarantees every call inside
-  `fun.()` is observed — the worker is paused until after the trace session
-  is fully wired, so there is no observation race:
+  Each call follows an ownership protocol that closes the attach, deadline,
+  and delivery races for calls the BEAM exposes to call tracing:
 
-  1. The worker is spawned in a paused state and immediately blocks in
-     `receive`. Only `Process.flag(:max_heap_size, _)` runs before the
-     receive — a flag the trace session has not been told about and so does
-     not capture.
-  2. The caller creates a session-local trace via `:trace.session_create/3`
-     so multiple concurrent `trace_pure/2` calls cannot share state.
-  3. The caller registers trace patterns for forbidden modules / MFAs.
-  4. The caller attaches the session to the worker pid (`[:call, :arity]`).
-  5. The caller sends `:start` to the worker. From this point onward,
-     every observable call inside `fun.()` is captured.
-  6. The caller waits for the worker to exit with a `{:crank_trace_result,
-     ...}` exit reason, or for the configured timeout / heap-kill.
-  7. The session is destroyed unconditionally in the `after` clause.
-  8. The caller folds the trace into a verdict.
+  1. A per-call Guardian spawns a paused worker and a linked, monitored
+     deadline sentinel. The worker cannot run `fun` yet.
+  2. The Coordinator records the operation. Its private Vault creates the
+     isolated `:trace` session and keeps the strong session handle out of OTP
+     system callbacks and process dictionaries.
+  3. The Vault arms protocol patterns and the configured forbidden targets,
+     then attaches the session to the exact worker pid.
+  4. The Guardian accepts setup only while the sentinel is still live. The
+     caller receives generation-bound worker and attestation references.
+  5. `start_current` arms the sentinel before sending the authenticated start
+     message to the worker. A dead caller, Coordinator, or sentinel prevents
+     admission and kills the generation.
+  6. The worker reports its captured result directly to the caller. The
+     Coordinator independently observes worker death and confirms trace
+     delivery before attesting retirement to the Guardian.
+  7. The Guardian combines the worker, delivery, and deadline evidence. A
+     generation may be replaced only after that retirement is terminal.
+  8. The outer `after` closes the ledger entry, destroys the session, and
+     joins the Guardian. Ownership or cleanup failures fail closed.
 
   ## Options
 
@@ -540,19 +867,52 @@ defmodule Crank.PurityTrace do
       with `Process.flag(:max_heap_size, %{size: words, kill: true})`. Heap
       kills surface as `{:resource_exhausted, :heap, partial_trace}`.
     * `:forbidden_modules` — overrides the default trace-pattern list.
-      Each entry is either a module atom (catches every call to that module)
-      or a `{Module, Function, Arity | :_}` tuple. The default list (see
-      `default_forbidden_targets/0`) covers stdlib non-determinism, ambient
-      state, code evaluation, atom-table mutation, and `Logger`. It does
-      **not** include `:erlang.send`/`spawn` (the runtime worker uses both
-      for normal lifecycle) — those are the static layer's territory.
+      Each entry is either a module atom (arms every call-traceable function
+      in that module) or a `{Module, Function, Arity | :_}` tuple. Known
+      `System`, `Process`, and `Kernel` wrappers are normalised to the MFA the
+      VM actually emits. A custom exact target that is known to compile
+      without a call event, or that matches no loaded function, raises before
+      `fun` runs. Whole-module and wildcard targets still mean only their
+      runtime-call-traceable surface; compiler-inlined functions are outside
+      that promise. The default list (see `default_forbidden_targets/0`)
+      covers stdlib non-determinism, ambient state, code evaluation,
+      atom-table mutation, and `Logger`. It does **not** include
+      `:erlang.send`/`spawn` because Crank's worker lifecycle uses them.
+      Because this is a complete override, it also disables the default
+      canonical-prefix cold-module tracker.
+    * `:additional_forbidden_modules` — adds required targets to the default
+      list while retaining its session-scoped cold-module tracking. Added
+      targets are strict: an entry that cannot be loaded or matches no
+      runtime-observable function raises before `fun` runs. Do not provide
+      this option together with `:forbidden_modules`.
     * `:allow` — programmatic suppression. Each entry is a 4-tuple
       `{Module | :_, Function | :_, Arity | :_, opts}` where `opts` must
-      include a non-empty `:reason`. Matching trace events are silenced
-      and emit `[:crank, :suppression]` telemetry with `layer: :c`.
+      include a non-empty `:reason`. A match suppresses creation of its
+      `CRANK_PURITY_007` violation but remains visible in the returned trace.
+      Each active declaration emits `[:crank, :suppression]` telemetry with
+      `layer: :c`; the event records scope activation, not a matched call. Exact
+      standard-library wrapper aliases are normalised by the same rules as
+      forbidden targets, so an allowed alias matches its emitted runtime MFA.
     * `:atom_table_check` — opt-in atom-count diff check; default `false`.
       Atom count is VM-global and unreliable under concurrent test runs;
       enable only for sequential property tests.
+
+  ## Coverage boundary
+
+  `PurityTrace` is a runtime diagnostic, not a purity or security sandbox.
+  The Elixir compiler and BEAM can lower some BIF calls to instructions that
+  emit no call-trace event. In compiled code this includes direct
+  `:erlang.get/1`, `:erlang.apply/2..3`, and guard BIFs such as
+  `:erlang.self/0`, `:erlang.node/0..1`, `:erlang.is_pid/1`, and
+  `:erlang.length/1` on the supported OTP baseline. Crank rejects those as
+  custom exact trace targets and its static checks reject the known source
+  forms; runtime tracing cannot recover an event the VM did not emit.
+
+  Consequently, an `{:ok, result, trace}` return means that no configured,
+  runtime-observable target was seen on that tested path (and no enabled
+  state-diff check fired). It is not proof that arbitrary code is pure. Use
+  `Crank.Domain.Pure` static checks and Boundary topology checks together with
+  property coverage; none of the three replaces the others.
 
   ## Returned shapes
 
@@ -615,17 +975,21 @@ defmodule Crank.PurityTrace do
 
   The runtime list intentionally omits `:erlang.send/2`, `:erlang.spawn/_`,
   and similar BIFs that the runtime layer cannot distinguish from the
-  worker's own lifecycle traffic. Those are caught by the static checks
-  (`CRANK_PURITY_005`) at compile time.
+  worker's own lifecycle traffic. It also omits compiled BIF forms such as
+  `:erlang.get/1`, `:erlang.self/0`, and `:erlang.node/0..1` that do not emit
+  call-trace events on the supported OTP baseline. Those are caught by the
+  static checks (`CRANK_PURITY_004..006`) at compile time.
 
   Application-named infrastructure modules (Repo, Ecto, HTTPoison, Tesla,
   Finch, Req, Swoosh, Bamboo, Mailer, Oban, etc.) are derived from
   `Crank.Check.Blacklist.runtime_module_targets/0` and merged into the
   default list, so the static and runtime layers agree on canonical
   infra names. Prefix matchers (e.g. `{:prefix, "Ecto"}` in the static
-  blacklist) are expanded by walking `:code.all_loaded/0` at call time,
-  so submodules like `Ecto.Query`, `Ecto.Multi`, `Swoosh.Mailer.*` are
-  covered without manual opt-in (Codex review #28 fix).
+  blacklist) start with a `:code.all_loaded/0` snapshot. A session-scoped
+  `:on_load` trace pattern plus a second loaded-module sweep closes the setup
+  race and applies the prefix predicate to modules first loaded while `fun`
+  runs. Thus canonical submodules such as `Ecto.Query`, `Ecto.Multi`, and
+  `Swoosh.Mailer.*` are covered whether warm or cold on that path.
 
   User-aliased names (`MyApp.Repo`) are NOT covered by default — pass
   them via `:forbidden_modules` from the test that knows the
@@ -654,9 +1018,29 @@ defmodule Crank.PurityTrace do
       {:erlang, :unique_integer, :_},
 
       # Process / ambient state (CRANK_PURITY_006)
-      {Process, :put, :_},
-      {Process, :get, :_},
-      {Process, :delete, :_},
+      {Process, :get, 1},
+      {Process, :get, 2},
+      {:erlang, :put, 2},
+      {:erlang, :get, 0},
+      {:erlang, :get_keys, 0},
+      {:erlang, :get_keys, 1},
+      {:erlang, :erase, 0},
+      {:erlang, :erase, 1},
+      {:erlang, :process_info, 1},
+      {:erlang, :process_info, 2},
+      {:erlang, :group_leader, 0},
+      {:erlang, :group_leader, 2},
+      {:erlang, :is_process_alive, 1},
+      {:erlang, :processes, 0},
+      {:erlang, :registered, 0},
+      {:erlang, :whereis, 1},
+      {:erlang, :register, 2},
+      {:erlang, :unregister, 1},
+      {:erlang, :process_flag, 3},
+      {:erlang, :system_info, 1},
+      {:erlang, :memory, 0},
+      {:erlang, :memory, 1},
+      {:erlang, :statistics, 1},
       :ets,
       :persistent_term,
       :atomics,
@@ -666,6 +1050,8 @@ defmodule Crank.PurityTrace do
       {Application, :get_env, :_},
       {Application, :fetch_env, :_},
       {Application, :fetch_env!, :_},
+      {:application, :set_env, :_},
+      {:application, :unset_env, :_},
 
       # Filesystem / OS (CRANK_PURITY_006)
       :os,
@@ -685,7 +1071,6 @@ defmodule Crank.PurityTrace do
       [
         # Identity reads (CRANK_PURITY_004) — make_ref only; self/0 and node/0
         # are routinely called by infrastructure so live in the static list only.
-        {Kernel, :make_ref, 0},
         {:erlang, :make_ref, 0}
       ] ++
       Blacklist.runtime_module_targets() ++
@@ -699,48 +1084,43 @@ defmodule Crank.PurityTrace do
   # its own trace target because `:trace.function/4` matches by
   # concrete module atom.
   #
-  # We walk `:code.all_loaded/0` rather than scanning the file system
-  # or auto-loading modules — the latter would violate the v1 design
-  # principle of "no surprises at runtime". Modules not yet loaded
-  # cannot be called, so the gap is empty in practice.
+  # We walk `:code.all_loaded/0` rather than scanning the file system or
+  # auto-loading modules — the latter would execute arbitrary on-load code.
+  # This is the initial warm-module set. Vault also arms a session-scoped
+  # `:on_load` pattern and performs a second sweep, so a canonical-prefix
+  # module loaded after this snapshot receives the same runtime predicate.
   #
-  # Cached via `:persistent_term`, keyed by the count of currently-
-  # loaded modules. The walk + filter is otherwise re-run on every
+  # Cached via `:persistent_term`, keyed by the exact ordered list of
+  # currently-loaded module identities. The walk + filter is otherwise re-run on every
   # `trace_pure/2` call, which under parallel property tests on slow
   # CI runners (and combined with the Coordinator GenServer) was the
   # dominant cost driving ExUnit's 60s property-test timeout.
-  # Invalidation: the loaded-module count changes when new modules
-  # come into the BEAM. The key compares cheaply; recompute only on
-  # mismatch. Not perfectly fingerprinted (two equally-large but
-  # different sets compare equal), but `:code.all_loaded/0` only
-  # grows during normal test runs — modules don't unload — so an
-  # equal-count match means equal sets in practice.
+  # Exact identities matter: code can unload one module and load another
+  # while preserving the count. A count-only key would then retain a stale
+  # prefix expansion and silently miss the replacement module. If the VM
+  # returns an unchanged set in a different order, the safe consequence is
+  # only an extra recomputation.
   @cache_key {__MODULE__, :expanded_prefix_targets}
 
   @spec expand_prefix_targets() :: [module()]
   defp expand_prefix_targets do
     loaded = :code.all_loaded()
-    count = length(loaded)
+    modules = Enum.map(loaded, &elem(&1, 0))
 
     case :persistent_term.get(@cache_key, :miss) do
-      {^count, cached} ->
+      {^modules, cached} ->
         cached
 
       _ ->
         targets = compute_prefix_targets(loaded)
-        :persistent_term.put(@cache_key, {count, targets})
+        :persistent_term.put(@cache_key, {modules, targets})
         targets
     end
   end
 
   defp compute_prefix_targets(loaded) do
-    elixir_prefixes = Enum.map(Blacklist.runtime_prefix_targets(), &"Elixir.#{&1}")
-
     for {mod, _} <- loaded,
-        mod_str = Atom.to_string(mod),
-        Enum.any?(elixir_prefixes, fn p ->
-          mod_str == p or String.starts_with?(mod_str, "#{p}.")
-        end),
+        Blacklist.runtime_prefix_module?(mod),
         uniq: true,
         do: mod
   end

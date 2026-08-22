@@ -4,7 +4,7 @@
 
 A traced `turn/3` modified the process dictionary. `Crank.PurityTrace` takes a `Process.get_keys/0` snapshot before and after the turn; any difference fires this code.
 
-The static check (`CRANK_PURITY_006`) catches the literal `Process.put`, `Process.get`, `Process.delete`. `CRANK_TRACE_002` catches transitive cases: a helper that uses the process dict, a logger backend that stashes a token, anything `turn/3`'s body invoked indirectly.
+The static check (`CRANK_PURITY_006`) catches literal `Process.put`, `Process.get`, `Process.get_keys`, `Process.delete`, and raw `:erlang` process-dictionary calls. `CRANK_TRACE_002` catches transitive mutations that leave a changed key set: a helper that uses the process dict, a logger backend that stashes a token, or anything `turn/3` invokes indirectly. Runtime call tracing also observes the traceable process-dictionary operations, including a put followed by an erase that restores the original key set. Compiler-inlined reads can emit no call event, so this remains a backstop rather than a sandbox.
 
 ```elixir
 def turn(:tag, %Idle{}, memory) do
@@ -42,17 +42,13 @@ end
 
 If the value really is process-scoped operational state (a request ID for downstream HTTP headers), it belongs in an adapter that runs in the gen_statem process — *outside* `turn/3`. The pure core sees a plain ID; the adapter wires it into the request headers when telemetry fires.
 
-## How to suppress at this layer
+## How to resolve at this layer
 
-Layer C — programmatic `:allow` opt. Source comments cannot suppress this code; attempting raises `CRANK_META_004`.
+This state-diff outcome is not suppressible. Layer C `:allow` can filter a traced process-dictionary call MFA, but it cannot erase the before/after key-set difference. Source comments cannot suppress this code; attempting raises `CRANK_META_004`.
 
 ```elixir
-test "machine that integrates with a library using process dict" do
-  Crank.PropertyTest.assert_pure_turn(machine, events,
-    allow: [
-      {Process, :put, :_, reason: "OpenTelemetry context propagation; sandboxed"}
-    ]
-  )
+test "machine keeps process-scoped integration state at the boundary" do
+  assert Crank.PropertyTest.assert_pure_turn(machine, events)
 end
 ```
 

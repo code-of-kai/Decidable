@@ -85,7 +85,7 @@ defmodule Crank.Errors.Catalog do
       rule: :turn_purity_transitive,
       severity: :error,
       layer: :runtime,
-      short: "Runtime trace observed impure call via helper (transitive impurity).",
+      short: "Runtime trace observed a configured forbidden call.",
       fix_category:
         "remove the impurity from the helper or move it behind a Crank.Domain.Pure marker"
     },
@@ -273,8 +273,9 @@ defmodule Crank.Errors.Catalog do
   Returns codes whose layer can be suppressed by the given suppression mechanism.
 
   Layer A (source-adjacent comments) suppresses `:static_call_site`, `:type`, and
-  some `:meta` codes. It cannot suppress `:static_topology` (Boundary config) or
-  `:runtime` (programmatic `:allow` opt) — attempts raise `CRANK_META_004`.
+  some `:meta` codes. Layer B covers topology exceptions. Layer C's
+  programmatic `:allow` entries match runtime call-trace MFAs, so they suppress
+  `CRANK_PURITY_007` only; resource and state-diff outcomes are not call MFAs.
   """
   @spec suppressible_by(:layer_a | :layer_b | :layer_c) :: [binary()]
   def suppressible_by(:layer_a),
@@ -283,8 +284,7 @@ defmodule Crank.Errors.Catalog do
   def suppressible_by(:layer_b),
     do: codes_for_layers([:static_topology])
 
-  def suppressible_by(:layer_c),
-    do: codes_for_layers([:runtime])
+  def suppressible_by(:layer_c), do: ["CRANK_PURITY_007"]
 
   defp codes_for_layers(layers) do
     layers_set = MapSet.new(layers)

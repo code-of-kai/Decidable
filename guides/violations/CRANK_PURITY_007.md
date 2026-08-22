@@ -2,7 +2,7 @@
 
 ## What triggers this
 
-`Crank.PurityTrace` ran a turn and observed an impure call somewhere in the call graph — not directly in `turn/3`'s body, but in a helper module the body called. The static call-site checks (`CRANK_PURITY_001..006`) only see what's lexically in the `turn/3` clause. Anything deeper requires the runtime trace.
+`Crank.PurityTrace` ran a turn and observed a configured runtime-call-traceable MFA. It may be directly in `turn/3` or deeper in a helper; the trace verdict records the observed MFA, not a reconstructed helper path or source location. The static call-site checks (`CRANK_PURITY_001..006`) see what's lexically in marked pure modules. Runtime tracing supplies executed-path evidence for configured calls that remain traceable after compilation.
 
 ```elixir
 defmodule MyApp.OrderMachine do
@@ -17,13 +17,13 @@ defmodule MyApp.IdGen do
 end
 ```
 
-The trace fires `CRANK_PURITY_007` naming `:erlang.unique_integer/0` and the path through `MyApp.IdGen.next/0`. *(Track B implementation: `Crank.PurityTrace` ships in the Stage 7 work.)*
+The trace fires `CRANK_PURITY_007` naming the observed `:erlang.unique_integer/0`. The failing property event helps locate the path; PurityTrace itself does not claim which helper frame issued it.
 
 ## Why it's wrong
 
-The transitive case is the one most likely to slip past code review. `MyApp.IdGen.next/0` looks pure at the call site; only by stepping into the helper does the impurity become visible. That's exactly what `Crank.PurityTrace` mechanises — it observes every call from inside the worker and reports any blacklist match anywhere in the dynamic call graph.
+The transitive case is the one most likely to slip past code review. `MyApp.IdGen.next/0` looks pure at the call site; only by stepping into the helper does the impurity become visible. `Crank.PurityTrace` mechanises that check for configured calls that the BEAM exposes to call tracing on the executed path.
 
-The fix has the same shape as the static-layer fixes: lift the impurity out of the helper, or mark the helper with `use Crank.Domain.Pure` and fix the impurity inside it (so the static layer catches it at compile time too). What you cannot do is leave the helper impure and route around `turn/3`'s purity guarantee — the trace will keep failing.
+The fix has the same shape as the static-layer fixes: lift the impurity out of the helper, or mark the helper with `use Crank.Domain.Pure` and fix the impurity inside it (so the static layer catches it at compile time too). Runtime tracing is not a sandbox: compiler-inlined BIFs can emit no call event, which is why transitive helpers should also opt into the static contract wherever you control their source.
 
 ## How to fix
 
@@ -67,6 +67,8 @@ test "order machine is pure" do
   )
 end
 ```
+
+Crank normalises supported exact `System`, `Process`, and `Kernel` wrapper aliases in both `:forbidden_modules` and `:allow`, so a suppression written for `System.system_time/0` matches the emitted `:erlang.system_time/0` event. Known exact aliases or BIFs that compile without any call event are rejected before the callback runs. Whole-module and wildcard entries cover only the runtime-call-traceable surface and must not be treated as a purity proof.
 
 ## See also
 

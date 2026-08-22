@@ -20,6 +20,7 @@ defmodule Crank.PurityTraceTest.DestroyObserver do
   end
 
   def count(%{observer: observer, collector: collector}, coordinator) do
+    trace_owner = trace_owner(coordinator)
     ref = :trace.delivered(observer, :all)
 
     receive do
@@ -39,13 +40,13 @@ defmodule Crank.PurityTraceTest.DestroyObserver do
 
     {attempts, trues, falses} =
       Enum.reduce(messages, {0, 0, 0}, fn
-        {:trace, ^coordinator, :call, {:trace, :session_destroy, [_session]}}, {a, t, f} ->
+        {:trace, ^trace_owner, :call, {:trace, :session_destroy, [_session]}}, {a, t, f} ->
           {a + 1, t, f}
 
-        {:trace, ^coordinator, :return_from, {:trace, :session_destroy, 1}, true}, {a, t, f} ->
+        {:trace, ^trace_owner, :return_from, {:trace, :session_destroy, 1}, true}, {a, t, f} ->
           {a, t + 1, f}
 
-        {:trace, ^coordinator, :return_from, {:trace, :session_destroy, 1}, false}, {a, t, f} ->
+        {:trace, ^trace_owner, :return_from, {:trace, :session_destroy, 1}, false}, {a, t, f} ->
           {a, t, f + 1}
 
         _, acc ->
@@ -53,6 +54,15 @@ defmodule Crank.PurityTraceTest.DestroyObserver do
       end)
 
     %{attempts: attempts, trues: trues, falses: falses}
+  end
+
+  defp trace_owner(coordinator) do
+    case :sys.get_state(coordinator) do
+      %{vault: %{pid: vault}} when is_pid(vault) -> vault
+      _other -> coordinator
+    end
+  catch
+    :exit, _reason -> coordinator
   end
 
   defp collect(acc) do

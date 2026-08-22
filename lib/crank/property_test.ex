@@ -71,8 +71,9 @@ defmodule Crank.PropertyTest do
   produce a minimal failing input.
 
   Options are forwarded to `Crank.PurityTrace.Session.trace_sequence/4`
-  (`:timeout`, `:max_heap_size`, `:forbidden_modules`, `:allow`,
-  `:atom_table_check`). Empty `events` performs no trace work.
+  (`:timeout`, `:max_heap_size`, `:forbidden_modules`,
+  `:additional_forbidden_modules`, `:allow`, `:atom_table_check`). Empty
+  `events` performs no trace work.
   """
   @spec turn_traced(Crank.t(), [term()], keyword()) :: traced_result()
   def turn_traced(%Crank{} = machine, events, opts \\ []) when is_list(events) do

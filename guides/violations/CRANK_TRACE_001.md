@@ -45,21 +45,17 @@ def turn({:lookup, key}, %Idle{}, memory) when is_atom(key) do
 end
 ```
 
-## How to suppress at this layer
+## How to resolve at this layer
 
-Layer C — programmatic `:allow` opt. Source comments cannot suppress runtime trace observations; attempting raises `CRANK_META_004`.
+This state-diff outcome is not suppressible. Layer C `:allow` can filter a traced atom-conversion MFA, but it cannot erase measured VM atom-count growth. Source comments cannot suppress runtime outcomes; attempting raises `CRANK_META_004`.
 
 ```elixir
-test "machine that legitimately creates atoms during config load" do
-  Crank.PropertyTest.assert_pure_turn(machine, events,
-    allow: [
-      {:erlang, :binary_to_atom, :_, reason: "config keys parsed once at boot"}
-    ]
-  )
+test "machine does not grow the atom table" do
+  Crank.PropertyTest.assert_pure_turn(machine, events, atom_table_check: true)
 end
 ```
 
-If you also want to *gate* this strictly — turn the warning into an error — use `Crank.PurityTrace`'s `:strict_atom_table` opt (when shipped; see open questions in the plan).
+The atom-count check is opt-in because the atom table is VM-global and parallel tests can create unrelated atoms. Enable `:atom_table_check` only in a controlled sequential test. If the code legitimately creates atoms during configuration, move that work outside the traced turn instead of suppressing the observation.
 
 ## See also
 

@@ -79,12 +79,13 @@ defmodule Crank.Errors.CatalogTest do
       refute "CRANK_PURITY_001" in codes
     end
 
-    test "Layer C covers runtime only" do
+    test "Layer C covers call-trace violations, not resource or state-diff outcomes" do
       codes = Catalog.suppressible_by(:layer_c)
-      assert "CRANK_PURITY_007" in codes
-      assert "CRANK_RUNTIME_001" in codes
-      assert "CRANK_RUNTIME_002" in codes
-      assert "CRANK_TRACE_001" in codes
+      assert codes == ["CRANK_PURITY_007"]
+      refute "CRANK_RUNTIME_001" in codes
+      refute "CRANK_RUNTIME_002" in codes
+      refute "CRANK_TRACE_001" in codes
+      refute "CRANK_TRACE_002" in codes
       refute "CRANK_PURITY_001" in codes
     end
   end

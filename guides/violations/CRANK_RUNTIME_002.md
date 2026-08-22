@@ -59,9 +59,9 @@ Crank.Server.start_link(MyMachine, init_args,
 )
 ```
 
-## How to suppress at this layer
+## How to resolve at this layer
 
-Layer C — programmatic option on test helpers. Source comments cannot suppress this code; attempting raises `CRANK_META_004`.
+This outcome is not suppressible. Layer C `:allow` matches call MFAs and cannot match a deadline expiry. Source comments also cannot suppress this code; attempting raises `CRANK_META_004`.
 
 ```elixir
 test "long-running but bounded compute" do

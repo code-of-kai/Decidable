@@ -6,7 +6,7 @@ You probably arrived here because your build emitted a `CRANK_*` error or warnin
 
 - **Compile-time call-site checks.** Calling a known-impure function from inside `turn/3` is a compile error.
 - **Post-compile topology checks** (via [Boundary](https://github.com/sasa1977/boundary)). The machine module is forbidden from depending on infrastructure modules.
-- **Runtime tracing under property tests.** During `Crank.PropertyTest` runs, any process message, ETS write, or other observable effect from inside `turn/3` fails the test.
+- **Runtime tracing under property tests.** During `Crank.PropertyTest` runs, configured calls that the BEAM exposes to call tracing fail the test; process-dictionary and optional atom-table diffs provide additional backstops. This is a diagnostic layer, not a sandbox.
 
 Most users never read past this paragraph. The layers are silent when your code is clean. The pages below exist for the moment something fails.
 

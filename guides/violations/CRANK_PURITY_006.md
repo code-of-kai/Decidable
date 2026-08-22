@@ -2,7 +2,7 @@
 
 ## What triggers this
 
-A read or write of process-wide or VM-wide state from `turn/3`. The blacklist covers `Process.put/2`, `Process.get/0..2`, `Process.delete/1`, `:ets.*`, `:persistent_term.*`, `:atomics.*`, `:counters.*`, `Application.get_env`, `Application.fetch_env`, `Application.fetch_env!`, `:os.*`, `File.*`, `:file.*`, `Code.eval_string`, `Code.eval_quoted`, `Code.compile_string`, `String.to_atom`, `:erlang.list_to_atom`, `:erlang.binary_to_atom`.
+A read or write of process-wide or VM-wide state from `turn/3`. The blacklist covers `Process.put/2`, `Process.get/0..2`, `Process.get_keys/0`, `Process.delete/1`, the raw `:erlang` process-dictionary BIFs, `Process.info/1..2`, `Process.group_leader/0..2`, their raw `:erlang` forms, `:ets.*`, `:persistent_term.*`, `:atomics.*`, `:counters.*`, `Application.get_env`, `Application.fetch_env`, `Application.fetch_env!`, `:os.*`, `File.*`, `:file.*`, `Code.eval_string`, `Code.eval_quoted`, `Code.compile_string`, `String.to_atom`, `:erlang.list_to_atom`, and `:erlang.binary_to_atom`.
 
 ```elixir
 def turn(:start, %Idle{}, memory) do
@@ -16,6 +16,12 @@ end
 Ambient state is the antithesis of a pure core. ETS contents change between replays. Application config differs between dev, test, and prod. Process dictionary entries are invisible at the call site. Filesystem reads tie the test suite to whichever working directory the runner happens to launch in. None of these dependencies show up in the function signature — they are *implicit* inputs that make the same `(event, state, memory)` return different results.
 
 The fix is to make the inputs explicit. Whatever the ambient store provided, plumb it through `start/1` into `memory` (so it's part of the snapshot and travels with the machine), or into the event payload (so it's visible per-call). The domain model only depends on its arguments, period.
+
+The static check is essential for direct BIF forms. The compiler lowers some
+calls, including compiled `:erlang.get/1`, to instructions that emit no
+runtime call-trace event. `Crank.PurityTrace` catches the observable forms and
+state mutations; it is not a replacement for marking the source with
+`Crank.Domain.Pure`.
 
 ## How to fix
 

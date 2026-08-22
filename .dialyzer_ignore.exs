@@ -6,8 +6,6 @@
 
 [
   {"lib/crank/server.ex", "Function handle_worker_timeout/3 has no local return."},
-  {"lib/crank/purity_trace/guardian.ex",
-   "The created anonymous function only terminates with explicit exception."},
   {"lib/crank/property_test.ex",
    "The pattern variable _other@1 can never match the type, because it is covered by previous clauses."}
 ]

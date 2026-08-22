@@ -2,19 +2,17 @@
 
 This guide describes the canonical Crank pattern for verifying purity: pure-mode `Crank.turn/2` paired with StreamData and runtime tracing. Every property test becomes a purity test for free.
 
-> The runtime-tracing helpers documented here (`Crank.PurityTrace`, `Crank.PropertyTest.assert_pure_turn/3`) ship with Track B of the purity-enforcement plan. The compile-time call-site checks already live in `main` (commit `ecc0618`). The pattern below is the contract; once Track B lands, the same code will execute end-to-end.
-
 ## What property testing buys you
 
 Crank's enforcement story has three layers:
 
 1. **Static call-site checks** — Credo (warning) and `@before_compile` (error) walk every `turn/3` body and reject calls to known-impure modules.
 2. **Topology checks** — Boundary rejects domain → infrastructure references at the dependency-graph level.
-3. **Runtime tracing** — `Crank.PurityTrace` watches every call from inside the running turn and reports any blacklist match anywhere in the dynamic call graph.
+3. **Runtime tracing** — `Crank.PurityTrace` watches configured calls that the BEAM exposes to call tracing and reports matches in the executed dynamic call graph.
 
 The first two are static. They miss everything that depends on values computed at runtime — dynamic dispatch, calls into helpers whose body the static checks don't see, and side effects buried two levels deep in third-party code.
 
-The third closes that gap *for tested execution paths*. Property tests dramatically expand "tested" — generating hundreds or thousands of event sequences from a small generator definition. Combine the two and you get high-coverage runtime verification with little additional code.
+The third closes much of that gap *for tested execution paths*. Property tests dramatically expand "tested" — generating hundreds or thousands of event sequences from a small generator definition. Some compiled BIFs emit no call-trace event, so runtime tracing is a diagnostic rather than a sandbox; the static and topology layers remain required. Combine all three and you get high-coverage verification with little additional code.
 
 ## Generators from `transitions/0`
 
@@ -71,7 +69,7 @@ defmodule MyApp.OrderMachineTest do
 end
 ```
 
-Read it top-down: a generator produces an arbitrary list of order events, the test starts a fresh machine, and `assert_pure_turn/3` runs the sequence under a trace. If any event triggers an impure call — directly in `turn/3` or transitively — the test fails with a `Crank.Errors.Violation` naming the call, the path, and the offending event.
+Read it top-down: a generator produces an arbitrary list of order events, the test starts a fresh machine, and `assert_pure_turn/3` runs the sequence under a trace. If an event reaches a configured runtime-call-traceable target — directly in `turn/3` or transitively — the test fails with a `Crank.Errors.Violation` naming the observed MFA. The property failure identifies the offending generated event; the call trace does not reconstruct a source path.
 
 ## What `assert_pure_turn/3` does
 
@@ -82,15 +80,15 @@ def assert_pure_turn(machine, events, opts \\ [])
 
 The helper:
 
-1. Spawns a worker process under `Crank.TaskSupervisor` (the supervisor `Crank.Application` already starts on boot).
-2. Creates an isolated trace session via `:trace.session_create/3` (OTP 27+).
-3. Sets trace patterns for every entry in `Crank.Check.Blacklist` (the same source of truth as the static layer).
-4. Runs the events through `Crank.turn/2` synchronously inside the worker.
-5. Collects the trace and asserts no impure calls were observed.
-6. Tears down the session unconditionally in an `ensure` block.
-7. Returns the final `%Crank{}` so the caller can chain assertions on state and memory.
+1. Starts a per-call Guardian with a paused worker and an independent deadline sentinel.
+2. Opens an isolated OTP 27+ trace session in the Coordinator's private Vault.
+3. Arms the runtime-observable entries derived from `Crank.Check.Blacklist`, Crank's explicit runtime targets, and the session-scoped cold-module prefix tracker.
+4. Attaches the exact worker before the Guardian arms its deadline and admits the event sequence.
+5. Runs the events through `Crank.turn/2` synchronously inside the worker.
+6. Requires worker death, confirmed trace delivery, and a terminal deadline outcome before accepting the verdict.
+7. Destroys the session and joins its owners unconditionally, then returns the final `%Crank{}` so the caller can chain state assertions.
 
-Each call is independent. Parallel property tests do not interfere with each other — the OTP 27+ session API guarantees per-call isolation. *(This is verified by the concurrency-stress test that ships with Track B.)*
+Each call is independent. Parallel property tests use separate OTP 27+ trace sessions, and Crank serialises the trace-control operations that OTP does not make concurrency-safe. The concurrency stress tests verify that contract.
 
 ## Reading a failure
 
@@ -98,10 +96,9 @@ When `assert_pure_turn/3` fails, the failure message is a `Crank.Errors` pretty-
 
 ```
 error: [CRANK_PURITY_007] Crank purity-enforcement violation
-  test/my_app/order_machine_test.exs:14
 
   Why: remove the impurity from the helper or move it behind a Crank.Domain.Pure marker
-  Context: trace observed :erlang.unique_integer/0 via MyApp.IdGen.next/0
+  Context: Runtime trace observed :erlang.unique_integer/0 during traced turn
 
   Fix: telemetry-as-want or wants/2 declaration
     Wrong:
@@ -115,7 +112,7 @@ error: [CRANK_PURITY_007] Crank purity-enforcement violation
 The relevant pieces:
 
 - **The code** (`CRANK_PURITY_007`) tells you which discipline was broken; click through to the doc page for the full treatment.
-- **The context** names the specific impure call observed, plus the helper module that called it. This is the path the trace recorded.
+- **The context** names the specific runtime MFA observed. PurityTrace does not claim a source location or helper path; use the failing event and ordinary debugging tools to find the caller.
 - **The shrunk input** appears below in StreamData's standard failure block — the minimal event sequence that still triggers the impurity.
 
 ## Determinism and shrinking
@@ -183,7 +180,7 @@ If you're contributing a new check, add the negative fixture alongside the new c
 
 ## Programmatic suppression (Layer C)
 
-Some violations are deliberate. A `Decimal.add/2` call is impure under the strictest reading (the Decimal library uses process-dict to track precision settings) but for almost everyone it counts as pure. The Layer C `:allow` opt silences specific calls without changing the test's purity contract:
+Some configured call observations are deliberate. A `Decimal.add/2` call may reach a process-dictionary helper but still fall inside a project's reviewed trust boundary. The Layer C `:allow` opt filters creation of `CRANK_PURITY_007` for matching MFAs:
 
 ```elixir
 Crank.PropertyTest.assert_pure_turn(machine, events,
@@ -196,24 +193,27 @@ Crank.PropertyTest.assert_pure_turn(machine, events,
 
 Each entry is `{module, function, arity, opts}`; `:_` matches any value. The `:reason` opt is required — see [Suppressions](suppressions.md) for the full mechanism.
 
-Layer C suppressions are scoped per-call. They do not leak into other tests, do not modify global state, and emit `[:crank, :suppression]` telemetry so projects can audit how often each suppression fires.
+For supported exact `System`, `Process`, and `Kernel` wrapper entries, Crank normalises both the forbidden target and the suppression to the MFA emitted by the VM. For example, `{System, :system_time, 0}` matches `{:erlang, :system_time, 0}`. Known exact targets that compile without a call event are rejected before the callback runs. Whole-module and wildcard entries cover only functions that remain call-traceable after compilation; they are not a purity proof.
+
+Layer C declarations are scoped per-call. They do not leak into other tests or modify global state. Matching calls remain in the returned trace; only violation creation is filtered. `[:crank, :suppression]` telemetry records each active declaration per traced step, whether or not a matching call occurs.
 
 ## Aliased infra modules (`MyApp.Repo`, `MyApp.Mailer`, …)
 
-The default `:forbidden_modules` list is derived from `Crank.Check.Blacklist` and covers the canonical names (`Repo`, `Ecto`, `HTTPoison`, `Tesla`, `Finch`, `Req`, `Swoosh`, `Bamboo`, `Mailer`, `Oban`, `Logger`, `File`). If your app uses an aliased module (`MyApp.Repo` instead of `Repo`), the runtime trace doesn't see it by default — trace patterns are per-loaded-module-atom, not name-prefix.
+The default `:forbidden_modules` list is derived from `Crank.Check.Blacklist` and covers the canonical names (`Repo`, `Ecto`, `HTTPoison`, `Tesla`, `Finch`, `Req`, `Swoosh`, `Bamboo`, `Mailer`, `Oban`, `Logger`, `File`). Canonical prefix modules loaded for the first time inside the callback are covered by a session-scoped `:on_load` pattern. If your app uses an aliased module (`MyApp.Repo` instead of `Repo`), the runtime trace still doesn't see it by default — the canonical name predicate cannot infer application-specific aliases.
 
 Two ways to close this gap:
 
 1. **Rely on Boundary** (preferred). Configure `:third_party_impure` in your project's `:boundary` keyword. Boundary's compile-time check rejects domain → `MyApp.Repo` references topologically, so the runtime trace doesn't have to catch every site.
 
-2. **Extend the runtime list per test**:
+2. **Add required runtime targets per test**:
 
 ```elixir
 Crank.PropertyTest.assert_pure_turn(machine, events,
-  forbidden_modules:
-    Crank.PurityTrace.default_forbidden_targets() ++ [MyApp.Repo, MyApp.Mailer]
+  additional_forbidden_modules: [MyApp.Repo, MyApp.Mailer]
 )
 ```
+
+Use `:additional_forbidden_modules` for this case. It retains the default cold-prefix tracker and fails before the turn if an added target cannot be armed. `:forbidden_modules` is a complete override; copying `default_forbidden_targets/0` into it disables the private cold-load tracker that only the implicit/additive default path installs.
 
 The static call-site checks (`Crank.Check.TurnPurity` and `Crank.Check.CompileTime`) match by string-prefix, so they catch `MyApp.Repo` without configuration. Only the runtime layer needs the explicit aliasing.
 
@@ -228,7 +228,7 @@ Crank.PropertyTest.assert_pure_turn(machine, events,
 )
 ```
 
-If the worker blows past either limit, the test fails with `CRANK_RUNTIME_001` (heap) or `CRANK_RUNTIME_002` (timeout). For tight loops, the timeout path uses `Task.shutdown(:brutal_kill)` to kill the worker from outside — same-process timers can't preempt non-yielding code.
+If the worker blows past either limit, the test fails with `CRANK_RUNTIME_001` (heap) or `CRANK_RUNTIME_002` (timeout). For tight loops, an independent high-priority sentinel kills the exact worker generation from outside; a same-process timer could not preempt non-yielding code.
 
 ## Putting it together
 

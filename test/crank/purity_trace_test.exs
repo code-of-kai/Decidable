@@ -59,6 +59,73 @@ defmodule Crank.PurityTraceTest do
       assert v.severity == :error
       assert v.metadata.layer == :runtime
     end
+
+    test "callback cannot blind tracing with the sensitive process flag" do
+      assert {:impurity, violations, trace} =
+               PurityTrace.trace_pure(
+                 fn ->
+                   _ = Process.get_keys()
+                   Process.flag(:sensitive, true)
+                   DateTime.utc_now()
+                 end,
+                 forbidden_modules: [:erlang | @datetime_only]
+               )
+
+      assert Enum.any?(violations, fn violation ->
+               violation.violating_call == %{module: :erlang, function: :process_flag, arity: 2}
+             end)
+
+      assert {:call, {:erlang, :process_flag, 2}} in trace
+      assert Enum.count(trace, &(&1 == {:call, {:erlang, :get_keys, 0}})) == 1
+    end
+
+    test "callback max-heap tampering remains an unsuppressible impurity" do
+      assert {:impurity, violations, trace} =
+               PurityTrace.trace_pure(
+                 fn -> Process.flag(:max_heap_size, %{size: 1_000_000, kill: false}) end,
+                 forbidden_modules: []
+               )
+
+      assert Enum.any?(violations, fn violation ->
+               violation.violating_call == %{module: :erlang, function: :process_flag, arity: 2}
+             end)
+
+      assert {:call, {:erlang, :process_flag, 2}} in trace
+      assert Enum.count(trace, &(&1 == {:call, {:erlang, :process_flag, 2}})) == 1
+    end
+
+    test "wrapper completion clock does not erase a user monotonic-time call" do
+      assert {:impurity, violations, trace} =
+               PurityTrace.trace_pure(
+                 fn -> :erlang.monotonic_time() end,
+                 forbidden_modules: [:erlang]
+               )
+
+      assert Enum.any?(violations, fn violation ->
+               violation.violating_call == %{
+                 module: :erlang,
+                 function: :monotonic_time,
+                 arity: 0
+               }
+             end)
+
+      assert Enum.count(trace, &(&1 == {:call, {:erlang, :monotonic_time, 0}})) == 1
+    end
+
+    test "allow entries cannot suppress protocol process-flag mutation" do
+      assert {:impurity, violations, trace} =
+               PurityTrace.trace_pure(
+                 fn -> Process.flag(:trap_exit, true) end,
+                 forbidden_modules: [],
+                 allow: [{:_, :_, :_, reason: "wildcard suppression control"}]
+               )
+
+      assert Enum.any?(violations, fn violation ->
+               violation.violating_call == %{module: :erlang, function: :process_flag, arity: 2}
+             end)
+
+      assert {:call, {:erlang, :process_flag, 2}} in trace
+    end
   end
 
   # ── Gate 3: transitive-impurity test ──────────────────────────────────────
@@ -183,6 +250,22 @@ defmodule Crank.PurityTraceTest do
                )
     end
 
+    test "a callback promoted to max priority still cannot starve its deadline sentinel" do
+      tight_loop = fn ->
+        Process.flag(:priority, :max)
+        loop = fn loop -> loop.(loop) end
+        loop.(loop)
+      end
+
+      assert {:resource_exhausted, :timeout, trace} =
+               PurityTrace.trace_pure(tight_loop,
+                 timeout: 100,
+                 forbidden_modules: []
+               )
+
+      assert {:call, {:erlang, :process_flag, 2}} in trace
+    end
+
     # Codex review #4 (2026-05-07) finding 1: a chatty impure loop
     # that emits trace events forever should still time out. The
     # original `receive ... after timeout` reset its budget on every
@@ -216,6 +299,123 @@ defmodule Crank.PurityTraceTest do
 
       assert elapsed < 5_000,
              "expected timeout within ~200ms + overhead, took #{elapsed}ms — relative-per-message timeout regression?"
+    end
+
+    test "an on-time worker completion survives a late Session observer" do
+      parent = self()
+
+      caller =
+        spawn(fn ->
+          result =
+            PurityTrace.trace_pure(
+              fn ->
+                send(parent, {:deadline_worker_ready, self()})
+
+                receive do
+                  :finish -> :completed_on_time
+                end
+              end,
+              timeout: 300,
+              forbidden_modules: @rand_only
+            )
+
+          send(parent, {:deadline_result, self(), result})
+        end)
+
+      assert_receive {:deadline_worker_ready, worker}, 1_000
+      Process.sleep(80)
+      true = :erlang.suspend_process(caller)
+
+      try do
+        send(worker, :finish)
+        Process.sleep(350)
+      after
+        true = :erlang.resume_process(caller)
+      end
+
+      assert_receive {:deadline_result, ^caller, result}, 2_000
+      assert {:ok, :completed_on_time, []} = result
+    end
+
+    test "timeout zero kills the paused worker without running user code" do
+      parent = self()
+
+      assert {:resource_exhausted, :timeout, _trace} =
+               PurityTrace.trace_pure(
+                 fn ->
+                   send(parent, :zero_timeout_ran)
+                   :unexpected
+                 end,
+                 timeout: 0,
+                 forbidden_modules: @rand_only
+               )
+
+      refute_received :zero_timeout_ran
+    end
+
+    test "Guardian enforces the deadline while the Session caller is suspended" do
+      parent = self()
+
+      caller =
+        spawn(fn ->
+          result =
+            PurityTrace.trace_pure(
+              fn ->
+                send(parent, {:guardian_deadline_worker, self()})
+
+                receive do
+                  :never -> :unexpected
+                end
+              end,
+              timeout: 100,
+              forbidden_modules: @rand_only
+            )
+
+          send(parent, {:guardian_deadline_result, self(), result})
+        end)
+
+      assert_receive {:guardian_deadline_worker, worker}, 1_000
+      true = :erlang.suspend_process(caller)
+
+      try do
+        Process.sleep(250)
+        refute Process.alive?(worker)
+      after
+        true = :erlang.resume_process(caller)
+      end
+
+      assert_receive {:guardian_deadline_result, ^caller, result}, 2_000
+      assert {:resource_exhausted, :timeout, _trace} = result
+    end
+
+    test "timeout traces remove only the wrapper get_keys prelude" do
+      assert {:resource_exhausted, :timeout, wrapper_only_trace} =
+               PurityTrace.trace_pure(
+                 fn ->
+                   receive do
+                     :never -> :ok
+                   end
+                 end,
+                 timeout: 30,
+                 forbidden_modules: [:erlang]
+               )
+
+      refute {:call, {:erlang, :get_keys, 0}} in wrapper_only_trace
+
+      assert {:resource_exhausted, :timeout, user_trace} =
+               PurityTrace.trace_pure(
+                 fn ->
+                   _ = Process.get_keys()
+
+                   receive do
+                     :never -> :ok
+                   end
+                 end,
+                 timeout: 30,
+                 forbidden_modules: [:erlang]
+               )
+
+      assert Enum.count(user_trace, &(&1 == {:call, {:erlang, :get_keys, 0}})) == 1
     end
 
     test "long-running computation that exceeds timeout is killed" do
@@ -382,12 +582,474 @@ defmodule Crank.PurityTraceTest do
   # ── Default forbidden list and option handling ────────────────────────────
 
   describe "default forbidden_targets" do
+    test "default wrapper bookkeeping stays invisible for a pure callback" do
+      assert {:ok, :clean, []} = PurityTrace.trace_pure(fn -> :clean end)
+    end
+
     test "default list catches stdlib non-determinism" do
       assert {:impurity, vs, _} = PurityTrace.trace_pure(fn -> DateTime.utc_now() end)
 
       assert Enum.any?(vs, fn v ->
                v.code == "CRANK_PURITY_007" and v.violating_call.module == DateTime
              end)
+    end
+
+    test "raw process-dictionary mutation cannot hide by restoring the baseline" do
+      key = make_ref()
+
+      assert {:impurity, violations, trace} =
+               PurityTrace.trace_pure(fn ->
+                 :erlang.put(key, :value)
+                 :erlang.erase(key)
+                 :clean
+               end)
+
+      assert {:call, {:erlang, :put, 2}} in trace
+      assert {:call, {:erlang, :erase, 1}} in trace
+
+      assert Enum.any?(violations, fn violation ->
+               violation.violating_call == %{module: :erlang, function: :put, arity: 2}
+             end)
+
+      assert Enum.any?(violations, fn violation ->
+               violation.violating_call == %{module: :erlang, function: :erase, arity: 1}
+             end)
+    end
+
+    test "runtime-traceable process-dictionary reads remain observable" do
+      key = make_ref()
+
+      assert {:impurity, _violations, trace} =
+               PurityTrace.trace_pure(fn ->
+                 {
+                   Process.get(key),
+                   :erlang.get(),
+                   :erlang.get_keys(key),
+                   Process.get_keys()
+                 }
+               end)
+
+      assert {:call, {Process, :get, 1}} in trace
+      assert {:call, {:erlang, :get, 0}} in trace
+      assert {:call, {:erlang, :get_keys, 1}} in trace
+      assert Enum.count(trace, &(&1 == {:call, {:erlang, :get_keys, 0}})) == 1
+    end
+
+    test "default list covers traceable ambient-process BIFs without false promises" do
+      defaults = PurityTrace.default_forbidden_targets()
+
+      for target <- [
+            {Process, :get, 1},
+            {Process, :get, 2},
+            {:erlang, :put, 2},
+            {:erlang, :get, 0},
+            {:erlang, :get_keys, 0},
+            {:erlang, :get_keys, 1},
+            {:erlang, :erase, 0},
+            {:erlang, :erase, 1},
+            {:erlang, :process_info, 1},
+            {:erlang, :process_info, 2},
+            {:erlang, :group_leader, 0},
+            {:erlang, :group_leader, 2}
+          ] do
+        assert target in defaults
+      end
+
+      refute {:erlang, :get, 1} in defaults
+    end
+
+    test "process metadata and group-leader reads are runtime impurities" do
+      assert {:impurity, _violations, trace} =
+               PurityTrace.trace_pure(fn ->
+                 {:erlang.process_info(self(), :status), Process.group_leader()}
+               end)
+
+      assert {:call, {:erlang, :process_info, 2}} in trace
+      assert {:call, {:erlang, :group_leader, 0}} in trace
+    end
+
+    test "process registry and VM state are runtime impurities" do
+      registered_name = :"crank_purity_worker_#{System.unique_integer([:positive])}"
+
+      assert {:impurity, _violations, trace} =
+               PurityTrace.trace_pure(fn ->
+                 alive? = Process.alive?(self())
+                 processes = Process.list()
+                 registered = Process.registered()
+                 found = Process.whereis(registered_name)
+                 true = Process.register(self(), registered_name)
+                 true = Process.unregister(registered_name)
+                 save_calls = :erlang.process_flag(self(), :save_calls, 0)
+                 process_count = :erlang.system_info(:process_count)
+                 memory = :erlang.memory(:total)
+                 statistics = :erlang.statistics(:run_queue)
+
+                 {alive?, length(processes), length(registered), found, save_calls, process_count,
+                  memory, statistics}
+               end)
+
+      for target <- [
+            {:erlang, :is_process_alive, 1},
+            {:erlang, :processes, 0},
+            {:erlang, :registered, 0},
+            {:erlang, :whereis, 1},
+            {:erlang, :register, 2},
+            {:erlang, :unregister, 1},
+            {:erlang, :process_flag, 3},
+            {:erlang, :system_info, 1},
+            {:erlang, :memory, 1},
+            {:erlang, :statistics, 1}
+          ] do
+        assert {:call, target} in trace
+      end
+    end
+
+    test "application configuration writes cannot hide by restoring the baseline" do
+      key = :"crank_purity_env_#{System.unique_integer([:positive])}"
+
+      on_exit(fn -> Application.delete_env(:crank, key) end)
+
+      assert {:impurity, _violations, trace} =
+               PurityTrace.trace_pure(fn ->
+                 :ok = Application.put_env(:crank, key, :wrapper)
+                 :ok = Application.delete_env(:crank, key)
+                 :ok = :application.set_env(:crank, key, :raw)
+                 :ok = :application.unset_env(:crank, key)
+                 :done
+               end)
+
+      for target <- [
+            {:application, :set_env, 4},
+            {:application, :unset_env, 3},
+            {:application, :set_env, 3},
+            {:application, :unset_env, 2}
+          ] do
+        assert {:call, target} in trace
+      end
+    end
+
+    test "custom wrapper targets canonicalize and unobservable targets fail closed" do
+      assert {:impurity, _violations, system_trace} =
+               PurityTrace.trace_pure(fn -> System.system_time() end,
+                 forbidden_modules: [{System, :system_time, 0}]
+               )
+
+      assert {:call, {:erlang, :system_time, 0}} in system_trace
+
+      assert {:impurity, _violations, process_trace} =
+               PurityTrace.trace_pure(fn -> Process.alive?(self()) end,
+                 forbidden_modules: [{Process, :alive?, 1}]
+               )
+
+      assert {:call, {:erlang, :is_process_alive, 1}} in process_trace
+
+      for {alias_target, runtime_target, callback} <- [
+            {{System, :os_time, 0}, {:os, :system_time, 0}, fn -> System.os_time() end},
+            {{Process, :get, 0}, {:erlang, :get, 0}, fn -> Process.get() end},
+            {{Process, :read_timer, 1}, {:erlang, :read_timer, 1},
+             fn ->
+               Process.read_timer(make_ref())
+             end},
+            {{Kernel, :send, 2}, {:erlang, :send, 2}, fn -> send(self(), :probe) end},
+            {{Kernel, :spawn_link, 1}, {:erlang, :spawn_link, 1},
+             fn ->
+               spawn_link(fn -> :ok end)
+             end},
+            {{Kernel, :spawn_link, 3}, {:erlang, :spawn_link, 3},
+             fn ->
+               spawn_link(Process, :sleep, [0])
+             end},
+            {{Kernel, :spawn_monitor, 3}, {:erlang, :spawn_monitor, 3},
+             fn ->
+               spawn_monitor(Process, :sleep, [0])
+             end},
+            {{Kernel, :exit, 1}, {:erlang, :exit, 1},
+             fn ->
+               try do
+                 exit(:custom_target_probe)
+               catch
+                 :exit, :custom_target_probe -> :caught
+               end
+             end},
+            {{Kernel, :throw, 1}, {:erlang, :throw, 1},
+             fn ->
+               try do
+                 throw(:custom_target_probe)
+               catch
+                 :throw, :custom_target_probe -> :caught
+               end
+             end}
+          ] do
+        assert {:impurity, _violations, trace} =
+                 PurityTrace.trace_pure(callback, forbidden_modules: [alias_target])
+
+        assert {:call, runtime_target} in trace
+      end
+
+      assert {:ok, _time, allowed_trace} =
+               PurityTrace.trace_pure(fn -> System.system_time() end,
+                 forbidden_modules: [{System, :system_time, 0}],
+                 allow: [{System, :system_time, 0, reason: "controlled test clock"}]
+               )
+
+      assert {:call, {:erlang, :system_time, 0}} in allowed_trace
+
+      assert {:impurity, _violations, _trace} =
+               PurityTrace.trace_pure(fn -> System.system_time() end,
+                 forbidden_modules: [{System, :system_time, 0}],
+                 allow: [{System, :system_time, 1, reason: "different arity"}]
+               )
+
+      parent = self()
+
+      for target <- [
+            {:erlang, :get, 1},
+            {Kernel, :self, 0},
+            {:erlang, :is_pid, 1},
+            {Kernel, :length, 1},
+            {Kernel, :apply, 2},
+            {:erlang, :apply, 2},
+            {:erlang, :apply, 3}
+          ] do
+        assert_raise ArgumentError, ~r/not runtime-observable in compiled code/, fn ->
+          PurityTrace.trace_pure(
+            fn -> send(parent, {:unobservable_callback_ran, target}) end,
+            forbidden_modules: [target]
+          )
+        end
+
+        refute_received {:unobservable_callback_ran, ^target}
+      end
+
+      assert_raise ArgumentError, ~r/no single runtime-observable wildcard/, fn ->
+        PurityTrace.trace_pure(fn -> send(parent, :ambiguous_callback_ran) end,
+          forbidden_modules: [{Process, :get, :_}]
+        )
+      end
+
+      refute_received :ambiguous_callback_ran
+
+      assert_raise ArgumentError, ~r/matched no runtime-observable function/, fn ->
+        PurityTrace.trace_pure(
+          fn ->
+            send(parent, :missing_target_callback_ran)
+            :unreachable
+          end,
+          forbidden_modules: [{DateTime, :crank_no_such_function, 0}]
+        )
+      end
+
+      refute_received :missing_target_callback_ran
+    end
+
+    test "prefix target cache invalidates when loaded module identity changes at equal count" do
+      cache_key = {PurityTrace, :expanded_prefix_targets}
+      caller = Crank.PurityTrace.CacheSwapCaller
+      dummy = Crank.PurityTrace.CacheSwapDummy
+      probe = Ecto.CrankEqualCountProbe
+      modules = [caller, dummy, probe]
+
+      Enum.each(modules, &unload_test_module/1)
+      _ = :persistent_term.erase(cache_key)
+
+      on_exit(fn ->
+        Enum.each(modules, &unload_test_module/1)
+        _ = :persistent_term.erase(cache_key)
+      end)
+
+      {:module, ^caller, _caller_binary, _exports} =
+        Module.create(
+          caller,
+          quote do
+            def warm, do: :warm
+
+            def run do
+              Function.capture(Ecto.CrankEqualCountProbe, :impure, 0).()
+            end
+          end,
+          Macro.Env.location(__ENV__)
+        )
+
+      {:module, ^dummy, dummy_binary, _exports} =
+        Module.create(
+          dummy,
+          quote(do: def(ping, do: :ok)),
+          Macro.Env.location(__ENV__)
+        )
+
+      unload_test_module(dummy)
+
+      {:module, ^probe, probe_binary, _exports} =
+        Module.create(
+          probe,
+          quote(do: def(impure, do: :ambient)),
+          Macro.Env.location(__ENV__)
+        )
+
+      unload_test_module(probe)
+      {:module, ^dummy} = :code.load_binary(dummy, ~c"crank-prefix-cache-dummy", dummy_binary)
+
+      _initial = PurityTrace.default_forbidden_targets()
+      cached_count = length(:code.all_loaded())
+
+      unload_test_module(dummy)
+      {:module, ^probe} = :code.load_binary(probe, ~c"crank-prefix-cache-probe", probe_binary)
+
+      assert length(:code.all_loaded()) == cached_count,
+             "fixture did not preserve the loaded-module count"
+
+      refreshed = PurityTrace.default_forbidden_targets()
+      assert probe in refreshed
+      run = Function.capture(caller, :run, 0)
+
+      assert {:impurity, _violations, explicit_trace} =
+               PurityTrace.trace_pure(run,
+                 forbidden_modules: [probe]
+               )
+
+      assert {:call, {probe, :impure, 0}} in explicit_trace
+
+      assert {:impurity, _violations, default_trace} =
+               PurityTrace.trace_pure(run)
+
+      assert {:call, {probe, :impure, 0}} in default_trace
+    end
+
+    test "cold pure module loading is not blamed as user persistent-term access" do
+      probe = Crank.PurityTrace.ColdLoadProbe
+      unload_test_module(probe)
+
+      on_exit(fn ->
+        unload_test_module(probe)
+        _ = Code.ensure_loaded(Base)
+      end)
+
+      {:module, ^probe, _binary, _exports} =
+        Module.create(
+          probe,
+          quote do
+            def cold_pure, do: Base.encode64("x")
+
+            def user_read do
+              :persistent_term.get({__MODULE__, :user_key}, :missing)
+            end
+
+            def user_loader_key_read do
+              :persistent_term.get(:code_server)
+            end
+          end,
+          Macro.Env.location(__ENV__)
+        )
+
+      _ = :code.purge(Base)
+      _ = :code.delete(Base)
+      _ = :code.purge(Base)
+      assert :code.is_loaded(Base) == false
+      cold_pure = Function.capture(probe, :cold_pure, 0)
+      user_read = Function.capture(probe, :user_read, 0)
+      user_loader_key_read = Function.capture(probe, :user_loader_key_read, 0)
+
+      assert {:ok, "eA==", []} =
+               PurityTrace.trace_pure(cold_pure)
+
+      assert {:ok, "eA==", []} =
+               PurityTrace.trace_pure(cold_pure)
+
+      assert {:impurity, violations, trace} =
+               PurityTrace.trace_pure(user_read)
+
+      assert {:call, {:persistent_term, :get, 2}} in trace
+
+      assert Enum.any?(violations, fn violation ->
+               violation.violating_call == %{
+                 module: :persistent_term,
+                 function: :get,
+                 arity: 2
+               }
+             end)
+
+      assert {:impurity, _violations, loader_key_trace} =
+               PurityTrace.trace_pure(user_loader_key_read)
+
+      assert {:call, {:persistent_term, :get, 1}} in loader_key_trace
+    end
+
+    test "a first cold call into a default prefix target cannot return false-clean" do
+      target = Logger.Formatter
+
+      on_exit(fn ->
+        _ = Code.ensure_loaded(target)
+      end)
+
+      unload_test_module(target)
+      assert :code.is_loaded(target) == false
+
+      callback = fn ->
+        {Logger.Formatter.__info__(:functions), Logger.Formatter.__struct__()}
+      end
+
+      assert {:impurity, violations, trace} = PurityTrace.trace_pure(callback)
+
+      assert {:call, {target, :__info__, 1}} in trace
+      assert {:call, {target, :__struct__, 0}} in trace
+
+      assert Enum.any?(violations, fn violation ->
+               violation.violating_call == %{module: target, function: :__struct__, arity: 0}
+             end)
+
+      unload_test_module(target)
+
+      assert {:impurity, allowed_violations, allowed_trace} =
+               PurityTrace.trace_pure(callback,
+                 allow: [
+                   {target, :__info__, 1,
+                    reason: "fixture permits only the first exact cold call"}
+                 ]
+               )
+
+      assert {:call, {target, :__info__, 1}} in allowed_trace
+      assert {:call, {target, :__struct__, 0}} in allowed_trace
+
+      refute Enum.any?(allowed_violations, fn violation ->
+               violation.violating_call == %{module: target, function: :__info__, arity: 1}
+             end)
+
+      assert Enum.any?(allowed_violations, fn violation ->
+               violation.violating_call == %{module: target, function: :__struct__, arity: 0}
+             end)
+
+      unload_test_module(target)
+
+      assert {:ok, _result, []} =
+               PurityTrace.trace_pure(callback, forbidden_modules: [:rand])
+
+      unload_test_module(target)
+
+      assert {:impurity, _violations, additional_trace} =
+               PurityTrace.trace_pure(
+                 fn -> {callback.(), Enum.reverse([1, 2, 3])} end,
+                 additional_forbidden_modules: [Enum]
+               )
+
+      assert {:call, {target, :__struct__, 0}} in additional_trace
+      assert {:call, {Enum, :reverse, 1}} in additional_trace
+
+      parent = self()
+
+      assert_raise ArgumentError, ~r/matched no runtime-observable function/, fn ->
+        PurityTrace.trace_pure(fn -> send(parent, :missing_additional_target_ran) end,
+          additional_forbidden_modules: [{DateTime, :crank_no_such_function, 0}]
+        )
+      end
+
+      refute_received :missing_additional_target_ran
+
+      assert_raise ArgumentError, ~r/mutually exclusive/, fn ->
+        PurityTrace.trace_pure(fn -> :unreachable end,
+          forbidden_modules: [:rand],
+          additional_forbidden_modules: [Enum]
+        )
+      end
     end
 
     test "default list does not include :erlang.send (worker uses send for lifecycle)" do
@@ -655,5 +1317,12 @@ defmodule Crank.PurityTraceTest do
                _ -> false
              end)
     end
+  end
+
+  defp unload_test_module(module) do
+    _ = :code.purge(module)
+    _ = :code.delete(module)
+    _ = :code.purge(module)
+    :ok
   end
 end

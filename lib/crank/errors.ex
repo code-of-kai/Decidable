@@ -10,8 +10,9 @@ defmodule Crank.Errors do
 
   Suppression is **not** owned by this module — see `Crank.Suppressions`
   (Layer A, source-adjacent comments) and the integration-specific suppression
-  mechanisms for Layer B (Boundary config) and Layer C (programmatic `:allow`
-  opts on test helpers).
+  mechanisms for Layer B (Boundary config) and Layer C call-trace observations
+  (programmatic `:allow` opts on test helpers). Resource and state-diff runtime
+  outcomes are intentionally not suppressible.
   """
 
   alias Crank.Errors.Catalog

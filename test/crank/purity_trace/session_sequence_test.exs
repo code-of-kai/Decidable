@@ -313,7 +313,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
   end
 
   describe "lifecycle" do
-    test "nonempty sequence is one create, one arm, N attaches, N delivered, one true destroy" do
+    test "nonempty sequence is one create, two arms, N attaches, N delivered, one true destroy" do
       coordinator = Process.whereis(Coordinator)
       observer = LifecycleObserver.open()
       events = [:a, :b, :c, :d]
@@ -326,7 +326,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
 
         messages = LifecycleObserver.flush(observer)
 
-        assert %{creates: 1, destroys: 1, attaches: 4, arms: 1, workers: workers} =
+        assert %{creates: 1, destroys: 1, attaches: 4, arms: 2, workers: workers} =
                  LifecycleObserver.count_subject(messages, coordinator, self())
 
         assert MapSet.size(MapSet.new(workers)) == 4
@@ -336,8 +336,9 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       end
     end
 
-    test "create is paired with destroy on the Coordinator after a normal return" do
+    test "create is paired with destroy on the raw Vault after a normal return" do
       coordinator = Process.whereis(Coordinator)
+      %{vault: %{pid: vault}} = :sys.get_state(coordinator)
       observer = LifecycleObserver.open()
 
       try do
@@ -346,9 +347,9 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
         counts = LifecycleObserver.count_subject(messages, coordinator, self())
         assert counts.creates == 1
         assert counts.destroys == 1
-        assert counts.create_caller == coordinator
-        assert counts.destroy_caller == coordinator
-        assert counts.attach_caller == coordinator
+        assert counts.create_caller == vault
+        assert counts.destroy_caller == vault
+        assert counts.attach_caller == vault
         assert Enum.all?(counts.workers, fn worker -> not Process.alive?(worker) end)
       after
         LifecycleObserver.close(observer)
@@ -390,19 +391,19 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     end
   end
 
-  describe "setup-failure isolation" do
-    @arm_failure_forbidden [{DateTime, "utc_now", 0}]
+  describe "setup-validation and arm-failure isolation" do
+    @arm_failure_forbidden [{DateTime, :crank_no_such_function, 0}]
 
-    test "preload string module: no session, no worker, then a clean trace succeeds" do
-      assert_preload_failure(fn ->
+    test "invalid string target: no session, no worker, then a clean trace succeeds" do
+      assert_validation_failure(fn ->
         seq(0, [:e], fn current, _event -> {:cont, current + 1} end,
           forbidden_modules: ["not_a_module"]
         )
       end)
     end
 
-    test "preload map on trace/2: no session, no worker, then a clean trace succeeds" do
-      assert_preload_failure(fn ->
+    test "invalid map target on trace/2: no session, no worker, then a clean trace succeeds" do
+      assert_validation_failure(fn ->
         Session.trace(fn -> 1 end, forbidden_modules: [%{}])
       end)
     end
@@ -435,16 +436,19 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
         end)
 
       assert_original_function_clause(raised)
-      assert_stack_origin(raised, :compute_deadline)
+      assert_stack_origin(raised, :start_worker_deadline!)
       assert counts.creates == 1
       assert counts.destroys == 1
       %{owners: owners, workers: workers} = spawned
       [owner] = owners
-      [worker] = workers
+      assert length(workers) == 2
       assert Process.alive?(owner) == false
-      assert Process.alive?(worker) == false
       refute_receive {:DOWN, _, :process, ^owner, _}, 100
-      refute_receive {:DOWN, _, :process, ^worker, _}, 100
+
+      Enum.each(workers, fn child ->
+        assert Process.alive?(child) == false
+        refute_receive {:DOWN, _, :process, ^child, _}, 100
+      end)
     end
   end
 
@@ -468,28 +472,28 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
 
   describe "Coordinator setup batching" do
     test "trace/2 is two Coordinator trips: open plus close" do
-      execs = count_coordinator_execs(fn -> Session.trace(fn -> 1 + 1 end, @closed) end)
-      assert execs == 2
+      calls = coordinator_call_counts(fn -> Session.trace(fn -> 1 + 1 end, @closed) end)
+      assert calls == %{open: 1, close: 1}
     end
 
     test "one-event sequence matches trace/2 Coordinator trip count" do
-      seq_execs =
-        count_coordinator_execs(fn ->
+      sequence_calls =
+        coordinator_call_counts(fn ->
           seq(0, [:e], fn current, _event -> {:cont, current + 1} end)
         end)
 
-      trace_execs = count_coordinator_execs(fn -> Session.trace(fn -> 1 end, @closed) end)
-      assert seq_execs == 2
-      assert trace_execs == 2
+      trace_calls = coordinator_call_counts(fn -> Session.trace(fn -> 1 end, @closed) end)
+      assert sequence_calls == %{open: 1, close: 1}
+      assert trace_calls == %{open: 1, close: 1}
     end
 
     test "four-event sequence is one batched setup, three later attaches, one destroy" do
-      execs =
-        count_coordinator_execs(fn ->
+      calls =
+        coordinator_call_counts(fn ->
           seq(0, [:a, :b, :c, :d], fn current, _event -> {:cont, current + 1} end)
         end)
 
-      assert execs == 5
+      assert calls == %{open: 1, replace: 3, close: 1}
     end
   end
 
@@ -611,8 +615,8 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       events = [:coin, :push, :coin, :push]
 
       try do
-        execs =
-          count_coordinator_execs(fn ->
+        calls =
+          coordinator_call_counts(fn ->
             assert {:ok, machines} =
                      Crank.PropertyTest.turn_traced(machine, events, @closed)
 
@@ -620,7 +624,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
             assert hd(machines).state == :locked
           end)
 
-        assert execs == 5
+        assert calls == %{open: 1, replace: 3, close: 1}
         messages = LifecycleObserver.flush(observer)
         counts = LifecycleObserver.count_subject(messages, coordinator, self())
         assert counts.creates == 1
@@ -636,37 +640,40 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     test "PropertyTest empty events perform zero trace work" do
       machine = Crank.new(Crank.Examples.Turnstile)
 
-      execs =
-        count_coordinator_execs(fn ->
+      calls =
+        coordinator_call_counts(fn ->
           assert {:ok, [^machine]} = Crank.PropertyTest.turn_traced(machine, [])
         end)
 
-      assert execs == 0
+      assert calls == %{}
     end
   end
 
-  defp assert_preload_failure(fun) do
+  defp assert_validation_failure(fun) do
     {raised, spawned, counts} = invoke_with_lifecycle(fun)
     assert spawned.owners == []
     assert spawned.workers == []
-    assert_original_function_clause(raised)
-    assert_stack_origin(raised, :preload_target)
+    assert_argument_error(raised, "invalid forbidden trace target")
+    assert_stack_origin(raised, :normalize_forbidden_target!)
     assert counts.creates == 0
     assert counts.destroys == 0
   end
 
   defp assert_arm_failure(fun) do
     {raised, spawned, counts} = invoke_with_lifecycle(fun)
-    assert_original_function_clause(raised)
-    assert_stack_origin(raised, :arm_pattern)
+    assert_argument_error(raised, "matched no runtime-observable function")
+    assert_stack_origin(raised, :validate_arm_result!)
     assert counts.creates == 1
     assert counts.destroys == 1
     [owner] = spawned.owners
-    [worker] = spawned.workers
+    assert length(spawned.workers) == 2
     assert Process.alive?(owner) == false
-    assert Process.alive?(worker) == false
     refute_receive {:DOWN, _, :process, ^owner, _}, 100
-    refute_receive {:DOWN, _, :process, ^worker, _}, 100
+
+    Enum.each(spawned.workers, fn child ->
+      assert Process.alive?(child) == false
+      refute_receive {:DOWN, _, :process, ^child, _}, 100
+    end)
   end
 
   defp invoke_with_lifecycle(fun) do
@@ -711,8 +718,16 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     )
   end
 
-  defp assert_stack_origin({_kind, _reason, stack}, :arm_pattern) do
-    {Crank.PurityTrace.Coordinator, :arm_pattern, _, _} = hd(stack)
+  defp assert_argument_error({:error, %ArgumentError{message: message}, _stack}, expected) do
+    assert message =~ expected
+  end
+
+  defp assert_argument_error(other, expected) do
+    flunk("expected ArgumentError containing #{inspect(expected)}, got: #{inspect(other)}")
+  end
+
+  defp assert_stack_origin({_kind, _reason, stack}, :validate_arm_result!) do
+    {Crank.PurityTrace.Vault, :validate_arm_result!, _, _} = hd(stack)
   end
 
   defp assert_stack_origin({_kind, _reason, stack}, fun) when is_list(stack) do
@@ -1012,7 +1027,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     |> Enum.filter(&match?({:crank_purity_trace, _}, &1))
   end
 
-  defp count_coordinator_execs(fun) do
+  defp coordinator_call_counts(fun) do
     coordinator = Process.whereis(Coordinator)
     collector = spawn_link(fn -> exec_collect_loop([]) end)
     :erlang.trace(coordinator, true, [:receive, tracer: collector])
@@ -1037,28 +1052,31 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     send(collector, {:done, self()})
 
     receive do
-      {:execs, n} -> n
+      {:calls, counts} -> counts
     after
-      1_000 -> flunk("Coordinator.exec tracer did not reply")
+      1_000 -> flunk("Coordinator call tracer did not reply")
     end
   end
 
   defp exec_collect_loop(acc) do
     receive do
-      {:trace, _pid, :receive, {:"$gen_call", _from, {:open, _, _, _, _, _}}} ->
+      {:trace, _pid, :receive, {:"$gen_call", _from, {:open, _, _, _, _, _, _}}} ->
         exec_collect_loop([:open | acc])
 
-      {:trace, _pid, :receive, {:"$gen_call", _from, {:replace, _, _, _, _, _}}} ->
+      {:trace, _pid, :receive, {:"$gen_call", _from, {:replace, _, _, _, _, _, _}}} ->
         exec_collect_loop([:replace | acc])
 
       {:trace, _pid, :receive, {:"$gen_call", _from, {:close, _, _}}} ->
         exec_collect_loop([:close | acc])
 
+      {:trace, _pid, :receive, {:"$gen_call", _from, request}} ->
+        exec_collect_loop([{:unexpected, request} | acc])
+
       {:trace, _pid, :receive, _other} ->
         exec_collect_loop(acc)
 
       {:done, from} ->
-        send(from, {:execs, length(acc)})
+        send(from, {:calls, Enum.frequencies(acc)})
     end
   end
 
@@ -1128,12 +1146,13 @@ defmodule Crank.PurityTrace.SessionSequenceTest.LifecycleObserver do
   end
 
   def count_subject(messages, coordinator, tracer) do
+    %{vault: %{pid: trace_owner}} = :sys.get_state(coordinator)
     pairs = pair_calls(messages)
 
     creates =
       Enum.filter(pairs, fn
         %{
-          caller: ^coordinator,
+          caller: ^trace_owner,
           mfa: {:trace, :session_create, 3},
           args: [:crank_purity_trace, ^tracer, []]
         } ->
@@ -1148,7 +1167,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest.LifecycleObserver do
     destroys =
       Enum.filter(pairs, fn
         %{
-          caller: ^coordinator,
+          caller: ^trace_owner,
           mfa: {:trace, :session_destroy, 1},
           args: [session],
           return: true
@@ -1162,7 +1181,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest.LifecycleObserver do
     attaches =
       Enum.filter(pairs, fn
         %{
-          caller: ^coordinator,
+          caller: ^trace_owner,
           mfa: {:trace, :process, 4},
           args: [session, worker, true, flags],
           return: 1
@@ -1177,7 +1196,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest.LifecycleObserver do
     arms =
       Enum.filter(pairs, fn
         %{
-          caller: ^coordinator,
+          caller: ^trace_owner,
           mfa: {:trace, :function, 4},
           args: [session, _mfa, true, []]
         } ->
@@ -1196,9 +1215,9 @@ defmodule Crank.PurityTrace.SessionSequenceTest.LifecycleObserver do
       attaches: length(attaches),
       arms: length(arms),
       workers: workers,
-      create_caller: if(creates == [], do: nil, else: coordinator),
-      destroy_caller: if(destroys == [], do: nil, else: coordinator),
-      attach_caller: if(attaches == [], do: nil, else: coordinator)
+      create_caller: if(creates == [], do: nil, else: trace_owner),
+      destroy_caller: if(destroys == [], do: nil, else: trace_owner),
+      attach_caller: if(attaches == [], do: nil, else: trace_owner)
     }
   end
 
