@@ -367,7 +367,7 @@ defmodule Crank.Server.Adapter do
     extras = normalize_extras(extras, module)
     apply_mode_a_heap_cap!(extras.resource_limits)
     pending = restore_pending(snapshot)
-    machine = Crank.resume(domain_snapshot(snapshot))
+    machine = Crank.resume(Map.delete(snapshot, :pending))
 
     case machine.engine do
       {:off, reason} ->
@@ -415,11 +415,6 @@ defmodule Crank.Server.Adapter do
   @spec restore_pending(Crank.Server.snapshot()) :: map()
   defp restore_pending(%{pending: pending}) when is_map(pending), do: pending
   defp restore_pending(_), do: %{}
-
-  @spec domain_snapshot(Crank.Server.snapshot()) :: Crank.resume_snapshot()
-  defp domain_snapshot(snapshot) do
-    Map.take(snapshot, [:module, :state, :memory, :visit_seq, :engine])
-  end
 
   # Mode A only: heap cap applies to gen_statem itself when `turn_timeout`
   # is not set. In Mode B the cap is applied to the worker task at spawn

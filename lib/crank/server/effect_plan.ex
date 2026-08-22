@@ -78,7 +78,7 @@ defmodule Crank.Server.EffectPlan do
   Does not infer create from visit 0 plus empty pending.
   """
   @spec plan_create(:not_found, Store.machine_id(), Crank.t(), ctx()) :: plan()
-  def plan_create(:not_found, machine_id, %Crank{} = machine, ctx) when is_map(ctx) do
+  def plan_create(:not_found, machine_id, %Crank{} = machine, ctx) do
     snapshot = store_snapshot(machine)
     assert_create!(snapshot)
     folded = fold_and_unique!(machine.wants)
@@ -114,7 +114,7 @@ defmodule Crank.Server.EffectPlan do
   """
   @spec plan_turn(base(), Crank.t(), cause(), ctx()) :: plan()
   def plan_turn({machine_id, version, snapshot, pending}, %Crank{} = new_machine, cause, ctx)
-      when is_integer(version) and version > 0 and is_map(ctx) do
+      when is_integer(version) and version > 0 do
     snapshot = Store.snapshot!(snapshot)
     {snapshot, pending} = store_row!(machine_id, snapshot, pending)
     new_snapshot = store_snapshot(new_machine)
@@ -417,7 +417,6 @@ defmodule Crank.Server.EffectPlan do
     delivery
   end
 
-  @dialyzer {:no_match, ctx_now_ms: 1}
   defp ctx_now_ms(ctx) when is_map(ctx) do
     if Map.has_key?(ctx, :now) do
       raise ArgumentError, "EffectPlan ctx.now_ms is the clock key, not :now"
