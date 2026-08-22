@@ -11,6 +11,10 @@ defmodule Crank.MixProject do
       elixir: "~> 1.15",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
+      # Self-host topology uses raw :boundary in :dev/:test only.
+      # Consumer projects use :crank (CRANK_DEP_*). Do not add :crank here
+      # (zero production `use Crank` in this library; mix crank.check is
+      # CRANK_SETUP_001 by design). Never enable both compilers.
       compilers: if(Mix.env() in [:dev, :test], do: [:boundary], else: []) ++ Mix.compilers(),
       deps: deps(),
       aliases: aliases(),

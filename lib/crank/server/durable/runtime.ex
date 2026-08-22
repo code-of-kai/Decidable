@@ -1,26 +1,6 @@
 defmodule Crank.Server.Durable.Runtime do
-  @moduledoc """
-  Pure provenance resolver and deferred-timer compiler.
-
-  Call, cast, and info payloads are domain data, even when they look
-  like `{:crank_effect, id, event}`. Only real `:state_timeout`,
-  `{:timeout, name}`, and `:internal` envelopes resolve live pending.
-  A malformed actual wrapper raises. Any other event type fails closed.
-  Identities use `===`.
-
-  `cause/3` distinguishes `:domain`, `:stale`, and `{:delivered, id, event}`.
-  Internal envelopes carry provenance `:next` or `:expired` and must match
-  the stored want. Immediate send and telemetry never resolve as delivered.
-
-  Timer compile diffs authoritative pending. The one-due Protocol
-  barrier may omit future `{:arm_timer, _, _}` steps; carried future
-  ids still retain. The selected due slot is excluded. New OTP arms
-  come only from explicit `{:arm_timer, _, remaining}` steps.
-  `{:deliver_expired, intent}` and `{:queue_next, intent}` compile to
-  tagged `{:next_event, :internal, {:crank_effect, kind, id, event}}`.
-  A Manual clock cancels and clears every armed slot and suppresses
-  OTP arms. This module does not call Store, Clock, or Server.
-  """
+  @moduledoc false
+  # Internal Durable timer/provenance compiler. Not a public Boundary export.
 
   alias Crank.Recovery.Store
 

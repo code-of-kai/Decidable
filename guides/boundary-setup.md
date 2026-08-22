@@ -1,6 +1,12 @@
 # Boundary setup
 
-Crank's topology layer is delegated to [Boundary](https://github.com/sasa1977/boundary), a mature module-dependency-rules library. Boundary already ships a custom Mix compiler that runs after the standard compile, walks the module dependency graph, and rejects calls that violate declared topology rules. Crank's role is to wire it correctly — picking sensible defaults, mapping its diagnostics into the `Crank.Errors` pipeline, and making sure first-run setup doesn't drown new projects in false positives.
+Crank's topology layer is delegated to [Boundary](https://github.com/sasa1977/boundary). Boundary is a compile-time module-dependency checker. It is topology, not purity, security, isolation, or runtime authority.
+
+This library self-hosts with raw `:boundary` in `:dev`/`:test` only (`runtime: false`). It does **not** add `:crank` to its own `compilers:` list. `:crank` is the **consumer** wrapper: it translates Boundary diagnostics into `CRANK_DEP_*` for projects that `use Crank`. `mix crank.check` against this repo is `CRANK_SETUP_001` by design.
+
+This library declares five top-level roots: relaxed `Crank` (core, including Persistence, Snapshot, and Turns), and strict `Crank.Recovery`, `Crank.Server`, `Crank.Server.Durable`, `Crank.Mix`. `use Crank` / `use Crank.Domain.Pure` give a domain module a dependency on **core Crank only**. Code that calls Recovery, Server, or Durable must list those boundaries in `boundary_deps:`.
+
+The rest of this guide is for **consumer** projects.
 
 The fastest path is `mix crank.gen.config`. The manual path is documented below for users who want to understand what gets wired or who are integrating Crank into a project with existing Boundary configuration.
 

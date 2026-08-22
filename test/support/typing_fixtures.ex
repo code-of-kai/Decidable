@@ -1,3 +1,12 @@
+defmodule Crank.TypingFixtures do
+  @moduledoc false
+  use Boundary,
+    top_level?: true,
+    type: :strict,
+    deps: [Crank],
+    exports: [ActiveState, IdleState, Memory]
+end
+
 defmodule Crank.TypingFixtures.IdleState do
   @moduledoc false
   defstruct []
@@ -19,6 +28,7 @@ end
 defmodule Crank.TypingFixtures.Machine do
   @moduledoc false
   use Crank,
+    boundary_deps: [Crank.TypingFixtures],
     states: [Crank.TypingFixtures.IdleState, Crank.TypingFixtures.ActiveState],
     memory: Crank.TypingFixtures.Memory
 

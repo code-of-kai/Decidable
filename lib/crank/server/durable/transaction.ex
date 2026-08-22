@@ -1,24 +1,6 @@
 defmodule Crank.Server.Durable.Transaction do
-  @moduledoc """
-  Store CAS and one-step immediate drain for Durable.
-
-  `commit_entry/2` builds the next trusted base locally from the
-  successful version and the proposal. It never reloads. Success is
-  only `version === expected_version + 1`. The only shutdown class is
-  an explicit returned CAS conflict:
-  `{:shutdown, {:crank_store_conflict, machine_id, expected}}`.
-  Bogus success, generic `{:error, reason}`, and malformed results are
-  `{:error, {:crank_store_error, machine_id, reason}}`. Raise, throw,
-  and exit from the Store callback are
-  `{:error, {:crank_store_callback_failure, op, machine_id, kind, reason}}`.
-  Those errors are not shutdown, so a transient child can restart.
-
-  Drain walks immediates only and returns the newest base. It does not
-  sample time or compile deferred timer actions. Adapter supplies `now_ms`
-  to Protocol after drain. AMO is claim CAS then dispatch. ALO computes
-  `plan_complete_alo` before dispatch, then dispatch then complete CAS.
-  This module does not call Clock or Server and does not wire the adapter.
-  """
+  @moduledoc false
+  # Internal Durable CAS/drain. Not a public Boundary export.
 
   alias Crank.Recovery.Store
   alias Crank.Server.EffectProtocol

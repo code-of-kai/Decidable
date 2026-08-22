@@ -94,14 +94,12 @@ defmodule Crank.Domain.Pure do
       |> Keyword.drop([:boundary_deps, :boundary_exports, :type])
       |> Keyword.take([:check, :classify_to, :top_level?, :dirty_xrefs])
 
-    # Always add `Crank` to the deps list. The `use Crank` and
-    # `use Crank.Domain.Pure` macros expand into code that references
-    # `Crank`, `Crank.Check.CompileTime`, `Crank.Typing`, etc. Under
-    # `type: :strict` Boundary would otherwise reject every one of those
-    # references as a forbidden external-dep call. Naming `Crank` in deps
-    # creates an implicit boundary covering every `Crank.*` submodule, so
-    # the macro-injected references resolve cleanly without requiring the
-    # user to think about it.
+    # Always add `Crank` to the deps list. `use Crank` / `use Crank.Domain.Pure`
+    # expand into references to `Crank`, `Crank.Check.CompileTime`, `Crank.Typing`.
+    # `Crank` is a declared relaxed boundary that exports those core modules; it
+    # does not implicitly cover Recovery, Server, or Durable. Domain machines
+    # that call those shells must list them in `boundary_deps:`. Boundary is
+    # topology, not purity or security.
     deps_with_crank =
       if Crank in user_deps do
         user_deps

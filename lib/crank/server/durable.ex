@@ -1,7 +1,5 @@
 defmodule Crank.Server.Durable do
-  @moduledoc """
-  Public Durable process API. Adapter implementation is internal.
-  """
+  @moduledoc false
   use Boundary,
     top_level?: true,
     type: :strict,

@@ -67,7 +67,7 @@ defmodule Crank.Server do
   use Boundary,
     top_level?: true,
     type: :strict,
-    deps: [Crank, Crank.Recovery, Crank.Turns],
+    deps: [Crank, Crank.Recovery],
     exports: [Turns, EffectPlan, EffectProtocol]
 
   @typedoc "A pid, registered name, or `{name, node}` tuple."

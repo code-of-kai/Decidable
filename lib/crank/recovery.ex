@@ -3,6 +3,6 @@ defmodule Crank.Recovery do
   use Boundary,
     top_level?: true,
     type: :strict,
-    deps: [Crank, Crank.Snapshot, Crank.Persistence],
+    deps: [Crank],
     exports: [Store, Store.ETS, Snapshot.ETS]
 end
