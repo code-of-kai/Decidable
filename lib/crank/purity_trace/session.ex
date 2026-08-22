@@ -2,7 +2,9 @@ defmodule Crank.PurityTrace.Session do
   @moduledoc false
 
   # Private extract of the PurityTrace engine. Public facade delegates
-  # `trace_pure/2` here. One session per `trace/2` call.
+  # `trace_pure/2` here. `trace/2` is one session per call. `trace_sequence/4`
+  # is one session per nonempty event list and one worker per event; the
+  # parent holds the successful-machine prefix.
 
   alias Crank.Errors
   alias Crank.PurityTrace
@@ -70,6 +72,36 @@ defmodule Crank.PurityTrace.Session do
     end
   end
 
+  @spec trace_sequence(term(), [term()], (term(), term() -> term()), keyword()) ::
+          {:ok, term(), [term()]}
+          | {:impurity, [Crank.Errors.Violation.t()], [term()], [PurityTrace.trace_event()],
+             term()}
+          | {:resource_exhausted, :heap | :timeout | :trace_sync_timeout, [term()],
+             [PurityTrace.trace_event()], term()}
+  def trace_sequence(initial, [], step, _opts) when is_function(step, 2) do
+    {:ok, initial, []}
+  end
+
+  def trace_sequence(initial, events, step, opts)
+      when is_list(events) and is_function(step, 2) do
+    timeout = Keyword.get(opts, :timeout, @default_timeout)
+    max_heap_bytes = Keyword.get(opts, :max_heap_size, @default_max_heap_size_bytes)
+    forbidden = Keyword.get(opts, :forbidden_modules, PurityTrace.default_forbidden_targets())
+    allow = Keyword.get(opts, :allow, [])
+    check_atom_table = Keyword.get(opts, :atom_table_check, false)
+
+    validate_allow!(allow)
+
+    parent = self()
+    heap_words = div(max_heap_bytes, :erlang.system_info(:wordsize))
+
+    Enum.each(forbidden, &preload_target/1)
+
+    with_trace_session(parent, forbidden, fn session ->
+      scan_events(events, initial, step, session, heap_words, check_atom_table, timeout, allow)
+    end)
+  end
+
   # ── Worker process ────────────────────────────────────────────────────────
 
   defp spawn_paused_worker(fun, heap_words, check_atom_table) do
@@ -117,6 +149,78 @@ defmodule Crank.PurityTrace.Session do
       # using `send/2`, which would require :erlang.send tracing rules.
       exit({:crank_trace_result, captured, dict_before, dict_after, atom_before, atom_after})
     end)
+  end
+
+  # Separate function so the worker closure env is step + current + event.
+  # A nested fun in the parent scan would also capture the successful-machine
+  # prefix, and spawn copies that whole env.
+  defp close_current(step, current, event) do
+    fn -> step.(current, event) end
+  end
+
+  defp spawn_step(step, current, event, heap_words, check_atom_table) do
+    spawn_paused_worker(close_current(step, current, event), heap_words, check_atom_table)
+  end
+
+  defp with_trace_session(parent, forbidden, fun) do
+    session =
+      Coordinator.exec(fn ->
+        s = :trace.session_create(:crank_purity_trace, parent, [])
+
+        try do
+          Enum.each(forbidden, &arm_pattern(s, &1))
+          s
+        catch
+          kind, reason ->
+            :trace.session_destroy(s)
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+      end)
+
+    try do
+      fun.(session)
+    after
+      _ = Coordinator.exec(fn -> :trace.session_destroy(session) end)
+    end
+  end
+
+  defp scan_events(events, initial, step, session, heap_words, check_atom_table, timeout, allow) do
+    result =
+      Enum.reduce_while(events, {:scan, initial, []}, fn event, {:scan, current, acc} ->
+        emit_allow_telemetry(allow)
+
+        case run_step(step, current, event, session, heap_words, check_atom_table, timeout, allow) do
+          {:ok, next, _trace} ->
+            {:cont, {:scan, next, [next | acc]}}
+
+          {:impurity, vs, trace} ->
+            {:halt, {:impurity, vs, Enum.reverse(acc), trace, event}}
+
+          {:resource_exhausted, kind, trace} ->
+            {:halt, {:resource_exhausted, kind, Enum.reverse(acc), trace, event}}
+        end
+      end)
+
+    case result do
+      {:scan, last, acc} -> {:ok, last, Enum.reverse(acc)}
+      other -> other
+    end
+  end
+
+  defp run_step(step, current, event, session, heap_words, check_atom_table, timeout, allow) do
+    worker = spawn_step(step, current, event, heap_words, check_atom_table)
+
+    try do
+      Coordinator.exec(fn ->
+        1 = :trace.process(session, worker, true, [:call, :arity])
+      end)
+
+      monitor_ref = Process.monitor(worker)
+      send(worker, :start)
+      collect_loop(worker, monitor_ref, timeout, [], allow, session)
+    after
+      if Process.alive?(worker), do: Process.exit(worker, :kill)
+    end
   end
 
   # ── Pattern setup ─────────────────────────────────────────────────────────

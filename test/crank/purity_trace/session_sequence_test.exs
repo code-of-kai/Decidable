@@ -1,0 +1,566 @@
+defmodule Crank.PurityTrace.SessionSequenceTest do
+  @moduledoc false
+  use ExUnit.Case, async: false
+
+  alias Crank.PurityTrace
+  alias Crank.PurityTrace.Coordinator
+  alias Crank.PurityTrace.Session
+  alias Crank.PurityTrace.SessionSequenceTest.LifecycleObserver
+
+  @rand_only [:rand]
+  @datetime_only [{DateTime, :utc_now, :_}]
+  @closed [forbidden_modules: @rand_only]
+  @property_test_blob "4ac5effe364cb6fdfda852acb020abea06519dd7"
+  @property_test_test_blob "fe5dfde9fe2005a61ae87878ba0c03ae2598951d"
+
+  defp seq(initial, events, step, opts \\ @closed) do
+    Session.trace_sequence(initial, events, step, opts)
+  end
+
+  defp add(current, event), do: current + event
+
+  describe "empty sequence" do
+    test "returns {:ok, initial, []} without creating a session" do
+      coordinator = Process.whereis(Coordinator)
+      observer = LifecycleObserver.open()
+
+      try do
+        assert {:ok, :init, []} = seq(:init, [], fn current, _event -> current end)
+        assert LifecycleObserver.delivered_count(observer) == 0
+
+        messages = LifecycleObserver.flush(observer)
+
+        assert %{creates: 0, destroys: 0, attaches: 0} =
+                 LifecycleObserver.count_subject(messages, coordinator, self())
+      after
+        LifecycleObserver.close(observer)
+      end
+    end
+
+    test "skips validate_allow! so a malformed :allow list is ignored" do
+      assert {:ok, :init, []} =
+               seq(:init, [], fn current, _event -> current end, allow: [:not_a_tuple])
+    end
+
+    test "emits no :allow telemetry" do
+      ref = :telemetry_test.attach_event_handlers(self(), [[:crank, :suppression]])
+
+      try do
+        assert {:ok, 0, []} =
+                 seq(0, [], &add/2,
+                   forbidden_modules: @rand_only,
+                   allow: [{:rand, :_, :_, reason: "unused"}]
+                 )
+
+        refute_received {[:crank, :suppression], ^ref, _, _}
+      after
+        :telemetry.detach(ref)
+      end
+    end
+  end
+
+  describe "successful scan" do
+    test "parent keeps the successful-machine prefix; last is the final current" do
+      assert {:ok, 6, [1, 3, 6]} = seq(0, [1, 2, 3], &add/2)
+    end
+
+    test "N=10 and N=100 stay current-only in the result prefix" do
+      for n <- [10, 100] do
+        events = Enum.to_list(1..n)
+        expected = Enum.scan(events, 0, &(&1 + &2))
+        last = List.last(expected)
+        assert {:ok, ^last, ^expected} = seq(0, events, &add/2)
+        assert last == div(n * (n + 1), 2)
+      end
+    end
+  end
+
+  describe "stop at first failure" do
+    test "impurity returns prefix excluding the failing turn and the offending event" do
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      try do
+        step = fn current, event ->
+          Agent.update(counter, &(&1 + 1))
+
+          if event == :bad do
+            _ = DateTime.utc_now()
+            current
+          else
+            current + 1
+          end
+        end
+
+        assert {:impurity, violations, prefix, trace, :bad} =
+                 seq(0, [:a, :b, :bad, :c], step, forbidden_modules: @datetime_only)
+
+        assert prefix == [1, 2]
+        assert Agent.get(counter, & &1) == 3
+
+        assert Enum.any?(violations, fn v ->
+                 v.code == "CRANK_PURITY_007" and v.violating_call.module == DateTime
+               end)
+
+        assert Enum.any?(trace, fn
+                 {:call, {DateTime, _, _}} -> true
+                 _ -> false
+               end)
+      after
+        Agent.stop(counter)
+      end
+    end
+
+    test "impurity on the first event returns an empty prefix" do
+      assert {:impurity, [_ | _], [], _trace, :e} =
+               seq(:unused, [:e], fn _current, _event -> DateTime.utc_now() end,
+                 forbidden_modules: @datetime_only
+               )
+    end
+
+    test "timeout returns prefix excluding the exhausting turn" do
+      tight_loop = fn f -> f.(f) end
+
+      step = fn current, event ->
+        if event == :hang do
+          tight_loop.(tight_loop)
+        else
+          current + 1
+        end
+      end
+
+      assert {:resource_exhausted, :timeout, [1], _trace, :hang} =
+               seq(0, [:ok, :hang, :later], step, timeout: 100, forbidden_modules: @rand_only)
+    end
+
+    test "heap exhaustion returns prefix excluding the exhausting turn" do
+      step = fn current, event ->
+        if event == :blow do
+          Enum.to_list(1..10_000_000)
+        else
+          current + 1
+        end
+      end
+
+      assert {:resource_exhausted, :heap, [1], _trace, :blow} =
+               seq(0, [:ok, :blow, :later], step,
+                 max_heap_size: 200_000,
+                 timeout: 5_000,
+                 forbidden_modules: @rand_only
+               )
+    end
+
+    test "worker raise destroys the session and does not run later events" do
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+      coordinator = Process.whereis(Coordinator)
+      observer = LifecycleObserver.open()
+
+      try do
+        step = fn current, event ->
+          Agent.update(counter, &(&1 + 1))
+          if event == :boom, do: raise("boom"), else: current + 1
+        end
+
+        assert_raise RuntimeError, "boom", fn ->
+          seq(0, [:ok, :boom, :later], step)
+        end
+
+        assert Agent.get(counter, & &1) == 2
+
+        messages = LifecycleObserver.flush(observer)
+
+        assert %{creates: 1, destroys: 1, attaches: 2} =
+                 LifecycleObserver.count_subject(messages, coordinator, self())
+      after
+        LifecycleObserver.close(observer)
+        Agent.stop(counter)
+      end
+    end
+  end
+
+  describe "lifecycle" do
+    test "nonempty sequence is one create, one arm-session, N attaches, N delivered, one destroy" do
+      coordinator = Process.whereis(Coordinator)
+      observer = LifecycleObserver.open()
+      events = [:a, :b, :c, :d]
+
+      try do
+        assert {:ok, 4, [1, 2, 3, 4]} = seq(0, events, fn current, _event -> current + 1 end)
+
+        # `:trace.delivered/2` does not emit meta `{:trace, ...}` call messages
+        # (it is `erlang:trace_delivered/1`; the confirmation is
+        # `{:trace_delivered, worker, ref}`, consumed by collect_loop).
+        # Session-scoped `:call_count` still increments on the observer.
+        assert LifecycleObserver.delivered_count(observer) == 4
+
+        messages = LifecycleObserver.flush(observer)
+
+        assert %{creates: 1, destroys: 1, attaches: 4, workers: workers} =
+                 LifecycleObserver.count_subject(messages, coordinator, self())
+
+        assert MapSet.size(MapSet.new(workers)) == 4
+      after
+        LifecycleObserver.close(observer)
+      end
+    end
+
+    test "create is paired with destroy on the Coordinator after a normal return" do
+      coordinator = Process.whereis(Coordinator)
+      observer = LifecycleObserver.open()
+
+      try do
+        # {:ok, _, _} means collect_loop got `{:trace_delivered, worker, ref}`
+        # in this mailbox. If `:trace.delivered/2` moved into Coordinator.exec,
+        # the reply would land on the Coordinator and this would be
+        # {:resource_exhausted, :trace_sync_timeout, _}.
+        assert {:ok, 1, [1]} = seq(0, [:e], fn current, _event -> current + 1 end)
+        messages = LifecycleObserver.flush(observer)
+        counts = LifecycleObserver.count_subject(messages, coordinator, self())
+        assert counts.creates == 1
+        assert counts.destroys == 1
+        assert counts.create_caller == coordinator
+        assert counts.destroy_caller == coordinator
+        assert counts.attach_caller == coordinator
+      after
+        LifecycleObserver.close(observer)
+      end
+    end
+  end
+
+  describe "allow telemetry" do
+    test "emits once per allow entry per attempted event, not once per session" do
+      ref = :telemetry_test.attach_event_handlers(self(), [[:crank, :suppression]])
+
+      allow = [
+        {:rand, :_, :_, reason: "a"},
+        {DateTime, :_, :_, reason: "b"}
+      ]
+
+      try do
+        assert {:ok, 6, [1, 3, 6]} =
+                 seq(0, [1, 2, 3], &add/2, forbidden_modules: @rand_only, allow: allow)
+
+        events =
+          for _ <- 1..6 do
+            assert_receive {[:crank, :suppression], ^ref, %{count: 1}, meta}
+            assert meta.layer == :c
+            meta
+          end
+
+        refute_received {[:crank, :suppression], ^ref, _, _}
+        assert length(events) == 6
+      after
+        :telemetry.detach(ref)
+      end
+    end
+
+    test "malformed :allow on a nonempty sequence still raises ArgumentError" do
+      assert_raise ArgumentError, ~r/must be \{module/, fn ->
+        seq(:init, [:e], fn current, _event -> current end, allow: [:not_a_tuple])
+      end
+    end
+  end
+
+  describe "singleton parity" do
+    test "one event matches Session.trace/2 verdicts" do
+      opts = @closed
+      assert {:ok, 4, []} = Session.trace(fn -> 2 + 2 end, opts)
+      assert {:ok, 4, [4]} = seq(:unused, [:e], fn _current, _event -> 2 + 2 end, opts)
+
+      assert {:impurity, vs1, _trace1} =
+               Session.trace(fn -> DateTime.utc_now() end, forbidden_modules: @datetime_only)
+
+      assert {:impurity, vs2, [], _trace2, :e} =
+               seq(:unused, [:e], fn _current, _event -> DateTime.utc_now() end,
+                 forbidden_modules: @datetime_only
+               )
+
+      assert Enum.map(vs1, & &1.code) == Enum.map(vs2, & &1.code)
+    end
+  end
+
+  describe "allocation mutant-kill" do
+    test "isolated current-only worker heap stays flat; same-scope hd(acc) is >= 5x at N=200" do
+      n = 200
+      pad = :binary.copy("p", 256)
+
+      make = fn visit ->
+        %{visit_seq: visit, pad: pad, extra: List.duplicate(visit, 8)}
+      end
+
+      history = Enum.map(1..n, make)
+      current = make.(n)
+
+      isolated_fun =
+        (fn current ->
+           fn -> current.visit_seq end
+         end).(current)
+
+      acc = history
+      captured_fun = fn -> hd(acc).visit_seq end
+
+      isolated_heap = worker_heap_at_spawn(isolated_fun)
+      captured_heap = worker_heap_at_spawn(captured_fun)
+
+      assert captured_heap >= isolated_heap * 5,
+             "expected captured history heap #{captured_heap} >= 5x isolated #{isolated_heap}"
+
+      parent = self()
+
+      step = fn current, event ->
+        {:total_heap_size, heap} = Process.info(self(), :total_heap_size)
+        send(parent, {:worker_heap, current.visit_seq, heap})
+        %{current | visit_seq: current.visit_seq + 1, extra: List.duplicate(event, 8)}
+      end
+
+      initial = make.(0)
+      events = Enum.to_list(1..n)
+
+      assert {:ok, last, prefix} = seq(initial, events, step)
+      assert last.visit_seq == n
+      assert length(prefix) == n
+
+      heaps =
+        for _ <- 1..n do
+          assert_receive {:worker_heap, _visit, heap}, 1_000
+          heap
+        end
+
+      refute_received {:worker_heap, _, _}
+
+      first = hd(heaps)
+      last_heap = List.last(heaps)
+
+      assert last_heap < first * 2,
+             "sequence worker heap grew: first=#{first} last=#{last_heap} (history leaked into spawn env)"
+    end
+  end
+
+  describe "engine surface" do
+    test "trace_sequence/4 exists; trace_reduce/4 does not" do
+      assert function_exported?(Session, :trace_sequence, 4)
+      refute function_exported?(Session, :trace_reduce, 4)
+      refute function_exported?(Session, :trace_reduce, 3)
+    end
+
+    test "close_current/3 and spawn_step/5 are the isolation seam" do
+      path = :code.which(Session)
+
+      {:ok, {_, [{:abstract_code, {:raw_abstract_v1, forms}}]}} =
+        :beam_lib.chunks(path, [:abstract_code])
+
+      funs =
+        for {:function, _anno, name, arity, _clauses} <- forms,
+            name in [:close_current, :spawn_step, :trace_sequence, :trace_reduce],
+            do: {name, arity}
+
+      assert {:close_current, 3} in funs
+      assert {:spawn_step, 5} in funs
+      assert {:trace_sequence, 4} in funs
+      refute {:trace_reduce, 4} in funs
+    end
+
+    test "PurityTrace facade and Crank Boundary exports are unchanged" do
+      assert PurityTrace.__info__(:functions) == [
+               default_forbidden_targets: 0,
+               trace_pure: 1,
+               trace_pure: 2
+             ]
+
+      [boundaries] = Keyword.get_values(Crank.module_info(:attributes), Boundary)
+      [boundary] = boundaries
+      exports = boundary.opts[:exports]
+
+      # `use Boundary` inside `Crank` stores the alias atom `PurityTrace`,
+      # not the expanded `Crank.PurityTrace` this test module aliases.
+      assert Enum.any?(exports, fn
+               mod when is_atom(mod) -> Module.split(mod) == ["PurityTrace"]
+               _ -> false
+             end)
+
+      refute Enum.any?(exports, fn
+               {mod, []} when is_atom(mod) -> Module.split(mod) == ["PurityTrace"]
+               _ -> false
+             end)
+
+      refute Session in exports
+      refute Crank.PurityTrace.Session in exports
+    end
+
+    test "PropertyTest files stay byte-identical to bb1493a" do
+      {pt, 0} = System.cmd("git", ["hash-object", "lib/crank/property_test.ex"])
+      {ptt, 0} = System.cmd("git", ["hash-object", "test/crank/property_test_test.exs"])
+      assert String.trim(pt) == @property_test_blob
+      assert String.trim(ptt) == @property_test_test_blob
+    end
+  end
+
+  defp worker_heap_at_spawn(fun) do
+    parent = self()
+
+    pid =
+      spawn(fn ->
+        send(parent, {:ready, self()})
+
+        receive do
+          :go -> fun.()
+        end
+      end)
+
+    receive do
+      {:ready, ^pid} -> :ok
+    after
+      1_000 -> flunk("spawned worker did not report ready")
+    end
+
+    {:total_heap_size, heap} = Process.info(pid, :total_heap_size)
+    send(pid, :go)
+    heap
+  end
+end
+
+defmodule Crank.PurityTrace.SessionSequenceTest.LifecycleObserver do
+  @moduledoc false
+
+  @observed_mfas [
+    {:trace, :session_create, 3},
+    {:trace, :session_destroy, 1},
+    {:trace, :process, 4}
+  ]
+
+  def open do
+    observer = :trace.session_create(:crank_sequence_observer, self(), [])
+
+    Enum.each(@observed_mfas, fn mfa ->
+      1 = :trace.function(observer, mfa, [{:_, [], [{:return_trace}]}], [:meta])
+    end)
+
+    1 = :trace.function(observer, {:trace, :delivered, 2}, true, [:call_count])
+    observer
+  end
+
+  def delivered_count(observer) do
+    {:call_count, n} = :trace.info(observer, {:trace, :delivered, 2}, :call_count)
+    n
+  end
+
+  def close(observer), do: :trace.session_destroy(observer)
+
+  def flush(observer) do
+    ref = :trace.delivered(observer, :all)
+
+    receive do
+      {:trace_delivered, :all, ^ref} -> :ok
+    after
+      1_000 -> :ok
+    end
+
+    drain([])
+  end
+
+  def count_subject(messages, coordinator, tracer) do
+    pairs = pair_calls(messages)
+
+    creates =
+      Enum.filter(pairs, fn
+        %{
+          caller: ^coordinator,
+          mfa: {:trace, :session_create, 3},
+          args: [:crank_purity_trace, ^tracer, []]
+        } ->
+          true
+
+        _ ->
+          false
+      end)
+
+    session_handles = Enum.map(creates, & &1.return)
+
+    destroys =
+      Enum.filter(pairs, fn
+        %{
+          caller: ^coordinator,
+          mfa: {:trace, :session_destroy, 1},
+          args: [session]
+        } ->
+          session in session_handles
+
+        _ ->
+          false
+      end)
+
+    attaches =
+      Enum.filter(pairs, fn
+        %{
+          caller: ^coordinator,
+          mfa: {:trace, :process, 4},
+          args: [session, worker, true, flags],
+          return: 1
+        }
+        when is_pid(worker) ->
+          session in session_handles and :call in flags
+
+        _ ->
+          false
+      end)
+
+    workers =
+      Enum.map(attaches, fn %{args: [_session, worker, true, _flags]} -> worker end)
+
+    %{
+      creates: length(creates),
+      destroys: length(destroys),
+      attaches: length(attaches),
+      workers: workers,
+      create_caller: if(creates == [], do: nil, else: coordinator),
+      destroy_caller: if(destroys == [], do: nil, else: coordinator),
+      attach_caller: if(attaches == [], do: nil, else: coordinator)
+    }
+  end
+
+  defp pair_calls(messages) do
+    {_pending, pairs} =
+      Enum.reduce(messages, {%{}, []}, fn
+        {:trace, caller, :call, {:trace, function, args}}, {pending, pairs} ->
+          {Map.put(pending, {caller, function}, args), pairs}
+
+        {:trace, caller, :return_from, {:trace, function, _arity}, return}, {pending, pairs} ->
+          case Map.pop(pending, {caller, function}) do
+            {nil, pending} ->
+              {pending, pairs}
+
+            {args, pending} ->
+              pair = %{
+                caller: caller,
+                mfa: {:trace, function, length(args)},
+                args: args,
+                return: return
+              }
+
+              {pending, [pair | pairs]}
+          end
+
+        _, acc ->
+          acc
+      end)
+
+    Enum.reverse(pairs)
+  end
+
+  defp drain(acc) do
+    receive do
+      {:trace, caller, :call, payload} ->
+        drain([{:trace, caller, :call, payload} | acc])
+
+      {:trace, caller, :return_from, mfa, return} ->
+        drain([{:trace, caller, :return_from, mfa, return} | acc])
+
+      {:trace_ts, caller, :call, payload, _timestamp} ->
+        drain([{:trace, caller, :call, payload} | acc])
+
+      {:trace_ts, caller, :return_from, mfa, return, _timestamp} ->
+        drain([{:trace, caller, :return_from, mfa, return} | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+end
