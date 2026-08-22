@@ -903,7 +903,7 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
     )
   end
 
-  defp await_attempt_change(op, attempt, remaining \\ 10_000)
+  defp await_attempt_change(op, attempt, remaining \\ 2_000)
 
   defp await_attempt_change(op, attempt, remaining) when remaining > 0 do
     case retry_wait_entry(op) do
@@ -911,8 +911,10 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
         :ok
 
       _ ->
-        :erlang.yield()
-        await_attempt_change(op, attempt, remaining - 1)
+        receive do
+        after
+          1 -> await_attempt_change(op, attempt, remaining - 1)
+        end
     end
   end
 
