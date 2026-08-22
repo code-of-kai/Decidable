@@ -392,19 +392,33 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
   end
 
   describe "setup-failure isolation" do
-    @malformed_forbidden [{DateTime, "utc_now", 0}]
+    @arm_failure_forbidden [{DateTime, "utc_now", 0}]
 
-    test "malformed forbidden on one-event sequence: worker dead, session destroyed, Coordinator unchanged" do
-      assert_setup_failure_isolated(fn ->
+    test "preload string module: no session, no worker, then a clean trace succeeds" do
+      assert_preload_failure(fn ->
         seq(0, [:e], fn current, _event -> {:cont, current + 1} end,
-          forbidden_modules: @malformed_forbidden
+          forbidden_modules: ["not_a_module"]
         )
       end)
     end
 
-    test "malformed forbidden on trace/2: worker dead, session destroyed, Coordinator unchanged" do
-      assert_setup_failure_isolated(fn ->
-        Session.trace(fn -> 1 end, forbidden_modules: @malformed_forbidden)
+    test "preload map on trace/2: no session, no worker, then a clean trace succeeds" do
+      assert_preload_failure(fn ->
+        Session.trace(fn -> 1 end, forbidden_modules: [%{}])
+      end)
+    end
+
+    test "arm failure on one-event sequence: worker DOWN, session destroyed, then a clean trace succeeds" do
+      assert_arm_failure(fn ->
+        seq(0, [:e], fn current, _event -> {:cont, current + 1} end,
+          forbidden_modules: @arm_failure_forbidden
+        )
+      end)
+    end
+
+    test "arm failure on trace/2: worker DOWN, session destroyed, then a clean trace succeeds" do
+      assert_arm_failure(fn ->
+        Session.trace(fn -> 1 end, forbidden_modules: @arm_failure_forbidden)
       end)
     end
   end
@@ -539,6 +553,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
               :open_session,
               :attach_and_collect,
               :collect_attached,
+              :terminate_and_await_down,
               :run_traced,
               :step_decision
             ],
@@ -551,6 +566,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       assert {:with_attached_session, 4} in funs
       assert {:collect_attached, 4} in funs
       assert {:attach_and_collect, 4} in funs
+      assert {:terminate_and_await_down, 1} in funs
       assert {:step_decision, 1} in funs
       refute {:with_trace_session, 3} in funs
       refute {:run_traced, 6} in funs
@@ -590,7 +606,15 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     end
   end
 
-  defp assert_setup_failure_isolated(fun) do
+  defp assert_preload_failure(fun) do
+    assert_setup_failure(fun, creates: 0, destroys: 0)
+  end
+
+  defp assert_arm_failure(fun) do
+    assert_setup_failure(fun, creates: 1, destroys: 1)
+  end
+
+  defp assert_setup_failure(fun, creates: creates, destroys: destroys) do
     coordinator = Process.whereis(Coordinator)
     mon = Process.monitor(coordinator)
     observer = LifecycleObserver.open()
@@ -604,8 +628,10 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
 
       messages = LifecycleObserver.flush(observer)
       counts = LifecycleObserver.count_subject(messages, coordinator, self())
-      assert counts.creates == 1
-      assert counts.destroys == 1
+      assert counts.creates == creates
+      assert counts.destroys == destroys
+
+      assert {:ok, :clean, []} = Session.trace(fn -> :clean end, @closed)
     after
       Process.demonitor(mon, [:flush])
       LifecycleObserver.close(observer)

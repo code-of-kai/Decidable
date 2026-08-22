@@ -28,13 +28,14 @@ defmodule Crank.PurityTrace.Session do
 
     parent = self()
     heap_words = div(max_heap_bytes, :erlang.system_info(:wordsize))
-    worker = spawn_paused_worker(fun, heap_words, check_atom_table)
 
     # Pre-load forbidden targets in the caller's process so
     # `:trace.function/4` arms (it returns 0 silently for unloaded
     # modules). Done outside the Coordinator to avoid blocking it on
-    # `:code_server.call/1`.
+    # `:code_server.call/1`. Spawn only after preload succeeds so a
+    # malformed target cannot leak a paused worker.
     Enum.each(forbidden, &preload_target/1)
+    worker = spawn_paused_worker(fun, heap_words, check_atom_table)
 
     # One Coordinator round-trip for create + arm + attach. Splitting
     # attach into a second exec saturates the Coordinator mailbox under
@@ -177,7 +178,7 @@ defmodule Crank.PurityTrace.Session do
              {:ok, s}
            catch
              kind, reason ->
-               :trace.session_destroy(s)
+               true = :trace.session_destroy(s)
                {:failed, kind, reason, __STACKTRACE__}
            end
          end) do
@@ -196,10 +197,10 @@ defmodule Crank.PurityTrace.Session do
       try do
         fun.(session)
       after
-        _ = coord(fn -> :trace.session_destroy(session) end)
+        true = coord(fn -> :trace.session_destroy(session) end)
       end
     after
-      Process.exit(first_worker, :kill)
+      terminate_and_await_down(first_worker)
     end
   end
 
@@ -286,7 +287,7 @@ defmodule Crank.PurityTrace.Session do
       send(worker, :start)
       collect_loop(worker, monitor_ref, timeout, [], allow, session)
     after
-      if Process.alive?(worker), do: Process.exit(worker, :kill)
+      terminate_and_await_down(worker)
     end
   end
 
@@ -298,7 +299,22 @@ defmodule Crank.PurityTrace.Session do
 
       collect_attached(worker, session, timeout, allow)
     after
-      if Process.alive?(worker), do: Process.exit(worker, :kill)
+      terminate_and_await_down(worker)
+    end
+  end
+
+  defp terminate_and_await_down(worker) when is_pid(worker) do
+    ref = Process.monitor(worker)
+    Process.exit(worker, :kill)
+    await_down(worker, ref)
+  end
+
+  defp await_down(worker, ref) do
+    receive do
+      {:DOWN, ^ref, :process, ^worker, _} -> :ok
+    after
+      5_000 ->
+        raise "worker #{inspect(worker)} did not confirm DOWN after kill"
     end
   end
 
@@ -387,12 +403,7 @@ defmodule Crank.PurityTrace.Session do
     after
       remaining ->
         Process.exit(worker, :kill)
-
-        receive do
-          {:DOWN, ^monitor_ref, :process, ^worker, _} -> :ok
-        after
-          200 -> :ok
-        end
+        await_down(worker, monitor_ref)
 
         _ = flush_trace(session, worker)
         final_trace = drain_trace(worker, trace_acc)
