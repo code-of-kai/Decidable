@@ -71,6 +71,25 @@ defmodule Crank.Server.DurableTest do
     def turn(_event, _state, memory), do: {:stay, memory}
   end
 
+  defmodule Ticker do
+    use Crank
+
+    @impl true
+    def start(_), do: {:ok, :idle, %{n: 0}}
+
+    @impl true
+    def turn(:tick, :idle, %{n: n}), do: {:next, :idle, %{n: n + 1}}
+    def turn(:go, :idle, memory), do: {:next, :done, memory}
+
+    @impl true
+    def wants(:idle, %{n: 0}), do: [{:after, 10, :tick}]
+    def wants(:idle, %{n: 1}), do: [{:next, :go}]
+    def wants(_, _), do: []
+
+    @impl true
+    def reading(_state, %{n: n}), do: n
+  end
+
   defmodule Halt do
     use Crank
 
@@ -500,6 +519,23 @@ defmodule Crank.Server.DurableTest do
     assert :ok = Crank.Server.stop(pid, :normal)
     assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
     assert {:ok, 1, %{engine: :running, state: :locked}, []} = Store.load(store, id)
+  end
+
+  test "sync_clock uses one fixed now; due tick then newly minted :next run before :ok", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    {:ok, clock} = Crank.Clock.Manual.start_link(0)
+    pid = start!(store, id, Ticker, [], name, clock: clock)
+    assert 0 = Crank.Server.reading(pid)
+    assert :ok = Crank.Server.sync_clock(pid)
+    assert 0 = Crank.Server.reading(pid)
+    :ok = Crank.Clock.Manual.set(clock, 10)
+    assert :ok = Crank.Server.sync_clock(pid)
+    assert 1 = Crank.Server.reading(pid)
+    assert {:ok, _v, %{state: :done, memory: %{n: 1}}, []} = Store.load(store, id)
+    :ok = Crank.Server.stop(pid)
   end
 
   defp attach_start(module), do: attach_filtered([:crank, :start], module, :start_tel)
