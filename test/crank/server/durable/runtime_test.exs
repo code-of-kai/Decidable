@@ -285,6 +285,48 @@ defmodule Crank.Server.Durable.RuntimeTest do
       assert armed2 == Runtime.new_armed()
     end
 
+    test "compile_arms concatenates cancels, then next_events, then arms" do
+      expired = intent(0, {:after, 10, :due}, due_at: 500)
+      old = intent(0, {:after, :beat, 10, :old}, due_at: 5_000)
+      later = intent(1, {:after, 10, :c}, due_at: 7_000)
+
+      {_primed, armed} =
+        Runtime.compile_arms(
+          [{:arm_timer, expired, 1}, {:arm_timer, old, 4_000}],
+          Runtime.new_armed(),
+          [expired, old]
+        )
+
+      {actions, _armed} =
+        Runtime.compile_arms(
+          [{:deliver_expired, expired}, {:arm_timer, later, 1_000}],
+          armed,
+          [later]
+        )
+
+      cancels =
+        Enum.take_while(actions, fn
+          {:state_timeout, :cancel} -> true
+          {{:timeout, _}, :cancel} -> true
+          _ -> false
+        end)
+
+      rest = Enum.drop(actions, length(cancels))
+
+      nexts =
+        Enum.take_while(rest, fn
+          {:next_event, :internal, _} -> true
+          _ -> false
+        end)
+
+      arms = Enum.drop(rest, length(nexts))
+      assert actions == cancels ++ nexts ++ arms
+      assert {:state_timeout, :cancel} in cancels
+      assert {{:timeout, :beat}, :cancel} in cancels
+      assert nexts == [{:next_event, :internal, {:crank_effect, :expired, expired.id, :due}}]
+      assert arms == [{:state_timeout, 1_000, {:crank_effect, later.id, :c}}]
+    end
+
     test "queue_next compiles to a tagged internal next_event" do
       nxt = intent(0, {:next, :go})
 

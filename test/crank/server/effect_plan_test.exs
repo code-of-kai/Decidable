@@ -293,6 +293,31 @@ defmodule Crank.Server.EffectPlanTest do
     end
   end
 
+  test "named timer carries, replaces, and cancels on visit+1" do
+    old = intent(0, {:after, :shot, 1_000, :fired}, due_at: 70_000)
+    base = {:door, 1, snap(0), [old]}
+
+    carried =
+      EffectPlan.plan_turn(base, crank(1, [], state: :unlocked), :none, %{now_ms: 0})
+
+    assert Enum.any?(carried.next_pending, &(&1.id === old.id))
+
+    replacement = {:after, :shot, 500, :other}
+
+    replaced =
+      EffectPlan.plan_turn(base, crank(1, [replacement], state: :unlocked), :none, %{now_ms: 0})
+
+    refute Enum.any?(replaced.next_pending, &(&1.id === old.id))
+    assert Enum.any?(replaced.next_pending, &(&1.want === replacement))
+
+    cancelled =
+      EffectPlan.plan_turn(base, crank(1, [{:cancel, :shot}], state: :unlocked), :none, %{
+        now_ms: 0
+      })
+
+    refute Enum.any?(cancelled.next_pending, &match?(%{want: {:after, :shot, _, _}}, &1))
+  end
+
   test "timer last-writer fold; duplicate send in one visit raises" do
     first = {:after, :shot, 1_000, :a}
     last = {:after, :shot, 2_000, :b}

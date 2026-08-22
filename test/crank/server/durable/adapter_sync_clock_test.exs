@@ -60,6 +60,28 @@ defmodule Crank.Server.Durable.AdapterSyncClockTest do
     def wants(_, _), do: []
   end
 
+  defmodule BlockDue do
+    use Crank
+
+    @impl true
+    def start(gate), do: {:ok, :idle, %{gate: gate}}
+
+    @impl true
+    def turn(:arm, :idle, m), do: {:next, :wait, m}
+    def turn(:due, :wait, m), do: {:next, :nxt, m}
+
+    def turn(:go, :nxt, m) do
+      receive do
+        :continue -> {:next, :done, m}
+      end
+    end
+
+    @impl true
+    def wants(:wait, _), do: [{:after, 10, :due}]
+    def wants(:nxt, %{gate: gate}), do: [{:send, gate, :blocked}, {:next, :go}]
+    def wants(_, _), do: []
+  end
+
   defmodule DualDue do
     use Crank
 
@@ -79,8 +101,15 @@ defmodule Crank.Server.Durable.AdapterSyncClockTest do
 
   setup do
     Process.flag(:trap_exit, true)
+    dest = :"sync_dest_#{System.unique_integer([:positive])}"
+    true = Process.register(self(), dest)
+
+    on_exit(fn ->
+      if Process.whereis(dest) == self(), do: Process.unregister(dest)
+    end)
 
     %{
+      dest: dest,
       store: ETS.new(),
       name: :"sync_#{System.unique_integer([:positive])}",
       id: {:machine, System.unique_integer([:positive])}
@@ -181,6 +210,27 @@ defmodule Crank.Server.Durable.AdapterSyncClockTest do
     Manual.advance(manual, 5)
     assert :ok = Crank.Server.sync_clock(pid)
     assert Crank.Server.reading(pid) == :expired
+    :ok = Crank.Server.stop(pid)
+  end
+
+  test "blocked due callback: no sync_clock reply until :next is consumed", %{
+    store: store,
+    id: id,
+    name: name,
+    dest: dest
+  } do
+    {:ok, manual} = Manual.start_link(0)
+    pid = start!(store, id, BlockDue, dest, name, clock: manual)
+    assert :wait = Crank.Server.turn(pid, :arm)
+    Manual.set(manual, 10)
+    task = Task.async(fn -> Crank.Server.sync_clock(pid) end)
+    assert_receive :blocked
+    assert Task.yield(task, 100) == nil
+    assert {:ok, _, %{state: :nxt}, pending} = Store.load(store, id)
+    assert Enum.any?(pending, &match?(%{want: {:next, :go}}, &1))
+    send(pid, :continue)
+    assert {:ok, :ok} = Task.yield(task, 1_000)
+    assert {:ok, _, %{state: :done}, []} = Store.load(store, id)
     :ok = Crank.Server.stop(pid)
   end
 end
