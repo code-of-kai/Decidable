@@ -39,7 +39,14 @@ defmodule Crank.PurityTrace.Session do
       {session, worker, gen} =
         Guardian.setup(guardian, parent, forbidden, fun, heap_words, check_atom_table)
 
-      collect_attached(worker, session, timeout, allow, guardian, gen, gmon)
+      collect_attached(worker, %{
+        session: session,
+        timeout: timeout,
+        allow: allow,
+        guardian: guardian,
+        gen: gen,
+        gmon: gmon
+      })
     after
       barrier_close(coordinator, op_ref, guardian, gmon)
     end
@@ -89,21 +96,18 @@ defmodule Crank.PurityTrace.Session do
           check_atom_table
         )
 
-      scan_from_attached(
-        first,
-        rest,
-        initial,
-        first_worker,
-        gen,
-        step,
-        session,
-        heap_words,
-        check_atom_table,
-        timeout,
-        allow,
-        guardian,
-        gmon
-      )
+      scan_from_attached(first, rest, initial, %{
+        first_worker: first_worker,
+        gen: gen,
+        step: step,
+        session: session,
+        heap_words: heap_words,
+        check_atom_table: check_atom_table,
+        timeout: timeout,
+        allow: allow,
+        guardian: guardian,
+        gmon: gmon
+      })
     after
       barrier_close(coordinator, op_ref, guardian, gmon)
     end
@@ -172,87 +176,38 @@ defmodule Crank.PurityTrace.Session do
     end
   end
 
-  defp scan_from_attached(
-         first_event,
-         rest,
-         initial,
-         first_worker,
-         gen,
-         step,
-         session,
-         heap_words,
-         check_atom_table,
-         timeout,
-         allow,
-         guardian,
-         gmon
-       ) do
-    case decide_step(
-           collect_attached(first_worker, session, timeout, allow, guardian, gen, gmon),
-           first_event,
-           [initial]
-         ) do
-      {:continue, current, acc} ->
-        result =
-          Enum.reduce_while(rest, {:scan, current, acc}, fn event, {:scan, current, acc} ->
-            emit_allow_telemetry(allow)
-
-            case run_step(
-                   step,
-                   current,
-                   event,
-                   acc,
-                   session,
-                   heap_words,
-                   check_atom_table,
-                   timeout,
-                   allow,
-                   guardian,
-                   gmon
-                 ) do
-              {:continue, next, new_acc} ->
-                {:cont, {:scan, next, new_acc}}
-
-              other ->
-                {:halt, other}
-            end
-          end)
-
-        case result do
-          {:scan, last, acc} -> {:ok, last, Enum.reverse(acc)}
-          other -> other
-        end
-
-      other ->
-        other
+  defp scan_from_attached(first_event, rest, initial, ctx) do
+    case decide_step(collect_attached(ctx.first_worker, ctx), first_event, [initial]) do
+      {:continue, current, acc} -> reduce_rest(rest, current, acc, ctx)
+      other -> other
     end
   end
 
-  defp run_step(
-         step,
-         current,
-         event,
-         acc,
-         session,
-         heap_words,
-         check_atom_table,
-         timeout,
-         allow,
-         guardian,
-         gmon
-       ) do
+  defp reduce_rest(rest, current, acc, ctx) do
+    case Enum.reduce_while(rest, {:scan, current, acc}, &scan_event(&1, &2, ctx)) do
+      {:scan, last, acc} -> {:ok, last, Enum.reverse(acc)}
+      other -> other
+    end
+  end
+
+  defp scan_event(event, {:scan, current, acc}, ctx) do
+    emit_allow_telemetry(ctx.allow)
+
+    case run_step(current, event, acc, ctx) do
+      {:continue, next, new_acc} -> {:cont, {:scan, next, new_acc}}
+      other -> {:halt, other}
+    end
+  end
+
+  defp run_step(current, event, acc, ctx) do
     case Guardian.replace(
-           guardian,
-           close_current(step, current, event),
-           heap_words,
-           check_atom_table
+           ctx.guardian,
+           close_current(ctx.step, current, event),
+           ctx.heap_words,
+           ctx.check_atom_table
          ) do
       {worker, gen} when is_pid(worker) and is_integer(gen) ->
-        decide_step(
-          collect_attached(worker, session, timeout, allow, guardian, gen, gmon),
-          event,
-          acc
-        )
+        decide_step(collect_attached(worker, %{ctx | gen: gen}), event, acc)
 
       other ->
         raise ArgumentError, "Guardian.replace failed: #{inspect(other)}"
@@ -282,12 +237,12 @@ defmodule Crank.PurityTrace.Session do
           "Crank.PurityTrace.Session.trace_sequence/4 step must return {:cont, next} or {:halt, payload}, got: #{inspect(other)}"
   end
 
-  defp collect_attached(worker, session, timeout, allow, guardian, gen, gmon) do
+  defp collect_attached(worker, ctx) do
     monitor_ref = Process.monitor(worker)
 
     try do
       send(worker, :start)
-      collect_loop(worker, monitor_ref, timeout, [], allow, session, guardian, gen, gmon)
+      collect_loop(worker, monitor_ref, ctx, [])
     after
       Process.demonitor(monitor_ref, [:flush])
     end
@@ -316,9 +271,9 @@ defmodule Crank.PurityTrace.Session do
 
   # ── Collection loop ───────────────────────────────────────────────────────
 
-  defp collect_loop(worker, monitor_ref, timeout, trace_acc, allow, session, guardian, gen, gmon) do
-    deadline = compute_deadline(timeout)
-    do_collect(worker, monitor_ref, deadline, trace_acc, allow, session, guardian, gen, gmon)
+  defp collect_loop(worker, monitor_ref, ctx, trace_acc) do
+    deadline = compute_deadline(ctx.timeout)
+    do_collect(worker, monitor_ref, deadline, trace_acc, ctx)
   end
 
   # `:infinity` is a valid Erlang timeout shape and was previously
@@ -335,87 +290,79 @@ defmodule Crank.PurityTrace.Session do
   # user fun that emits traced calls forever resets the after-clock on
   # every message and the timeout path is unreachable. With absolute
   # deadlines, the timeout fires regardless of trace volume.
-  defp do_collect(worker, monitor_ref, deadline, trace_acc, allow, session, guardian, gen, gmon) do
+  defp do_collect(worker, monitor_ref, deadline, trace_acc, ctx) do
     remaining = remaining_ms(deadline)
+    %{guardian: guardian, gmon: gmon} = ctx
 
     receive do
       {:trace, ^worker, :call, mfa} ->
-        do_collect(
-          worker,
-          monitor_ref,
-          deadline,
-          [{:call, mfa} | trace_acc],
-          allow,
-          session,
-          guardian,
-          gen,
-          gmon
-        )
+        do_collect(worker, monitor_ref, deadline, [{:call, mfa} | trace_acc], ctx)
 
       {:trace, ^worker, :return_to, _} ->
-        do_collect(
-          worker,
-          monitor_ref,
-          deadline,
-          trace_acc,
-          allow,
-          session,
-          guardian,
-          gen,
-          gmon
-        )
+        do_collect(worker, monitor_ref, deadline, trace_acc, ctx)
 
       {:DOWN, ^gmon, :process, ^guardian, reason} ->
         send(self(), {:DOWN, gmon, :process, guardian, reason})
         exit(killed_or_guardian_down(reason))
 
       {:DOWN, ^monitor_ref, :process, ^worker, reason} ->
-        case flush_trace(session, worker) do
-          :ok ->
-            exit_if_guardian_dead(guardian, gmon)
-
-            :ok = Guardian.retire(guardian, gen, worker)
-            final_trace = drain_trace(worker, trace_acc)
-            finalize_down(reason, Enum.reverse(final_trace), allow, guardian)
-
-          :timeout ->
-            exit_if_guardian_dead(guardian, gmon)
-
-            final_trace = drain_trace(worker, trace_acc)
-            {:resource_exhausted, :trace_sync_timeout, Enum.reverse(final_trace)}
-        end
+        finalize_worker_down(worker, monitor_ref, reason, trace_acc, ctx)
     after
       remaining ->
+        timeout_collect(worker, monitor_ref, trace_acc, ctx)
+    end
+  end
+
+  defp finalize_worker_down(worker, _monitor_ref, reason, trace_acc, ctx) do
+    %{guardian: guardian, gmon: gmon, gen: gen, allow: allow, session: session} = ctx
+
+    case flush_trace(session, worker) do
+      :ok ->
         exit_if_guardian_dead(guardian, gmon)
-
-        case Guardian.kill_current(guardian, gen, worker) do
-          :ok ->
-            receive do
-              {:DOWN, ^gmon, :process, ^guardian, reason} ->
-                send(self(), {:DOWN, gmon, :process, guardian, reason})
-                exit(killed_or_guardian_down(reason))
-
-              {:DOWN, ^monitor_ref, :process, ^worker, _} ->
-                :ok
-            end
-
-          {:error, reason} ->
-            raise ArgumentError,
-                  "Guardian.kill_current rejected (#{inspect(reason)}) for #{inspect(worker)}"
-        end
-
-        case flush_trace(session, worker) do
-          :ok ->
-            exit_if_guardian_dead(guardian, gmon)
-
-            :ok = Guardian.retire(guardian, gen, worker)
-
-          _ ->
-            exit_if_guardian_dead(guardian, gmon)
-        end
-
+        :ok = Guardian.retire(guardian, gen, worker)
         final_trace = drain_trace(worker, trace_acc)
-        {:resource_exhausted, :timeout, Enum.reverse(final_trace)}
+        finalize_down(reason, Enum.reverse(final_trace), allow, guardian)
+
+      :timeout ->
+        exit_if_guardian_dead(guardian, gmon)
+        final_trace = drain_trace(worker, trace_acc)
+        {:resource_exhausted, :trace_sync_timeout, Enum.reverse(final_trace)}
+    end
+  end
+
+  defp timeout_collect(worker, monitor_ref, trace_acc, ctx) do
+    %{guardian: guardian, gmon: gmon, gen: gen, session: session} = ctx
+    exit_if_guardian_dead(guardian, gmon)
+    await_killed_worker(worker, monitor_ref, guardian, gmon, gen)
+
+    case flush_trace(session, worker) do
+      :ok ->
+        exit_if_guardian_dead(guardian, gmon)
+        :ok = Guardian.retire(guardian, gen, worker)
+
+      _ ->
+        exit_if_guardian_dead(guardian, gmon)
+    end
+
+    final_trace = drain_trace(worker, trace_acc)
+    {:resource_exhausted, :timeout, Enum.reverse(final_trace)}
+  end
+
+  defp await_killed_worker(worker, monitor_ref, guardian, gmon, gen) do
+    case Guardian.kill_current(guardian, gen, worker) do
+      :ok ->
+        receive do
+          {:DOWN, ^gmon, :process, ^guardian, reason} ->
+            send(self(), {:DOWN, gmon, :process, guardian, reason})
+            exit(killed_or_guardian_down(reason))
+
+          {:DOWN, ^monitor_ref, :process, ^worker, _} ->
+            :ok
+        end
+
+      {:error, reason} ->
+        raise ArgumentError,
+              "Guardian.kill_current rejected (#{inspect(reason)}) for #{inspect(worker)}"
     end
   end
 

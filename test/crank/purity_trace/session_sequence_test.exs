@@ -852,6 +852,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     parent = self()
     observer = DestroyObserver.open()
     token = make_ref()
+    collector = spawn(fn -> spawn_collect_loop([]) end)
 
     caller =
       spawn(fn ->
@@ -860,128 +861,147 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
         end
       end)
 
-    collector = spawn(fn -> spawn_collect_loop([]) end)
-
     try do
-      Process.put(token, [caller])
-      1 = :erlang.trace(caller, true, [:procs, :set_on_spawn, {:tracer, collector}])
-      send(caller, :go)
+      {guardian, workers, current} =
+        arm_kill_probe(caller, collector, parent, handshakes, token)
 
-      handshake_workers =
-        for _ <- 1..handshakes do
-          assert_receive {:handshake, worker}, 1_000
-          worker
-        end
-
-      delivered = :erlang.trace_delivered(:all)
-
-      receive do
-        {:trace_delivered, :all, ^delivered} -> :ok
-      after
-        1_000 -> flunk("kill-probe :erlang.trace_delivered/1 did not confirm")
-      end
-
-      send(collector, {:done, parent})
-
-      pairs =
-        receive do
-          {:spawns, p} -> p
-        after
-          1_000 -> flunk("kill-probe spawn collector did not reply")
-        end
-
-      {owners, workers} = partition_spawns(pairs, caller)
-      assert length(owners) == 1, "expected one Guardian, got: #{inspect(owners)}"
-      [guardian] = owners
-      current = List.last(handshake_workers)
-      assert current in workers
-      Process.put(token, [caller, guardian | workers])
-
-      caller_ref = Process.monitor(caller)
-      gref = Process.monitor(guardian)
-      wref = Process.monitor(current)
-
-      case kind do
-        :caller -> Process.exit(caller, :kill)
-        :guardian -> Process.exit(guardian, :kill)
-      end
-
-      assert_receive {:DOWN, ^gref, :process, ^guardian, _}, 1_000
-      assert_receive {:DOWN, ^wref, :process, ^current, _}, 1_000
-
-      if kind == :caller do
-        assert_receive {:DOWN, ^caller_ref, :process, ^caller, :killed}, 1_000
-      else
-        assert_receive {:DOWN, ^caller_ref, :process, ^caller, reason}, 1_000
-
-        assert reason == :killed,
-               "Guardian :kill must surface exact :killed, got #{inspect(reason)}"
-      end
-
-      assert Process.alive?(guardian) == false
-      assert Process.alive?(current) == false
-      Enum.each(workers, fn w -> assert Process.alive?(w) == false end)
-
+      await_kill_targets(kind, caller, guardian, current)
+      assert_dead_cluster(guardian, current, workers)
       refute_receive {:DOWN, _, :process, ^guardian, _}, 100
       refute_receive {:DOWN, _, :process, ^current, _}, 100
-
-      assert crank_sessions() == baseline
-      assert Process.whereis(Coordinator) == coordinator
-      assert Process.alive?(coordinator)
-
-      counts = DestroyObserver.count(observer, coordinator)
-      assert counts.attempts == 1
-      assert counts.trues == 1
-      assert counts.falses == 0
-
+      assert_kill_ledger(coordinator, baseline, observer)
       assert {:ok, :clean, []} = Session.trace(fn -> :clean end, @closed)
     after
-      try do
-        :erlang.trace(caller, false, [:procs])
-      rescue
-        ArgumentError -> :ok
-      end
-
-      stop_collector(collector)
-
-      for pid <- List.wrap(Process.get(token)) do
-        if is_pid(pid) and Process.alive?(pid), do: Process.exit(pid, :kill)
-      end
-
-      Process.delete(token)
-      DestroyObserver.close(observer)
-
-      case await_ledger_idle() do
-        :idle ->
-          extras = crank_sessions() -- baseline
-
-          Enum.each(extras, fn session ->
-            try do
-              :trace.session_destroy(session)
-            rescue
-              ArgumentError -> :ok
-            end
-          end)
-
-        :busy ->
-          :ok
-      end
+      disarm_kill_probe(caller, collector, token, observer, baseline)
     end
+  end
+
+  defp arm_kill_probe(caller, collector, parent, handshakes, token) do
+    Process.put(token, [caller])
+    1 = :erlang.trace(caller, true, [:procs, :set_on_spawn, {:tracer, collector}])
+    send(caller, :go)
+
+    handshake_workers =
+      for _ <- 1..handshakes do
+        assert_receive {:handshake, worker}, 1_000
+        worker
+      end
+
+    delivered = :erlang.trace_delivered(:all)
+
+    receive do
+      {:trace_delivered, :all, ^delivered} -> :ok
+    after
+      1_000 -> flunk("kill-probe :erlang.trace_delivered/1 did not confirm")
+    end
+
+    send(collector, {:done, parent})
+
+    pairs =
+      receive do
+        {:spawns, p} -> p
+      after
+        1_000 -> flunk("kill-probe spawn collector did not reply")
+      end
+
+    {owners, workers} = partition_spawns(pairs, caller)
+    assert length(owners) == 1, "expected one Guardian, got: #{inspect(owners)}"
+    [guardian] = owners
+    current = List.last(handshake_workers)
+    assert current in workers
+    Process.put(token, [caller, guardian | workers])
+    {guardian, workers, current}
+  end
+
+  defp await_kill_targets(kind, caller, guardian, current) do
+    caller_ref = Process.monitor(caller)
+    gref = Process.monitor(guardian)
+    wref = Process.monitor(current)
+
+    case kind do
+      :caller -> Process.exit(caller, :kill)
+      :guardian -> Process.exit(guardian, :kill)
+    end
+
+    assert_receive {:DOWN, ^gref, :process, ^guardian, _}, 1_000
+    assert_receive {:DOWN, ^wref, :process, ^current, _}, 1_000
+    assert_caller_kill_reason(kind, caller_ref, caller)
+  end
+
+  defp assert_caller_kill_reason(:caller, caller_ref, caller) do
+    assert_receive {:DOWN, ^caller_ref, :process, ^caller, :killed}, 1_000
+  end
+
+  defp assert_caller_kill_reason(:guardian, caller_ref, caller) do
+    assert_receive {:DOWN, ^caller_ref, :process, ^caller, reason}, 1_000
+
+    assert reason == :killed,
+           "Guardian :kill must surface exact :killed, got #{inspect(reason)}"
+  end
+
+  defp assert_dead_cluster(guardian, current, workers) do
+    assert Process.alive?(guardian) == false
+    assert Process.alive?(current) == false
+    Enum.each(workers, fn w -> assert Process.alive?(w) == false end)
+  end
+
+  defp assert_kill_ledger(coordinator, baseline, observer) do
+    assert crank_sessions() == baseline
+    assert Process.whereis(Coordinator) == coordinator
+    assert Process.alive?(coordinator)
+    counts = DestroyObserver.count(observer, coordinator)
+    assert counts.attempts == 1
+    assert counts.trues == 1
+    assert counts.falses == 0
+  end
+
+  defp disarm_kill_probe(caller, collector, token, observer, baseline) do
+    stop_trace(caller)
+    stop_collector(collector)
+
+    for pid <- List.wrap(Process.get(token)) do
+      if is_pid(pid) and Process.alive?(pid), do: Process.exit(pid, :kill)
+    end
+
+    Process.delete(token)
+    DestroyObserver.close(observer)
+    destroy_leftover_sessions(baseline)
+  end
+
+  defp stop_trace(caller) do
+    :erlang.trace(caller, false, [:procs])
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp destroy_leftover_sessions(baseline) do
+    case await_ledger_idle() do
+      :idle ->
+        extras = crank_sessions() -- baseline
+        Enum.each(extras, &destroy_session_ignore/1)
+
+      :busy ->
+        :ok
+    end
+  end
+
+  defp destroy_session_ignore(session) do
+    :trace.session_destroy(session)
+  rescue
+    ArgumentError -> :ok
   end
 
   defp await_ledger_idle(remaining \\ 10_000)
 
   defp await_ledger_idle(remaining) when remaining > 0 do
-    try do
-      Coordinator.exec(fn -> :ok end)
-      :idle
-    rescue
-      ArgumentError ->
-        :erlang.yield()
-        await_ledger_idle(remaining - 1)
-    catch
-      _, _ -> :busy
-    end
+    Coordinator.exec(fn -> :ok end)
+    :idle
+  rescue
+    ArgumentError ->
+      :erlang.yield()
+      await_ledger_idle(remaining - 1)
+  catch
+    _, _ -> :busy
   end
 
   defp await_ledger_idle(0), do: :busy

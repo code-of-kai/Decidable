@@ -3,10 +3,10 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
   use ExUnit.Case, async: false
 
   alias Crank.PurityTrace.Coordinator
+  alias Crank.PurityTrace.CoordinatorLedgerTest.MetaOracle
   alias Crank.PurityTrace.Guardian
   alias Crank.PurityTrace.Session
   alias Crank.PurityTraceTest.DestroyObserver
-  alias Crank.PurityTrace.CoordinatorLedgerTest.MetaOracle
 
   @public_tail_sha256 "86a235bffb2f8affedccce58afe69441bc08e7d1ff5c1615b64942c4e4639d0f"
   @arm_failure_forbidden [{DateTime, "utc_now", 0}]
@@ -1034,16 +1034,14 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
   defp await_ledger_idle(remaining \\ 10_000)
 
   defp await_ledger_idle(remaining) when remaining > 0 do
-    try do
-      Coordinator.exec(fn -> :ok end)
-      :idle
-    rescue
-      ArgumentError ->
-        :erlang.yield()
-        await_ledger_idle(remaining - 1)
-    catch
-      _, _ -> :busy
-    end
+    Coordinator.exec(fn -> :ok end)
+    :idle
+  rescue
+    ArgumentError ->
+      :erlang.yield()
+      await_ledger_idle(remaining - 1)
+  catch
+    _, _ -> :busy
   end
 
   defp await_ledger_idle(0), do: :busy

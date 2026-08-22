@@ -182,34 +182,7 @@ defmodule Crank.PurityTrace.Coordinator do
         {:reply, {:error, :wrong_ref}, state}
 
       true ->
-        case Map.get(state.ops, op_ref) do
-          %{
-            guardian: ^guardian,
-            generation: ^generation,
-            worker: ^prev_worker,
-            phase: :active,
-            session: session
-          } = entry ->
-            if worker_dead?(prev_worker) do
-              try do
-                1 = :trace.process(session, next_worker, true, [:call, :arity])
-                next_gen = generation + 1
-                next = %{entry | generation: next_gen, worker: next_worker}
-                {:reply, {:ok, next_gen}, put_entry(state, op_ref, next)}
-              catch
-                kind, reason ->
-                  {:reply, {:raise, kind, reason, __STACKTRACE__}, state}
-              end
-            else
-              {:reply, {:error, :prior_alive}, state}
-            end
-
-          nil ->
-            {:reply, {:error, :no_op}, state}
-
-          _other ->
-            {:reply, {:error, :stale_generation}, state}
-        end
+        replace_owned(state, op_ref, guardian, generation, prev_worker, next_worker)
     end
   end
 
@@ -249,6 +222,43 @@ defmodule Crank.PurityTrace.Coordinator do
       _other ->
         {:reply, {:error, :wrong_guardian}, state}
     end
+  end
+
+  defp replace_owned(state, op_ref, guardian, generation, prev_worker, next_worker) do
+    case Map.get(state.ops, op_ref) do
+      %{
+        guardian: ^guardian,
+        generation: ^generation,
+        worker: ^prev_worker,
+        phase: :active,
+        session: session
+      } = entry ->
+        replace_active(state, op_ref, entry, session, prev_worker, next_worker, generation)
+
+      nil ->
+        {:reply, {:error, :no_op}, state}
+
+      _other ->
+        {:reply, {:error, :stale_generation}, state}
+    end
+  end
+
+  defp replace_active(state, op_ref, entry, session, prev_worker, next_worker, generation) do
+    if worker_dead?(prev_worker) do
+      attach_replacement(state, op_ref, entry, session, next_worker, generation)
+    else
+      {:reply, {:error, :prior_alive}, state}
+    end
+  end
+
+  defp attach_replacement(state, op_ref, entry, session, next_worker, generation) do
+    1 = :trace.process(session, next_worker, true, [:call, :arity])
+    next_gen = generation + 1
+    next = %{entry | generation: next_gen, worker: next_worker}
+    {:reply, {:ok, next_gen}, put_entry(state, op_ref, next)}
+  catch
+    kind, reason ->
+      {:reply, {:raise, kind, reason, __STACKTRACE__}, state}
   end
 
   @impl true
@@ -435,14 +445,12 @@ defmodule Crank.PurityTrace.Coordinator do
   end
 
   defp destroy_session(session) do
-    try do
-      case :trace.session_destroy(session) do
-        true -> true
-        false -> false
-      end
-    catch
-      _kind, _reason -> :failed
+    case :trace.session_destroy(session) do
+      true -> true
+      false -> false
     end
+  catch
+    _kind, _reason -> :failed
   end
 
   defp clear_pending(op_ref), do: Process.delete({:pending_session, op_ref})
