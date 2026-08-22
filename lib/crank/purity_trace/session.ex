@@ -2,10 +2,10 @@ defmodule Crank.PurityTrace.Session do
   @moduledoc false
 
   # Private extract of the PurityTrace engine. Public facade delegates
-  # `trace_pure/2` here. `trace/2` is one session via `with_trace_session/3`.
-  # `trace_sequence/4` is one session per nonempty event list and one worker
-  # per event. Step results are `{:cont, next} | {:halt, payload}`; the parent
-  # prefix includes the initial machine, matching PropertyTest acc-before.
+  # `trace_pure/2` here. `trace/2` and the first nonempty sequence worker share
+  # one Coordinator round-trip: create + arm + attach. Later sequence workers
+  # attach separately. Step results are strictly `{:cont, next} | {:halt, payload}`.
+  # The parent prefix includes the initial machine, matching PropertyTest acc-before.
 
   alias Crank.Errors
   alias Crank.PurityTrace
@@ -28,6 +28,7 @@ defmodule Crank.PurityTrace.Session do
 
     parent = self()
     heap_words = div(max_heap_bytes, :erlang.system_info(:wordsize))
+    worker = spawn_paused_worker(fun, heap_words, check_atom_table)
 
     # Pre-load forbidden targets in the caller's process so
     # `:trace.function/4` arms (it returns 0 silently for unloaded
@@ -35,8 +36,11 @@ defmodule Crank.PurityTrace.Session do
     # `:code_server.call/1`.
     Enum.each(forbidden, &preload_target/1)
 
-    with_trace_session(parent, forbidden, fn session ->
-      run_traced(fun, session, heap_words, check_atom_table, timeout, allow)
+    # One Coordinator round-trip for create + arm + attach. Splitting
+    # attach into a second exec saturates the Coordinator mailbox under
+    # parallel property tests (CI run 25586902676).
+    with_attached_session(parent, forbidden, worker, fn session ->
+      collect_attached(worker, session, timeout, allow)
     end)
   end
 
@@ -63,11 +67,25 @@ defmodule Crank.PurityTrace.Session do
 
     parent = self()
     heap_words = div(max_heap_bytes, :erlang.system_info(:wordsize))
+    [first | rest] = events
 
     Enum.each(forbidden, &preload_target/1)
+    emit_allow_telemetry(allow)
+    first_worker = spawn_step(step, initial, first, heap_words, check_atom_table)
 
-    with_trace_session(parent, forbidden, fn session ->
-      scan_events(events, initial, step, session, heap_words, check_atom_table, timeout, allow)
+    with_attached_session(parent, forbidden, first_worker, fn session ->
+      scan_from_attached(
+        first,
+        rest,
+        initial,
+        first_worker,
+        step,
+        session,
+        heap_words,
+        check_atom_table,
+        timeout,
+        allow
+      )
     end)
   end
 
@@ -131,25 +149,24 @@ defmodule Crank.PurityTrace.Session do
     spawn_paused_worker(close_current(step, current, event), heap_words, check_atom_table)
   end
 
-  defp run_traced(fun, session, heap_words, check_atom_table, timeout, allow) do
-    worker = spawn_paused_worker(fun, heap_words, check_atom_table)
-    attach_and_collect(worker, session, timeout, allow)
+  defp open_session(parent, forbidden, first_worker) do
+    Coordinator.exec(fn ->
+      s = :trace.session_create(:crank_purity_trace, parent, [])
+
+      try do
+        Enum.each(forbidden, &arm_pattern(s, &1))
+        1 = :trace.process(s, first_worker, true, [:call, :arity])
+        s
+      catch
+        kind, reason ->
+          :trace.session_destroy(s)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+    end)
   end
 
-  defp with_trace_session(parent, forbidden, fun) do
-    session =
-      Coordinator.exec(fn ->
-        s = :trace.session_create(:crank_purity_trace, parent, [])
-
-        try do
-          Enum.each(forbidden, &arm_pattern(s, &1))
-          s
-        catch
-          kind, reason ->
-            :trace.session_destroy(s)
-            :erlang.raise(kind, reason, __STACKTRACE__)
-        end
-      end)
+  defp with_attached_session(parent, forbidden, first_worker, fun) do
+    session = open_session(parent, forbidden, first_worker)
 
     try do
       fun.(session)
@@ -158,42 +175,91 @@ defmodule Crank.PurityTrace.Session do
     end
   end
 
-  defp scan_events(events, initial, step, session, heap_words, check_atom_table, timeout, allow) do
-    result =
-      Enum.reduce_while(events, {:scan, initial, [initial]}, fn event, {:scan, current, acc} ->
-        emit_allow_telemetry(allow)
+  defp scan_from_attached(
+         first_event,
+         rest,
+         initial,
+         first_worker,
+         step,
+         session,
+         heap_words,
+         check_atom_table,
+         timeout,
+         allow
+       ) do
+    case decide_step(collect_attached(first_worker, session, timeout, allow), first_event, [
+           initial
+         ]) do
+      {:continue, current, acc} ->
+        result =
+          Enum.reduce_while(rest, {:scan, current, acc}, fn event, {:scan, current, acc} ->
+            emit_allow_telemetry(allow)
 
-        case run_step(step, current, event, session, heap_words, check_atom_table, timeout, allow) do
-          {:ok, step_result, trace} ->
-            case step_decision(step_result) do
-              {:continue, next} ->
-                {:cont, {:scan, next, [next | acc]}}
+            case run_step(
+                   step,
+                   current,
+                   event,
+                   acc,
+                   session,
+                   heap_words,
+                   check_atom_table,
+                   timeout,
+                   allow
+                 ) do
+              {:continue, next, new_acc} ->
+                {:cont, {:scan, next, new_acc}}
 
-              {:stop, payload} ->
-                {:halt, {:halt, payload, Enum.reverse(acc), trace, event}}
+              other ->
+                {:halt, other}
             end
+          end)
 
-          {:impurity, vs, trace} ->
-            {:halt, {:impurity, vs, Enum.reverse(acc), trace, event}}
-
-          {:resource_exhausted, kind, trace} ->
-            {:halt, {:resource_exhausted, kind, Enum.reverse(acc), trace, event}}
+        case result do
+          {:scan, last, acc} -> {:ok, last, Enum.reverse(acc)}
+          other -> other
         end
-      end)
 
-    case result do
-      {:scan, last, acc} -> {:ok, last, Enum.reverse(acc)}
-      other -> other
+      other ->
+        other
     end
+  end
+
+  defp run_step(step, current, event, acc, session, heap_words, check_atom_table, timeout, allow) do
+    worker = spawn_step(step, current, event, heap_words, check_atom_table)
+    decide_step(attach_and_collect(worker, session, timeout, allow), event, acc)
+  end
+
+  defp decide_step({:ok, step_result, trace}, event, acc) do
+    case step_decision(step_result) do
+      {:continue, next} -> {:continue, next, [next | acc]}
+      {:stop, payload} -> {:halt, payload, Enum.reverse(acc), trace, event}
+    end
+  end
+
+  defp decide_step({:impurity, vs, trace}, event, acc) do
+    {:impurity, vs, Enum.reverse(acc), trace, event}
+  end
+
+  defp decide_step({:resource_exhausted, kind, trace}, event, acc) do
+    {:resource_exhausted, kind, Enum.reverse(acc), trace, event}
   end
 
   defp step_decision({:cont, next}), do: {:continue, next}
   defp step_decision({:halt, payload}), do: {:stop, payload}
-  defp step_decision(other), do: {:stop, other}
 
-  defp run_step(step, current, event, session, heap_words, check_atom_table, timeout, allow) do
-    worker = spawn_step(step, current, event, heap_words, check_atom_table)
-    attach_and_collect(worker, session, timeout, allow)
+  defp step_decision(other) do
+    raise ArgumentError,
+          "Crank.PurityTrace.Session.trace_sequence/4 step must return {:cont, next} or {:halt, payload}, got: #{inspect(other)}"
+  end
+
+  defp collect_attached(worker, session, timeout, allow) do
+    try do
+      monitor_ref = Process.monitor(worker)
+      send(worker, :start)
+      collect_loop(worker, monitor_ref, timeout, [], allow, session)
+    after
+      if Process.alive?(worker), do: Process.exit(worker, :kill)
+    end
   end
 
   defp attach_and_collect(worker, session, timeout, allow) do
@@ -202,9 +268,7 @@ defmodule Crank.PurityTrace.Session do
         1 = :trace.process(session, worker, true, [:call, :arity])
       end)
 
-      monitor_ref = Process.monitor(worker)
-      send(worker, :start)
-      collect_loop(worker, monitor_ref, timeout, [], allow, session)
+      collect_attached(worker, session, timeout, allow)
     after
       if Process.alive?(worker), do: Process.exit(worker, :kill)
     end

@@ -98,8 +98,10 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       end
     end
 
-    test "bare (non-cont/halt) step results halt rather than becoming current" do
+    test "invalid step result raises ArgumentError, skips :later, and destroys the session" do
       {:ok, counter} = Agent.start_link(fn -> 0 end)
+      coordinator = Process.whereis(Coordinator)
+      observer = LifecycleObserver.open()
 
       try do
         step = fn current, event ->
@@ -112,11 +114,19 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
           end
         end
 
-        assert {:halt, :not_a_decision, [0, 1], _trace, :bad} =
-                 seq(0, [:ok, :bad, :later], step)
+        assert_raise ArgumentError, ~r/must return \{:cont, next\} or \{:halt, payload\}/, fn ->
+          seq(0, [:ok, :bad, :later], step)
+        end
 
         assert Agent.get(counter, & &1) == 2
+
+        messages = LifecycleObserver.flush(observer)
+        counts = LifecycleObserver.count_subject(messages, coordinator, self())
+        assert counts.creates == 1
+        assert counts.destroys == 1
+        assert Enum.all?(counts.workers, fn worker -> not Process.alive?(worker) end)
       after
+        LifecycleObserver.close(observer)
         Agent.stop(counter)
       end
     end
@@ -381,6 +391,33 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     end
   end
 
+  describe "Coordinator setup batching" do
+    test "trace/2 is two Coordinator.exec calls: one setup batch plus destroy" do
+      execs = count_coordinator_execs(fn -> Session.trace(fn -> 1 + 1 end, @closed) end)
+      assert execs == 2
+    end
+
+    test "one-event sequence matches trace/2 Coordinator.exec count" do
+      seq_execs =
+        count_coordinator_execs(fn ->
+          seq(0, [:e], fn current, _event -> {:cont, current + 1} end)
+        end)
+
+      trace_execs = count_coordinator_execs(fn -> Session.trace(fn -> 1 end, @closed) end)
+      assert seq_execs == 2
+      assert trace_execs == 2
+    end
+
+    test "four-event sequence is one batched setup, three later attaches, one destroy" do
+      execs =
+        count_coordinator_execs(fn ->
+          seq(0, [:a, :b, :c, :d], fn current, _event -> {:cont, current + 1} end)
+        end)
+
+      assert execs == 5
+    end
+  end
+
   describe "singleton parity" do
     test "one event matches Session.trace/2 verdicts" do
       opts = @closed
@@ -466,7 +503,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       refute function_exported?(Session, :trace_reduce, 3)
     end
 
-    test "close_current/3, spawn_step/5, with_trace_session/3, and attach_and_collect/4 exist" do
+    test "open_session/3 batches create+arm+attach; collect_attached/4 does not attach" do
       path = :code.which(Session)
 
       {:ok, {_, [{:abstract_code, {:raw_abstract_v1, forms}}]}} =
@@ -480,7 +517,10 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
               :trace_sequence,
               :trace_reduce,
               :with_trace_session,
+              :with_attached_session,
+              :open_session,
               :attach_and_collect,
+              :collect_attached,
               :run_traced,
               :step_decision
             ],
@@ -489,10 +529,13 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       assert {:close_current, 3} in funs
       assert {:spawn_step, 5} in funs
       assert {:trace_sequence, 4} in funs
-      assert {:with_trace_session, 3} in funs
+      assert {:open_session, 3} in funs
+      assert {:with_attached_session, 4} in funs
+      assert {:collect_attached, 4} in funs
       assert {:attach_and_collect, 4} in funs
-      assert {:run_traced, 6} in funs
       assert {:step_decision, 1} in funs
+      refute {:with_trace_session, 3} in funs
+      refute {:run_traced, 6} in funs
       refute {:trace_reduce, 4} in funs
     end
 
@@ -526,6 +569,39 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       {ptt, 0} = System.cmd("git", ["hash-object", "test/crank/property_test_test.exs"])
       assert String.trim(pt) == @property_test_blob
       assert String.trim(ptt) == @property_test_test_blob
+    end
+  end
+
+  defp count_coordinator_execs(fun) do
+    coordinator = Process.whereis(Coordinator)
+    collector = spawn_link(fn -> exec_collect_loop([]) end)
+    :erlang.trace(coordinator, true, [:receive, tracer: collector])
+
+    try do
+      fun.()
+    after
+      :erlang.trace(coordinator, false, [:receive])
+    end
+
+    send(collector, {:done, self()})
+
+    receive do
+      {:execs, n} -> n
+    after
+      1_000 -> flunk("Coordinator.exec tracer did not reply")
+    end
+  end
+
+  defp exec_collect_loop(acc) do
+    receive do
+      {:trace, _pid, :receive, {:"$gen_call", _from, {:exec, _fun}}} ->
+        exec_collect_loop([:exec | acc])
+
+      {:trace, _pid, :receive, _other} ->
+        exec_collect_loop(acc)
+
+      {:done, from} ->
+        send(from, {:execs, length(acc)})
     end
   end
 
