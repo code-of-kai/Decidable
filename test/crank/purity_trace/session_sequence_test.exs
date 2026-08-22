@@ -421,6 +421,33 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
         Session.trace(fn -> 1 end, forbidden_modules: @arm_failure_forbidden)
       end)
     end
+
+    test "invalid timeout: FunctionClauseError, worker dead, no leftover DOWN, session destroyed" do
+      {raised, spawned, counts} =
+        invoke_with_lifecycle(fn ->
+          Session.trace(
+            fn ->
+              Process.sleep(100)
+              :ok
+            end,
+            forbidden_modules: [:rand],
+            timeout: :invalid
+          )
+        end)
+
+      assert_original_function_clause(raised)
+      assert counts.creates == 1
+      assert counts.destroys == 1
+      [worker] = spawned
+      assert Process.alive?(worker) == false
+
+      receive do
+        {:DOWN, _ref, :process, ^worker, _reason} ->
+          flunk("stale worker DOWN remained in caller mailbox")
+      after
+        0 -> :ok
+      end
+    end
   end
 
   describe "Coordinator setup batching" do
