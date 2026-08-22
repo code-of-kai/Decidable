@@ -1,156 +1,68 @@
 defmodule Crank.PurityTrace.Session do
   @moduledoc false
 
-  # Private trace engine. One OTP :trace session per nonempty sequence,
-  # fresh paused worker per event. Public PurityTrace delegates here.
+  # Private extract of the PurityTrace engine. Public facade delegates
+  # `trace_pure/2` here. One session per `trace/2` call.
 
-  alias Crank.Check.Blacklist
   alias Crank.Errors
+  alias Crank.PurityTrace
   alias Crank.PurityTrace.Coordinator
 
   @default_timeout 1_000
   @default_max_heap_size_bytes 10_000_000
   @flush_timeout_ms 5_000
-  @cache_key {__MODULE__, :expanded_prefix_targets}
 
-  @type acc_list :: [term()]
-  @type event :: term()
-  @type trace_event :: {:call, {module(), atom(), arity()}}
-
-  @type reduce_result ::
-          {:ok, acc_list(), [trace_event()]}
-          | {:impurity, [Crank.Errors.Violation.t()], acc_list(), [trace_event()], event()}
-          | {:resource_exhausted, :heap | :timeout | :trace_sync_timeout, acc_list(),
-             [trace_event()], event()}
-
-  @spec trace_one((-> term()), keyword()) :: Crank.PurityTrace.result()
-  def trace_one(fun, opts) when is_function(fun, 0) do
-    case trace_reduce(:__trace_one__, [:__run__], fn _, :__run__ -> fun.() end, opts) do
-      {:ok, [:__trace_one__, result], trace} ->
-        {:ok, result, trace}
-
-      {:impurity, violations, _accs, trace, _} ->
-        {:impurity, violations, trace}
-
-      {:resource_exhausted, kind, _accs, trace, _} ->
-        {:resource_exhausted, kind, trace}
-    end
-  end
-
-  @spec trace_reduce(term(), [event()], (term(), event() -> term()), keyword()) ::
-          reduce_result()
-  def trace_reduce(initial, events, step, opts)
-      when is_list(events) and is_function(step, 2) do
-    allow = Keyword.get(opts, :allow, [])
-    validate_allow!(allow)
-
-    case events do
-      [] ->
-        {:ok, [initial], []}
-
-      _ ->
-        run_sequence(initial, events, step, opts, allow)
-    end
-  end
-
-  @spec static_targets() :: [Crank.PurityTrace.forbidden_target()]
-  def static_targets do
-    [
-      {DateTime, :utc_now, :_},
-      {Date, :utc_today, :_},
-      {Time, :utc_now, :_},
-      {NaiveDateTime, :utc_now, :_},
-      :rand,
-      :random,
-      {System, :os_time, :_},
-      {System, :system_time, :_},
-      {System, :monotonic_time, :_},
-      {:erlang, :system_time, :_},
-      {:erlang, :monotonic_time, :_},
-      {:erlang, :unique_integer, :_},
-      {Process, :put, :_},
-      {Process, :get, :_},
-      {Process, :delete, :_},
-      :ets,
-      :persistent_term,
-      :atomics,
-      :counters,
-      {Application, :get_env, :_},
-      {Application, :fetch_env, :_},
-      {Application, :fetch_env!, :_},
-      :os,
-      File,
-      :file,
-      {Code, :eval_string, :_},
-      {Code, :eval_quoted, :_},
-      {Code, :compile_string, :_},
-      {String, :to_atom, :_},
-      {:erlang, :list_to_atom, :_},
-      {:erlang, :binary_to_atom, :_},
-      {Kernel, :make_ref, 0},
-      {:erlang, :make_ref, 0}
-    ] ++ Blacklist.runtime_module_targets()
-  end
-
-  @spec prefix_targets() :: [module()]
-  def prefix_targets do
-    loaded = :code.all_loaded()
-    count = length(loaded)
-
-    case :persistent_term.get(@cache_key, :miss) do
-      {^count, cached} ->
-        cached
-
-      _ ->
-        targets = compute_prefix_targets(loaded)
-        :persistent_term.put(@cache_key, {count, targets})
-        targets
-    end
-  end
-
-  defp run_sequence(initial, events, step, opts, allow) do
+  @spec trace((-> term()), keyword()) :: Crank.PurityTrace.result()
+  def trace(fun, opts \\ []) when is_function(fun, 0) do
     timeout = Keyword.get(opts, :timeout, @default_timeout)
     max_heap_bytes = Keyword.get(opts, :max_heap_size, @default_max_heap_size_bytes)
+    forbidden = Keyword.get(opts, :forbidden_modules, PurityTrace.default_forbidden_targets())
+    allow = Keyword.get(opts, :allow, [])
     check_atom_table = Keyword.get(opts, :atom_table_check, false)
+
+    validate_allow!(allow)
+    emit_allow_telemetry(allow)
+
+    parent = self()
     heap_words = div(max_heap_bytes, :erlang.system_info(:wordsize))
 
-    {fixed, refresh_prefixes?} =
-      case Keyword.fetch(opts, :forbidden_modules) do
-        {:ok, list} -> {list, false}
-        :error -> {static_targets(), true}
-      end
+    # Step 1 — Spawn paused worker. The worker is unlinked from the caller
+    # so user-fun crashes don't propagate; a monitor is set up below.
+    worker = spawn_paused_worker(fun, heap_words, check_atom_table)
 
-    Enum.each(fixed, &preload_target/1)
-    prefixes0 = if refresh_prefixes?, do: prefix_targets(), else: []
-    Enum.each(prefixes0, &preload_target/1)
+    # Step 2 — Pre-load forbidden targets in the caller's process so
+    # `:trace.function/4` arms (it returns 0 silently for unloaded
+    # modules). Done outside the Coordinator to avoid blocking it on
+    # `:code_server.call/1`.
+    Enum.each(forbidden, &preload_target/1)
 
-    tracer = self()
-
+    # Step 3 — Set up the entire trace session in ONE Coordinator
+    # round-trip: create session, arm every forbidden pattern, attach
+    # to the worker. The Coordinator funnels every `:trace.*` call
+    # because the underlying BEAM API is not thread-safe across
+    # concurrent callers — empirically, ~30% of trace events are
+    # dropped without serialisation. Doing setup as one call
+    # (instead of 3) keeps the Coordinator's mailbox bounded under
+    # parallel property tests; per-call round-trips saturated it
+    # and triggered ExUnit's 60s property timeout (CI run 25586902676).
     session =
       Coordinator.exec(fn ->
-        s = :trace.session_create(:crank_purity_trace, tracer, [])
-        Enum.each(fixed, &arm_pattern(s, &1))
-
-        if refresh_prefixes? do
-          Enum.each(prefixes0, &arm_pattern(s, &1))
-        end
-
+        s = :trace.session_create(:crank_purity_trace, parent, [])
+        Enum.each(forbidden, &arm_pattern(s, &1))
+        :trace.process(s, worker, true, [:call, :arity])
         s
       end)
 
     try do
-      reduce_events(
-        events,
-        [initial],
-        step,
-        session,
-        timeout,
-        heap_words,
-        check_atom_table,
-        allow,
-        refresh_prefixes?
-      )
+      monitor_ref = Process.monitor(worker)
+
+      # Step 4 — Release the worker. Trace is fully armed.
+      send(worker, :start)
+
+      # Step 5 — Collect trace events until the worker exits or times out.
+      collect_loop(worker, monitor_ref, timeout, [], allow, session)
     after
+      # Step 6 — Cleanup is unconditional. session_destroy is idempotent.
       _ =
         Coordinator.exec(fn ->
           :trace.session_destroy(session)
@@ -158,92 +70,23 @@ defmodule Crank.PurityTrace.Session do
     end
   end
 
-  defp reduce_events([], accs, _step, _session, _timeout, _heap, _atom, _allow, _refresh) do
-    {:ok, Enum.reverse(accs), []}
-  end
-
-  defp reduce_events(
-         [event | rest],
-         [last | _] = accs,
-         step,
-         session,
-         timeout,
-         heap_words,
-         check_atom_table,
-         allow,
-         refresh_prefixes?
-       ) do
-    emit_allow_telemetry(allow)
-
-    prefixes =
-      if refresh_prefixes? do
-        ts = prefix_targets()
-        Enum.each(ts, &preload_target/1)
-        ts
-      else
-        []
-      end
-
-    fun = fn -> step.(last, event) end
-    worker = spawn_paused_worker(fun, heap_words, check_atom_table)
-
-    Coordinator.exec(fn ->
-      if refresh_prefixes? do
-        Enum.each(prefixes, &arm_pattern(session, &1))
-      end
-
-      :trace.process(session, worker, true, [:call, :arity])
-    end)
-
-    monitor_ref = Process.monitor(worker)
-    send(worker, :start)
-
-    case collect_loop(worker, monitor_ref, timeout, [], allow, session) do
-      {:ok, next, trace} ->
-        if rest == [] do
-          {:ok, Enum.reverse([next | accs]), trace}
-        else
-          reduce_events(
-            rest,
-            [next | accs],
-            step,
-            session,
-            timeout,
-            heap_words,
-            check_atom_table,
-            allow,
-            refresh_prefixes?
-          )
-        end
-
-      {:impurity, violations, trace} ->
-        {:impurity, violations, Enum.reverse(accs), trace, event}
-
-      {:resource_exhausted, kind, trace} ->
-        {:resource_exhausted, kind, Enum.reverse(accs), trace, event}
-    end
-  end
-
-  defp compute_prefix_targets(loaded) do
-    elixir_prefixes = Enum.map(Blacklist.runtime_prefix_targets(), &"Elixir.#{&1}")
-
-    for {mod, _} <- loaded,
-        mod_str = Atom.to_string(mod),
-        Enum.any?(elixir_prefixes, fn p ->
-          mod_str == p or String.starts_with?(mod_str, "#{p}.")
-        end),
-        uniq: true,
-        do: mod
-  end
+  # ── Worker process ────────────────────────────────────────────────────────
 
   defp spawn_paused_worker(fun, heap_words, check_atom_table) do
     spawn(fn ->
+      # Set heap cap BEFORE the receive so it is in effect for fun.()
+      # and so the call is not visible to the trace (trace attaches later).
       Process.flag(:max_heap_size, %{size: heap_words, kill: true})
 
       receive do
         :start -> :ok
       end
 
+      # Yield to the BEAM scheduler so any pending trace-pattern updates
+      # propagate before we run user code. Empirically necessary on OTP
+      # 26-28 to drive the residual trace-loss rate from ~1% down to 0%
+      # under high concurrency: `:trace.process/4` returns synchronously
+      # but the per-scheduler trace state can lag by a few reductions.
       :erlang.yield()
 
       dict_before = MapSet.new(Process.get_keys())
@@ -251,6 +94,10 @@ defmodule Crank.PurityTrace.Session do
       atom_before =
         if check_atom_table, do: :erlang.system_info(:atom_count), else: 0
 
+      # Capture the user code's outcome so the caller can re-raise with
+      # the original kind/reason/stacktrace. Without this, exceptions
+      # surface as a bare `:killed` or unknown exit reason and get
+      # misreported as heap exhaustion.
       captured =
         try do
           {:ok, fun.()}
@@ -266,10 +113,21 @@ defmodule Crank.PurityTrace.Session do
       atom_after =
         if check_atom_table, do: :erlang.system_info(:atom_count), else: 0
 
+      # Convey result + diagnostics through the exit reason. This avoids
+      # using `send/2`, which would require :erlang.send tracing rules.
       exit({:crank_trace_result, captured, dict_before, dict_after, atom_before, atom_after})
     end)
   end
 
+  # ── Pattern setup ─────────────────────────────────────────────────────────
+
+  # Split into (a) `preload_target` — runs in the caller's process,
+  # uses `:erlang.module_loaded/1` (BIF, no roundtrip) before falling
+  # back to `Code.ensure_loaded/1`; and (b) `arm_pattern` — runs inside
+  # a single batched Coordinator call, just the cheap `:trace.function/4`
+  # invocation. `:trace.function/4` returns 0 silently if the module
+  # isn't loaded yet, so preloading is required to actually arm the
+  # pattern.
   defp preload_target(mod) when is_atom(mod), do: ensure_loaded_fast(mod)
   defp preload_target({m, _, _}) when is_atom(m), do: ensure_loaded_fast(m)
 
@@ -290,16 +148,27 @@ defmodule Crank.PurityTrace.Session do
     :trace.function(session, {m, f, a}, true, [])
   end
 
+  # ── Collection loop ───────────────────────────────────────────────────────
+
   defp collect_loop(worker, monitor_ref, timeout, trace_acc, allow, session) do
     deadline = compute_deadline(timeout)
     do_collect(worker, monitor_ref, deadline, trace_acc, allow, session)
   end
 
+  # `:infinity` is a valid Erlang timeout shape and was previously
+  # accepted by the `receive ... after timeout` form. Preserve that
+  # contract: when no deadline is configured, we still iterate but
+  # the after-clause uses `:infinity` directly.
   defp compute_deadline(:infinity), do: :infinity
 
   defp compute_deadline(timeout) when is_integer(timeout) and timeout >= 0,
     do: monotonic_ms() + timeout
 
+  # Each iteration computes the *remaining* time until the absolute
+  # deadline rather than using the original timeout. Without this, a
+  # user fun that emits traced calls forever resets the after-clock on
+  # every message and the timeout path is unreachable. With absolute
+  # deadlines, the timeout fires regardless of trace volume.
   defp do_collect(worker, monitor_ref, deadline, trace_acc, allow, session) do
     remaining = remaining_ms(deadline)
 
@@ -311,12 +180,24 @@ defmodule Crank.PurityTrace.Session do
         do_collect(worker, monitor_ref, deadline, trace_acc, allow, session)
 
       {:DOWN, ^monitor_ref, :process, ^worker, reason} ->
+        # Flush in-flight trace messages from the BEAM's per-session buffer
+        # before reading our mailbox. Trace messages and the :DOWN signal
+        # travel through different paths; without a flush, late traces are
+        # lost. The coordinator owns the API call; the wait happens here
+        # in the caller's mailbox.
         case flush_trace(session, worker) do
           :ok ->
             final_trace = drain_trace(worker, trace_acc)
             finalize_down(reason, Enum.reverse(final_trace), allow)
 
           :timeout ->
+            # Codex review #22 (2026-05-08): flush sync didn't
+            # confirm. The trace we have is partial — we don't
+            # know which messages haven't been delivered. Return
+            # an explicit indeterminate verdict rather than
+            # masquerading the partial trace as a clean `{:ok, _}`
+            # or as an impurity verdict. Callers (`assert_pure_turn`)
+            # treat this as a failure.
             final_trace = drain_trace(worker, trace_acc)
             {:resource_exhausted, :trace_sync_timeout, Enum.reverse(final_trace)}
         end
@@ -341,7 +222,23 @@ defmodule Crank.PurityTrace.Session do
 
   defp monotonic_ms, do: :erlang.monotonic_time(:millisecond)
 
+  # Flush is the synchronisation barrier between the BEAM's per-session
+  # trace buffer and our mailbox. Under normal conditions it completes
+  # in microseconds. The 5-second cap is generous to absorb legitimate
+  # scheduler pressure (CI under high concurrency); a timeout here
+  # almost always indicates a genuinely overloaded VM, not a happy
+  # path.
+  #
+  # Returns `:ok` on confirmation, `:timeout` if the deadline was
+  # reached without confirmation. Callers must NOT finalize a normal
+  # verdict on `:timeout` — the trace is partial and the verdict
+  # would be unreliable. `[:crank, :purity_trace, :flush_timeout]`
+  # telemetry still fires for monitoring/debugging.
+  @flush_timeout_ms 5_000
   defp flush_trace(session, worker) do
+    # `:trace.delivered/2` posts the reply `{:trace_delivered, worker, ref}`
+    # to the caller's mailbox. Call it directly from this process (not
+    # through the coordinator), or the reply ends up in the wrong inbox.
     flush_ref = :trace.delivered(session, worker)
     started_at = monotonic_ms()
 
@@ -371,6 +268,8 @@ defmodule Crank.PurityTrace.Session do
     end
   end
 
+  # ── Verdict construction ──────────────────────────────────────────────────
+
   defp finalize_down(
          {:crank_trace_result, captured, dict_before, dict_after, atom_before, atom_after},
          trace,
@@ -381,13 +280,23 @@ defmodule Crank.PurityTrace.Session do
         finalize_ok(result, trace, allow, dict_before, dict_after, atom_before, atom_after)
 
       {:raised, kind, reason, stacktrace} ->
+        # Re-raise inside the caller so the user sees their original
+        # exception with its stacktrace, not a fabricated "heap exhausted"
+        # verdict. Trace events captured before the raise are discarded
+        # — they belong to a function call that did not complete.
         :erlang.raise(kind, reason, stacktrace)
     end
   end
 
+  # The BEAM kills the worker with reason `:killed` when the
+  # `Process.flag(:max_heap_size, %{kill: true})` cap is hit.
   defp finalize_down(:killed, trace, _allow),
     do: {:resource_exhausted, :heap, trace}
 
+  # Shouldn't happen on supported releases — kept as a safety net for
+  # any historical OTP that produced this shape. If we get here on a
+  # current release, the worker died for a reason we did not expect;
+  # propagate it so the failure is visible rather than masked.
   defp finalize_down(reason, _trace, _allow), do: exit(reason)
 
   defp finalize_ok(result, trace, allow, dict_before, dict_after, atom_before, atom_after) do
@@ -418,6 +327,10 @@ defmodule Crank.PurityTrace.Session do
   defp normalize_arity(args) when is_list(args), do: length(args)
   defp normalize_arity(arity) when is_integer(arity), do: arity
 
+  # The worker takes process-dict and atom-count snapshots after fun.() to
+  # produce the trace_001 / trace_002 diff signals. Those bookkeeping calls
+  # are themselves visible to the trace if a user-supplied forbidden list
+  # includes Process or :erlang. They are not violations of the user's code.
   defp bookkeeping?({Process, :get_keys, _}), do: true
   defp bookkeeping?({:erlang, :system_info, _}), do: true
   defp bookkeeping?(_), do: false
@@ -455,6 +368,13 @@ defmodule Crank.PurityTrace.Session do
     if MapSet.equal?(before_set, after_set) do
       []
     else
+      # Codex review #26 (2026-05-08): the set differences were
+      # inverted — `added` was computed as `before \ after` (which
+      # is what was REMOVED) and vice versa. Detection still
+      # fired but the violation context/metadata sent responders
+      # toward the wrong cleanup. Correct semantics:
+      # `added` = keys present after but not before;
+      # `removed` = keys present before but not after.
       added = after_set |> MapSet.difference(before_set) |> MapSet.to_list()
       removed = before_set |> MapSet.difference(after_set) |> MapSet.to_list()
 
@@ -479,6 +399,8 @@ defmodule Crank.PurityTrace.Session do
   end
 
   defp maybe_atom_violation(_, _), do: []
+
+  # ── Allow-list validation + telemetry ─────────────────────────────────────
 
   defp validate_allow!(allow) do
     Enum.each(allow, fn

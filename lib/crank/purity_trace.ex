@@ -126,6 +126,7 @@ defmodule Crank.PurityTrace do
   `CRANK_SETUP_002`.
   """
 
+  alias Crank.Check.Blacklist
   alias Crank.PurityTrace.Session
 
   @typedoc "A trace target: a whole module, or an MFA (arity may be `:_`)."
@@ -154,7 +155,7 @@ defmodule Crank.PurityTrace do
   """
   @spec trace_pure((-> term()), keyword()) :: result()
   def trace_pure(fun, opts \\ []) when is_function(fun, 0) do
-    Session.trace_one(fun, opts)
+    Session.trace(fun, opts)
   end
 
   # ── Default forbidden list (runtime tracing scope) ─────────────────────────
@@ -184,6 +185,114 @@ defmodule Crank.PurityTrace do
   """
   @spec default_forbidden_targets() :: [forbidden_target()]
   def default_forbidden_targets do
-    Session.static_targets() ++ Session.prefix_targets()
+    [
+      # Time / date (CRANK_PURITY_004)
+      {DateTime, :utc_now, :_},
+      {Date, :utc_today, :_},
+      {Time, :utc_now, :_},
+      {NaiveDateTime, :utc_now, :_},
+
+      # Randomness (CRANK_PURITY_004)
+      :rand,
+      :random,
+
+      # System time / unique integers (CRANK_PURITY_004)
+      {System, :os_time, :_},
+      {System, :system_time, :_},
+      {System, :monotonic_time, :_},
+      {:erlang, :system_time, :_},
+      {:erlang, :monotonic_time, :_},
+      {:erlang, :unique_integer, :_},
+
+      # Process / ambient state (CRANK_PURITY_006)
+      {Process, :put, :_},
+      {Process, :get, :_},
+      {Process, :delete, :_},
+      :ets,
+      :persistent_term,
+      :atomics,
+      :counters,
+
+      # Configuration (CRANK_PURITY_006)
+      {Application, :get_env, :_},
+      {Application, :fetch_env, :_},
+      {Application, :fetch_env!, :_},
+
+      # Filesystem / OS (CRANK_PURITY_006)
+      :os,
+      File,
+      :file,
+
+      # Code evaluation (CRANK_PURITY_006)
+      {Code, :eval_string, :_},
+      {Code, :eval_quoted, :_},
+      {Code, :compile_string, :_},
+
+      # Atom-table mutation (CRANK_PURITY_006)
+      {String, :to_atom, :_},
+      {:erlang, :list_to_atom, :_},
+      {:erlang, :binary_to_atom, :_}
+    ] ++
+      [
+        # Identity reads (CRANK_PURITY_004) — make_ref only; self/0 and node/0
+        # are routinely called by infrastructure so live in the static list only.
+        {Kernel, :make_ref, 0},
+        {:erlang, :make_ref, 0}
+      ] ++
+      Blacklist.runtime_module_targets() ++
+      expand_prefix_targets()
+  end
+
+  # Expand prefix matchers (e.g. `{:prefix, "Ecto"}` from the static
+  # blacklist) into the set of currently-loaded submodules. The static
+  # layer covers `Ecto.Query.from/2` via prefix string-match on AST
+  # nodes; the runtime layer needs each loaded submodule registered as
+  # its own trace target because `:trace.function/4` matches by
+  # concrete module atom.
+  #
+  # We walk `:code.all_loaded/0` rather than scanning the file system
+  # or auto-loading modules — the latter would violate the v1 design
+  # principle of "no surprises at runtime". Modules not yet loaded
+  # cannot be called, so the gap is empty in practice.
+  #
+  # Cached via `:persistent_term`, keyed by the count of currently-
+  # loaded modules. The walk + filter is otherwise re-run on every
+  # `trace_pure/2` call, which under parallel property tests on slow
+  # CI runners (and combined with the Coordinator GenServer) was the
+  # dominant cost driving ExUnit's 60s property-test timeout.
+  # Invalidation: the loaded-module count changes when new modules
+  # come into the BEAM. The key compares cheaply; recompute only on
+  # mismatch. Not perfectly fingerprinted (two equally-large but
+  # different sets compare equal), but `:code.all_loaded/0` only
+  # grows during normal test runs — modules don't unload — so an
+  # equal-count match means equal sets in practice.
+  @cache_key {__MODULE__, :expanded_prefix_targets}
+
+  @spec expand_prefix_targets() :: [module()]
+  defp expand_prefix_targets do
+    loaded = :code.all_loaded()
+    count = length(loaded)
+
+    case :persistent_term.get(@cache_key, :miss) do
+      {^count, cached} ->
+        cached
+
+      _ ->
+        targets = compute_prefix_targets(loaded)
+        :persistent_term.put(@cache_key, {count, targets})
+        targets
+    end
+  end
+
+  defp compute_prefix_targets(loaded) do
+    elixir_prefixes = Enum.map(Blacklist.runtime_prefix_targets(), &"Elixir.#{&1}")
+
+    for {mod, _} <- loaded,
+        mod_str = Atom.to_string(mod),
+        Enum.any?(elixir_prefixes, fn p ->
+          mod_str == p or String.starts_with?(mod_str, "#{p}.")
+        end),
+        uniq: true,
+        do: mod
   end
 end
