@@ -94,18 +94,21 @@ defmodule Crank.Domain.PureTest do
     test "sets the @__crank_domain_pure__ marker attribute" do
       probe = Crank.Domain.PureTest.MarkerProbe
 
-      Code.eval_string("""
-      defmodule #{inspect(probe)} do
-        use Crank.Domain.Pure
+      {result, _} =
+        Code.eval_string("""
+        defmodule #{inspect(probe)} do
+          use Crank.Domain.Pure
 
-        def add(a, b), do: a + b
+          def add(a, b), do: a + b
 
-        @marker_probe Module.get_attribute(__MODULE__, :__crank_domain_pure__)
-        def marker, do: @marker_probe
-      end
-      """)
+          @marker_probe Module.get_attribute(__MODULE__, :__crank_domain_pure__)
+          def marker, do: @marker_probe
+        end
 
-      assert apply(probe, :marker, []) == true
+        #{inspect(probe)}.marker()
+        """)
+
+      assert result == true
     after
       :code.purge(Crank.Domain.PureTest.MarkerProbe)
       :code.delete(Crank.Domain.PureTest.MarkerProbe)
