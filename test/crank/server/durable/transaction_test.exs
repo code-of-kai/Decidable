@@ -224,4 +224,49 @@ defmodule Crank.Server.Durable.TransactionTest do
     assert {:error, {:crank_store_error, :door, {:unexpected_result, :bogus}}} =
              Transaction.load_entry(fake(:bogus), :door)
   end
+
+  test "ALO dispatch raise/throw/exit leaves the pre-dispatch version with the live intent" do
+    Enum.each(
+      [
+        fn -> raise "alo boom" end,
+        fn -> throw(:alo_nope) end,
+        fn -> exit(:alo_nope) end
+      ],
+      fn boom ->
+        first = alo(0, {:send, :mailbox, :a})
+        {store, base} = persist([first])
+
+        catch_crash(fn -> Transaction.drain_immediate(store, base, fn _ -> boom.() end) end)
+
+        assert {:ok, 1, _snap, [^first]} = Store.load(store, :door)
+      end
+    )
+  end
+
+  test "AMO dispatch raise/throw/exit keeps the claim committed and the intent absent" do
+    Enum.each(
+      [
+        fn -> raise "amo boom" end,
+        fn -> throw(:amo_nope) end,
+        fn -> exit(:amo_nope) end
+      ],
+      fn boom ->
+        first = amo(0, {:send, :mailbox, :a})
+        {store, base} = persist([first])
+
+        catch_crash(fn -> Transaction.drain_immediate(store, base, fn _ -> boom.() end) end)
+
+        assert {:ok, 2, _snap, []} = Store.load(store, :door)
+      end
+    )
+  end
+
+  defp catch_crash(fun) do
+    fun.()
+  rescue
+    _ -> :ok
+  catch
+    :throw, _ -> :ok
+    :exit, _ -> :ok
+  end
 end

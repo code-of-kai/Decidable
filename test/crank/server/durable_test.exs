@@ -2,10 +2,12 @@ defmodule Crank.Server.DurableTest do
   use ExUnit.Case, async: true
 
   alias Crank.Clock.Manual
+  alias Crank.Clock.Native
   alias Crank.Journal
   alias Crank.Recovery.Store
   alias Crank.Recovery.Store.ETS
   alias Crank.Server.Durable
+  alias Crank.Server.Durable.Adapter
   alias Crank.Server.Durable.Child
 
   defmodule Door do
@@ -70,6 +72,22 @@ defmodule Crank.Server.DurableTest do
 
     @impl true
     def turn(_event, _state, memory), do: {:stay, memory}
+  end
+
+  defmodule NativeFire do
+    use Crank
+
+    @impl true
+    def start(_), do: {:ok, :idle, %{}}
+
+    @impl true
+    def turn(:tick, :idle, memory), do: {:next, :done, memory}
+
+    @impl true
+    def wants(_, _), do: []
+
+    @impl true
+    def reading(state, _), do: state
   end
 
   defmodule Ticker do
@@ -905,16 +923,19 @@ defmodule Crank.Server.DurableTest do
     child_id = spec.id
     {:ok, pid} = Supervisor.start_child(sup, spec)
     ref = Process.monitor(pid)
+    handler = attach_filtered([:crank, :transition], Door, :trans_tel)
 
     catch_exit do
       Crank.Server.turn(pid, :unlock)
     end
 
     assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, {:crank_store_conflict, ^id, 1}}}
+    refute_received {:trans_tel, _}
 
     assert [{^child_id, :undefined, :worker, _}] = Supervisor.which_children(sup)
     assert is_nil(Process.whereis(name))
     assert {:ok, 1, %{state: :locked, engine: :running, visit_seq: 0}, []} = Store.load(inner, id)
+    :telemetry.detach(handler)
     Supervisor.stop(sup)
   end
 
@@ -1012,6 +1033,76 @@ defmodule Crank.Server.DurableTest do
           nil
       end
     end) || flunk("child #{inspect(child_id)} did not restart")
+  end
+
+  test "absent timer id on live Adapter data is keep_state_and_data", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    pid = start!(store, id, Door, [], name)
+    {state, data} = :sys.get_state(pid)
+    missing = {id, :absent, :timer}
+
+    assert :keep_state_and_data =
+             Adapter.handle_event(
+               :state_timeout,
+               {:crank_effect, missing, :unlock},
+               state,
+               data
+             )
+
+    assert Process.alive?(pid)
+    assert {:ok, 1, %{state: :locked, engine: :running}, []} = Store.load(store, id)
+    :ok = Crank.Server.stop(pid)
+  end
+
+  test "hydrate of a future Native timer re-arms and fires without sync_clock", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    snap = %{
+      module: NativeFire,
+      state: :idle,
+      memory: %{},
+      visit_seq: 0,
+      engine: :running
+    }
+
+    want = {:after, 30, :tick}
+    now = Crank.Clock.unix_ms({Native, nil})
+
+    intent = %{
+      id: Journal.effect_id(id, 0, want),
+      want: want,
+      due_at: now + 40,
+      delivery: :on_transition
+    }
+
+    assert {:ok, 1} = Store.commit(store, id, 0, Store.snapshot!(snap), [intent])
+    pid = start!(store, id, NativeFire, [], name)
+    assert eventually(fn -> Crank.Server.reading(pid) == :done end, 1_000)
+    assert {:ok, _v, %{state: :done}, []} = Store.load(store, id)
+    :ok = Crank.Server.stop(pid)
+  end
+
+  defp eventually(fun, timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    do_eventually(fun, deadline)
+  end
+
+  defp do_eventually(fun, deadline) do
+    if fun.() do
+      true
+    else
+      if System.monotonic_time(:millisecond) < deadline do
+        Process.sleep(5)
+        do_eventually(fun, deadline)
+      else
+        false
+      end
+    end
   end
 
   defp attach_start(module), do: attach_filtered([:crank, :start], module, :start_tel)
