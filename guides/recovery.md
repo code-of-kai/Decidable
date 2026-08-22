@@ -42,8 +42,8 @@ plus the complete ordered live pending list. Codec version on
 gate Store and Plain share: atom module, no `wants/2`, no runtime handles
 in the snapshot or in persisted want payloads. `Store.ETS` creates with `:ets.insert_new/2` and updates
 with `:ets.select_replace/2`; lookup-then-insert is not CAS. A `nil` store
-is `{:error, :no_store}`, not `:not_found`. The Server is not wired to it
-yet.
+is `{:error, :no_store}`, not `:not_found`. `Crank.Server.Durable` is the
+process that compare-and-sets this Store.
 
 `Crank.Journal.ETS` is the in-memory reference implementation. The table is
 owned by whoever called `new/1`, so it survives a Server crash inside one

@@ -224,6 +224,34 @@ defmodule Crank.Server.DurableTest do
     def monotonic(_), do: :not_integer
   end
 
+  defmodule FailAfterCreate do
+    defstruct [:inner]
+
+    def load(%{inner: inner}, id), do: Store.ETS.load(inner, id)
+
+    def commit(%{inner: inner}, id, 0, snapshot, pending) do
+      Store.ETS.commit(inner, id, 0, snapshot, pending)
+    end
+
+    def commit(_store, _id, _expected, _snapshot, _pending), do: {:error, :disk}
+  end
+
+  defmodule ConflictAfter do
+    defstruct [:inner, :min_expected]
+
+    def load(%{inner: inner}, id), do: Store.ETS.load(inner, id)
+
+    def commit(%{inner: inner, min_expected: min}, id, expected, snapshot, pending)
+        when is_integer(min) and expected >= min do
+      _ = {id, snapshot, pending}
+      {:error, :conflict}
+    end
+
+    def commit(%{inner: inner}, id, expected, snapshot, pending) do
+      Store.ETS.commit(inner, id, expected, snapshot, pending)
+    end
+  end
+
   defmodule OrderStore do
     defstruct [:inner, :parent]
 
@@ -793,6 +821,112 @@ defmodule Crank.Server.DurableTest do
       assert [{^child_id, :undefined, :worker, _}] = Supervisor.which_children(sup)
       Supervisor.stop(sup)
     end)
+  end
+
+  test "supervised turn failure restarts, reacquires name, row unchanged", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
+    spec = Durable.child_spec({store, id, BoomTurn, [], [name: name]})
+    child_id = spec.id
+    {:ok, pid} = Supervisor.start_child(sup, spec)
+    assert {:ok, 1, %{state: :idle, engine: :running}, []} = Store.load(store, id)
+    ref = Process.monitor(pid)
+
+    catch_exit do
+      Crank.Server.turn(pid, :boom)
+    end
+
+    assert_receive {:DOWN, ^ref, :process, ^pid,
+                    {:crank_durable_callback_failure, ^id, :turn, :error, %RuntimeError{}}}
+
+    new_pid = await_child(sup, child_id, pid)
+    assert Process.whereis(name) == new_pid
+    assert {:ok, 1, %{state: :idle, engine: :running}, []} = Store.load(store, id)
+    Supervisor.stop(sup)
+  end
+
+  test "supervised generic store error on turn restarts with row unchanged", %{
+    id: id,
+    name: name
+  } do
+    inner = ETS.new()
+    store = %FailAfterCreate{inner: inner}
+    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
+    spec = Durable.child_spec({store, id, Door, [], [name: name]})
+    child_id = spec.id
+    {:ok, pid} = Supervisor.start_child(sup, spec)
+    assert {:ok, 1, %{state: :locked, engine: :running}, []} = Store.load(inner, id)
+    ref = Process.monitor(pid)
+
+    catch_exit do
+      Crank.Server.turn(pid, :unlock)
+    end
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, {:crank_store_error, ^id, :disk}}
+    new_pid = await_child(sup, child_id, pid)
+    assert Process.whereis(name) == new_pid
+    assert {:ok, 1, %{state: :locked, engine: :running, visit_seq: 0}, []} = Store.load(inner, id)
+    Supervisor.stop(sup)
+  end
+
+  test "runtime CAS conflict does not restart; child is :undefined", %{id: id, name: name} do
+    inner = ETS.new()
+    store = %ConflictAfter{inner: inner, min_expected: 1}
+    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
+    spec = Durable.child_spec({store, id, Door, [], [name: name]})
+    child_id = spec.id
+    {:ok, pid} = Supervisor.start_child(sup, spec)
+    ref = Process.monitor(pid)
+
+    catch_exit do
+      Crank.Server.turn(pid, :unlock)
+    end
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, {:crank_store_conflict, ^id, 1}}}
+
+    assert [{^child_id, :undefined, :worker, _}] = Supervisor.which_children(sup)
+    assert is_nil(Process.whereis(name))
+    assert {:ok, 1, %{state: :locked, engine: :running, visit_seq: 0}, []} = Store.load(inner, id)
+    Supervisor.stop(sup)
+  end
+
+  test "initial off child_spec is ignored: {:ok, :undefined} and name free", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    snap = %{
+      module: OffProbe,
+      state: :idle,
+      memory: %{},
+      visit_seq: 0,
+      engine: {:off, :done}
+    }
+
+    assert {:ok, 1} = Store.commit(store, id, 0, Store.snapshot!(snap), [])
+    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
+    spec = Durable.child_spec({store, id, OffProbe, self(), [name: name]})
+    child_id = spec.id
+    assert {:ok, :undefined} = Supervisor.start_child(sup, spec)
+    assert [{^child_id, :undefined, :worker, _}] = Supervisor.which_children(sup)
+    assert is_nil(Process.whereis(name))
+    Supervisor.stop(sup)
+  end
+
+  defp await_child(sup, child_id, old_pid) do
+    Enum.find_value(1..50, fn _ ->
+      case List.keyfind(Supervisor.which_children(sup), child_id, 0) do
+        {^child_id, pid, :worker, _} when is_pid(pid) and pid != old_pid ->
+          pid
+
+        _other ->
+          Process.sleep(10)
+          nil
+      end
+    end) || flunk("child #{inspect(child_id)} did not restart")
   end
 
   defp attach_start(module), do: attach_filtered([:crank, :start], module, :start_tel)
