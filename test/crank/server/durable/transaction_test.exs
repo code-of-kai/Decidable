@@ -13,13 +13,16 @@ defmodule Crank.Server.Durable.TransactionTest do
 
     def commit(%{from: from, reply: reply}, _id, _expected, _snapshot, _pending) do
       send(from, :backend_commit)
-      reply
+      invoke(reply)
     end
 
-    def load(%{from: from}, _id) do
+    def load(%{from: from, reply: reply}, _id) do
       send(from, :backend_load)
-      raise "Transaction must not load"
+      invoke(reply)
     end
+
+    defp invoke(fun) when is_function(fun, 0), do: fun.()
+    defp invoke(reply), do: reply
   end
 
   defp machine do
@@ -95,8 +98,7 @@ defmodule Crank.Server.Durable.TransactionTest do
       send(parent, {:dispatch, intent.id, version, Enum.map(pending, & &1.id)})
     end
 
-    assert {:ok, {_id, 3, _snap, []}, []} =
-             Transaction.drain_immediate(store, base, 0, dispatch)
+    assert {:ok, {_id, 3, _snap, []}} = Transaction.drain_immediate(store, base, dispatch)
 
     assert_receive {:dispatch, id1, 2, live1}
     assert id1 === first.id
@@ -107,11 +109,11 @@ defmodule Crank.Server.Durable.TransactionTest do
     assert second.id in live2
   end
 
-  test "bogus success is a store error, never a trusted base, and never loads" do
+  test "bogus success is a non-shutdown store error, never a trusted base, and never loads" do
     plan = EffectPlan.plan_create(:not_found, :door, machine(), %{now_ms: 0})
     store = fake({:ok, 99})
 
-    assert {:shutdown, {:crank_store_error, :door, {:unexpected_version, 99}}} =
+    assert {:error, {:crank_store_error, :door, {:unexpected_version, 99}}} =
              Transaction.commit_entry(store, plan)
 
     assert_received :backend_commit
@@ -119,19 +121,19 @@ defmodule Crank.Server.Durable.TransactionTest do
 
     store = fake({:ok, 1.0})
 
-    assert {:shutdown, {:crank_store_error, :door, {:unexpected_version, 1.0}}} =
+    assert {:error, {:crank_store_error, :door, {:unexpected_version, 1.0}}} =
              Transaction.commit_entry(store, plan)
 
     refute_load()
   end
 
-  test "generic backend error and non-tuple result are store errors, not CaseClause" do
+  test "generic backend error and non-tuple result are non-shutdown store errors" do
     plan = EffectPlan.plan_create(:not_found, :door, machine(), %{now_ms: 0})
 
-    assert {:shutdown, {:crank_store_error, :door, :disk}} =
+    assert {:error, {:crank_store_error, :door, :disk}} =
              Transaction.commit_entry(fake({:error, :disk}), plan)
 
-    assert {:shutdown, {:crank_store_error, :door, {:unexpected_result, :bogus}}} =
+    assert {:error, {:crank_store_error, :door, {:unexpected_result, :bogus}}} =
              Transaction.commit_entry(fake(:bogus), plan)
 
     refute_load()
@@ -157,15 +159,15 @@ defmodule Crank.Server.Durable.TransactionTest do
     assert {:ok, 2} = Store.commit(store, :door, 1, snap, [])
 
     assert {:shutdown, {:crank_store_conflict, :door, 1}} =
-             Transaction.drain_immediate(store, base, 0, dispatch)
+             Transaction.drain_immediate(store, base, dispatch)
 
     refute_received {:dispatch, _}
 
     fake_store = fake({:ok, 99})
     live = {:door, 1, snapshot(), [first]}
 
-    assert {:shutdown, {:crank_store_error, :door, {:unexpected_version, 99}}} =
-             Transaction.drain_immediate(fake_store, live, 0, dispatch)
+    assert {:error, {:crank_store_error, :door, {:unexpected_version, 99}}} =
+             Transaction.drain_immediate(fake_store, live, dispatch)
 
     refute_received {:dispatch, _}
     refute_load()
@@ -182,10 +184,44 @@ defmodule Crank.Server.Durable.TransactionTest do
     dispatch = fn intent -> send(parent, {:dispatch, intent.id}) end
 
     assert {:shutdown, {:crank_store_conflict, :door, 1}} =
-             Transaction.drain_immediate(store, base, 0, dispatch)
+             Transaction.drain_immediate(store, base, dispatch)
 
     assert_received {:dispatch, id}
     assert id === first.id
     refute_received {:dispatch, _}
+  end
+
+  test "Store callback exit(:shutdown) is a non-shutdown failure and AMO does not dispatch" do
+    first = amo(0, {:send, :mailbox, :a})
+    live = {:door, 1, snapshot(), [first]}
+    store = fake(fn -> exit(:shutdown) end)
+    parent = self()
+    dispatch = fn intent -> send(parent, {:dispatch, intent.id}) end
+
+    assert {:error, {:crank_store_callback_failure, :commit, :door, :exit, :shutdown}} =
+             Transaction.drain_immediate(store, live, dispatch)
+
+    refute_received {:dispatch, _}
+    refute_load()
+  end
+
+  test "load_entry wraps callback exit({:shutdown, reason}) as non-shutdown failure" do
+    store = fake(fn -> exit({:shutdown, :gone}) end)
+
+    assert {:error, {:crank_store_callback_failure, :load, :door, :exit, {:shutdown, :gone}}} =
+             Transaction.load_entry(store, :door)
+
+    assert_received :backend_load
+  end
+
+  test "load_entry maps returned shutdown and malformed results to non-shutdown store errors" do
+    assert {:error, {:crank_store_error, :door, :shutdown}} =
+             Transaction.load_entry(fake({:error, :shutdown}), :door)
+
+    assert {:error, {:crank_store_error, :door, {:shutdown, :gone}}} =
+             Transaction.load_entry(fake({:error, {:shutdown, :gone}}), :door)
+
+    assert {:error, {:crank_store_error, :door, {:unexpected_result, :bogus}}} =
+             Transaction.load_entry(fake(:bogus), :door)
   end
 end
