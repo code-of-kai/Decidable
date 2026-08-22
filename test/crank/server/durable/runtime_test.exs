@@ -64,41 +64,40 @@ defmodule Crank.Server.Durable.RuntimeTest do
       end
     end
 
-    test "internal envelope matches live :next" do
+    test "internal :next envelope matches live :next" do
       nxt = intent(0, {:next, :go})
 
       assert {:delivered, nxt.id, :go} ==
-               Runtime.cause(:internal, {:crank_effect, nxt.id, :go}, [nxt])
+               Runtime.cause(:internal, {:crank_effect, :next, nxt.id, :go}, [nxt])
     end
 
-    test "internal envelope matches an expired timer" do
+    test "internal :expired envelope matches an expired timer" do
       expired = intent(0, {:after, 10, :due}, due_at: 500)
 
       assert {:delivered, expired.id, :due} ==
-               Runtime.cause(:internal, {:crank_effect, expired.id, :due}, [expired])
+               Runtime.cause(:internal, {:crank_effect, :expired, expired.id, :due}, [expired])
     end
 
-    test "internal envelope matches a named expired timer" do
+    test "internal :expired envelope matches a named expired timer" do
       named = intent(0, {:after, :beat, 10, :tick}, due_at: 500)
 
       assert {:delivered, named.id, :tick} ==
-               Runtime.cause(:internal, {:crank_effect, named.id, :tick}, [named])
+               Runtime.cause(:internal, {:crank_effect, :expired, named.id, :tick}, [named])
     end
 
     test "internal send is rejected" do
       send_i = amo(0, {:send, :mailbox, :a})
 
       assert_raise ArgumentError, fn ->
-        Runtime.cause(:internal, {:crank_effect, send_i.id, :a}, [send_i])
+        Runtime.cause(:internal, {:crank_effect, :expired, send_i.id, :a}, [send_i])
       end
     end
 
     test "internal telemetry is rejected" do
-      telem =
-        amo(0, {:telemetry, [:crank, :test], %{}, %{}})
+      telem = amo(0, {:telemetry, [:crank, :test], %{}, %{}})
 
       assert_raise ArgumentError, fn ->
-        Runtime.cause(:internal, {:crank_effect, telem.id, :x}, [telem])
+        Runtime.cause(:internal, {:crank_effect, :next, telem.id, :x}, [telem])
       end
     end
 
@@ -115,6 +114,35 @@ defmodule Crank.Server.Durable.RuntimeTest do
 
       assert_raise ArgumentError, fn ->
         Runtime.cause(:internal, :go, [live])
+      end
+    end
+
+    test "unknown non-call/cast/info event types fail closed" do
+      live = intent(0, {:after, 10, :t})
+
+      assert_raise ArgumentError, fn ->
+        Runtime.cause(:enter, :t, [live])
+      end
+
+      assert_raise ArgumentError, fn ->
+        Runtime.cause(:timeout, :t, [live])
+      end
+
+      assert_raise ArgumentError, fn ->
+        Runtime.cause(:internal, {:crank_effect, live.id, :t}, [live])
+      end
+    end
+
+    test "origin-swap :next on a timer and :expired on a next fail" do
+      timer = intent(0, {:after, 10, :due}, due_at: 500)
+      nxt = intent(0, {:next, :go})
+
+      assert_raise ArgumentError, fn ->
+        Runtime.cause(:internal, {:crank_effect, :next, timer.id, :due}, [timer])
+      end
+
+      assert_raise ArgumentError, fn ->
+        Runtime.cause(:internal, {:crank_effect, :expired, nxt.id, :go}, [nxt])
       end
     end
   end
@@ -169,7 +197,7 @@ defmodule Crank.Server.Durable.RuntimeTest do
       {actions, armed2} =
         Runtime.compile_arms([{:deliver_expired, expired}], armed, [expired, future])
 
-      assert {:next_event, :internal, {:crank_effect, expired.id, :due}} in actions
+      assert {:next_event, :internal, {:crank_effect, :expired, expired.id, :due}} in actions
       assert {:state_timeout, :cancel} in actions
       refute Enum.any?(actions, &match?({{:timeout, :beat}, :cancel}, &1))
 
@@ -209,7 +237,7 @@ defmodule Crank.Server.Durable.RuntimeTest do
       assert armed2.anonymous == nil
     end
 
-    test "manual clock suppresses OTP arms and still emits next_event" do
+    test "manual clock cancels and clears armed state and still emits next_event" do
       expired = intent(0, {:after, 10, :due}, due_at: 500)
       future = intent(0, {:after, :beat, 10, :later}, due_at: 5_000)
 
@@ -241,7 +269,8 @@ defmodule Crank.Server.Durable.RuntimeTest do
           clock: {Crank.Clock.Manual, :clock}
         )
 
-      assert {:next_event, :internal, {:crank_effect, expired.id, :due}} in manual_due
+      assert {:next_event, :internal, {:crank_effect, :expired, expired.id, :due}} in manual_due
+      assert {{:timeout, :beat}, :cancel} in manual_due
 
       refute Enum.any?(
                manual_due,
@@ -253,16 +282,29 @@ defmodule Crank.Server.Durable.RuntimeTest do
                &match?({{:timeout, :beat}, remaining, _} when remaining != :cancel, &1)
              )
 
-      assert armed2.named[:beat] === future.id
+      assert armed2 == Runtime.new_armed()
     end
 
-    test "queue_next compiles to an internal next_event" do
+    test "queue_next compiles to a tagged internal next_event" do
       nxt = intent(0, {:next, :go})
 
       {actions, armed} = Runtime.compile_arms([{:queue_next, nxt}], Runtime.new_armed(), [nxt])
 
-      assert actions == [{:next_event, :internal, {:crank_effect, nxt.id, :go}}]
+      assert actions == [{:next_event, :internal, {:crank_effect, :next, nxt.id, :go}}]
       assert armed == Runtime.new_armed()
+    end
+
+    test "origin-swap compile does not share an internal envelope" do
+      timer = intent(0, {:after, 10, :due}, due_at: 500)
+      nxt = intent(0, {:next, :go})
+
+      assert_raise ArgumentError, fn ->
+        Runtime.compile_arms([{:queue_next, timer}], Runtime.new_armed(), [timer])
+      end
+
+      assert_raise ArgumentError, fn ->
+        Runtime.compile_arms([{:deliver_expired, nxt}], Runtime.new_armed(), [nxt])
+      end
     end
   end
 end

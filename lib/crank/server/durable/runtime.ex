@@ -5,20 +5,21 @@ defmodule Crank.Server.Durable.Runtime do
   Call, cast, and info payloads are domain data, even when they look
   like `{:crank_effect, id, event}`. Only real `:state_timeout`,
   `{:timeout, name}`, and `:internal` envelopes resolve live pending.
-  A malformed actual wrapper raises. Identities use `===`.
+  A malformed actual wrapper raises. Any other event type fails closed.
+  Identities use `===`.
 
   `cause/3` distinguishes `:domain`, `:stale`, and `{:delivered, id, event}`.
-  Internal delivery matches a live `:next` or a live timer. Immediate
-  send and telemetry never resolve as delivered.
+  Internal envelopes carry provenance `:next` or `:expired` and must match
+  the stored want. Immediate send and telemetry never resolve as delivered.
 
   Timer compile diffs authoritative pending. The one-due Protocol
   barrier may omit future `{:arm_timer, _, _}` steps; carried future
   ids still retain. The selected due slot is excluded. New OTP arms
   come only from explicit `{:arm_timer, _, remaining}` steps.
   `{:deliver_expired, intent}` and `{:queue_next, intent}` compile to
-  `{:next_event, :internal, {:crank_effect, id, event}}`. A Manual
-  clock suppresses OTP arms. This module does not call Store, Clock,
-  or Server.
+  tagged `{:next_event, :internal, {:crank_effect, kind, id, event}}`.
+  A Manual clock cancels and clears every armed slot and suppresses
+  OTP arms. This module does not call Store, Clock, or Server.
   """
 
   alias Crank.Recovery.Store
@@ -45,8 +46,9 @@ defmodule Crank.Server.Durable.Runtime do
   @spec cause(term(), term(), [intent()]) :: cause()
   def cause(event_type, content, pending) when is_list(pending) do
     case envelope(event_type, content) do
-      {:timer, id, event, kind} -> resolve_timer(pending, id, event, kind)
-      {:internal, id, event} -> resolve_internal(pending, id, event)
+      {:timer, id, event, kind} -> resolve_present(pending, id, event, &timer_kind?(&1, kind))
+      {:internal, :next, id, event} -> resolve_present(pending, id, event, &next_want?/1)
+      {:internal, :expired, id, event} -> resolve_present(pending, id, event, &timer_want?/1)
       :domain -> :domain
     end
   end
@@ -60,11 +62,13 @@ defmodule Crank.Server.Durable.Runtime do
   @spec compile_arms([compile_action()], armed(), [intent()], keyword()) :: {[term()], armed()}
   def compile_arms(actions, %{anonymous: _, named: named} = armed, pending, opts \\ [])
       when is_list(actions) and is_map(named) and is_list(pending) do
-    wanted = wanted_slots(pending, due_ids(actions))
-    {cancels, armed} = cancel_removed(armed, wanted)
     nexts = next_events(actions)
-    {arms, armed} = emit_arms(actions, armed, otp_arms?(opts))
-    {cancels ++ nexts ++ arms, armed}
+
+    if otp_arms?(opts) do
+      compile_native(actions, armed, pending, nexts)
+    else
+      compile_manual(armed, nexts)
+    end
   end
 
   defp envelope(:cast, _content), do: :domain
@@ -79,27 +83,32 @@ defmodule Crank.Server.Durable.Runtime do
     {:timer, id, event, {:named, name}}
   end
 
-  defp envelope(:internal, {:crank_effect, id, event}) do
-    {:internal, id, event}
+  defp envelope(:internal, {:crank_effect, :next, id, event}) do
+    {:internal, :next, id, event}
+  end
+
+  defp envelope(:internal, {:crank_effect, :expired, id, event}) do
+    {:internal, :expired, id, event}
   end
 
   defp envelope(:state_timeout, content), do: malformed(:state_timeout, content)
   defp envelope(:internal, content), do: malformed(:internal, content)
   defp envelope({:timeout, name}, content), do: malformed({:timeout, name}, content)
-  defp envelope(_type, _content), do: :domain
+
+  defp envelope(type, _content) do
+    raise ArgumentError, "Durable.Runtime unknown event type, got: #{inspect(type)}"
+  end
+
+  defp malformed(:internal, content) do
+    raise ArgumentError,
+          "Durable.Runtime actual :internal content is not " <>
+            "{:crank_effect, :next | :expired, id, event}, got: #{inspect(content)}"
+  end
 
   defp malformed(type, content) do
     raise ArgumentError,
           "Durable.Runtime actual #{inspect(type)} content is not {:crank_effect, id, event}, " <>
             "got: #{inspect(content)}"
-  end
-
-  defp resolve_timer(pending, id, event, kind) do
-    resolve_present(pending, id, event, fn want -> slot_kind(want) === {:timer, kind} end)
-  end
-
-  defp resolve_internal(pending, id, event) do
-    resolve_present(pending, id, event, &internal_want?/1)
   end
 
   defp resolve_present(pending, id, event, accept?) do
@@ -120,9 +129,9 @@ defmodule Crank.Server.Durable.Runtime do
 
   defp find_id(pending, id), do: Enum.find(pending, &(&1.id === id))
 
-  defp internal_want?(want) do
-    match?({:timer, _}, slot_kind(want)) or slot_kind(want) === :next
-  end
+  defp timer_kind?(want, kind), do: slot_kind(want) === {:timer, kind}
+  defp timer_want?(want), do: match?({:timer, _}, slot_kind(want))
+  defp next_want?(want), do: slot_kind(want) === :next
 
   defp slot_kind({:after, ms, _event}) when is_integer(ms), do: {:timer, :anonymous}
 
@@ -136,6 +145,18 @@ defmodule Crank.Server.Durable.Runtime do
   defp slot_event({:after, _name, _ms, event}), do: event
   defp slot_event({:next, event}), do: event
   defp slot_event(_want), do: :not_a_slot
+
+  defp compile_native(actions, armed, pending, nexts) do
+    wanted = wanted_slots(pending, due_ids(actions))
+    {cancels, armed} = cancel_removed(armed, wanted)
+    {arms, armed} = emit_arms(actions, armed)
+    {cancels ++ nexts ++ arms, armed}
+  end
+
+  defp compile_manual(armed, nexts) do
+    {cancels, _} = cancel_removed(armed, %{anonymous: nil, named: %{}})
+    {cancels ++ nexts, new_armed()}
+  end
 
   defp due_ids(actions) do
     Enum.flat_map(actions, fn
@@ -197,29 +218,38 @@ defmodule Crank.Server.Durable.Runtime do
     {anon ++ named, armed}
   end
 
-  defp next_events(actions) do
-    Enum.flat_map(actions, fn
-      {:deliver_expired, %{id: id, want: want}} ->
-        [{:next_event, :internal, {:crank_effect, id, slot_event(want)}}]
+  defp next_events(actions), do: Enum.flat_map(actions, &next_event/1)
 
-      {:queue_next, %{id: id, want: want}} ->
-        [{:next_event, :internal, {:crank_effect, id, slot_event(want)}}]
-
-      _other ->
-        []
-    end)
+  defp next_event({:deliver_expired, %{id: id, want: want} = intent}) do
+    if timer_want?(want) do
+      [{:next_event, :internal, {:crank_effect, :expired, id, slot_event(want)}}]
+    else
+      raise ArgumentError,
+            "Durable.Runtime deliver_expired is not a timer, got: #{inspect(intent)}"
+    end
   end
 
-  defp emit_arms(actions, armed, otp?) do
+  defp next_event({:queue_next, %{id: id, want: want} = intent}) do
+    if next_want?(want) do
+      [{:next_event, :internal, {:crank_effect, :next, id, slot_event(want)}}]
+    else
+      raise ArgumentError,
+            "Durable.Runtime queue_next is not {:next, event}, got: #{inspect(intent)}"
+    end
+  end
+
+  defp next_event(_other), do: []
+
+  defp emit_arms(actions, armed) do
     Enum.reduce(actions, {[], armed}, fn action, {acc, armed} ->
-      case emit_arm(action, armed, otp?) do
+      case emit_arm(action, armed) do
         {:skip, armed} -> {acc, armed}
         {:action, gen, armed} -> {acc ++ [gen], armed}
       end
     end)
   end
 
-  defp emit_arm({:arm_timer, %{id: id, want: {:after, ms, event}}, remaining}, armed, true)
+  defp emit_arm({:arm_timer, %{id: id, want: {:after, ms, event}}, remaining}, armed)
        when is_integer(ms) and remaining > 0 do
     if armed.anonymous === id do
       {:skip, armed}
@@ -229,11 +259,7 @@ defmodule Crank.Server.Durable.Runtime do
     end
   end
 
-  defp emit_arm(
-         {:arm_timer, %{id: id, want: {:after, name, ms, event}}, remaining},
-         armed,
-         true
-       )
+  defp emit_arm({:arm_timer, %{id: id, want: {:after, name, ms, event}}, remaining}, armed)
        when is_integer(ms) and remaining > 0 do
     if Map.get(armed.named, name) === id do
       {:skip, armed}
@@ -243,7 +269,7 @@ defmodule Crank.Server.Durable.Runtime do
     end
   end
 
-  defp emit_arm(_action, armed, _otp?), do: {:skip, armed}
+  defp emit_arm(_action, armed), do: {:skip, armed}
 
   defp otp_arms?(opts) do
     case Keyword.get(opts, :clock, :native) do
