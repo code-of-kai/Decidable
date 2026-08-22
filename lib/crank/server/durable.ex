@@ -31,6 +31,7 @@ defmodule Crank.Server.Durable do
 
   alias Crank.Recovery.Store
   alias Crank.Server.Durable.Adapter
+  alias Crank.Server.Durable.Child
 
   @typedoc "A pid, registered name, or `{name, node}` tuple."
   @type server :: GenServer.server()
@@ -39,6 +40,7 @@ defmodule Crank.Server.Durable do
   @type on_start :: {:ok, pid()} | :ignore | {:error, term()}
 
   @forbidden_opts [:journal, :id, :resource_limits]
+  @spec_only_opts [:restart, :shutdown]
 
   @doc """
   Starts a durable machine. Arity is exactly 5.
@@ -57,8 +59,7 @@ defmodule Crank.Server.Durable do
     else
       {clock, opts} = Keyword.pop(opts, :clock, {Crank.Clock.Native, nil})
       {delivery, opts} = Keyword.pop(opts, :delivery, :at_least_once)
-      {_shutdown, gen_opts} = Keyword.pop(opts, :shutdown)
-      {_restart, gen_opts} = Keyword.pop(gen_opts, :restart)
+      gen_opts = reject_spec_only!(opts)
 
       arg = %{
         store: store,
@@ -97,23 +98,10 @@ defmodule Crank.Server.Durable do
 
     %{
       id: {__MODULE__, machine_id},
-      start: {__MODULE__, :start_supervised, [store, machine_id, module, args, opts]},
+      start: {Child, :start_link, [store, machine_id, module, args, opts]},
       restart: :transient,
       shutdown: shutdown
     }
-  end
-
-  @doc false
-  @spec start_supervised(Store.t(), Store.machine_id(), module(), term(), keyword()) ::
-          on_start()
-  def start_supervised(store, machine_id, module, args, opts) when is_list(opts) do
-    case start_link(store, machine_id, module, args, opts) do
-      {:error, {:shutdown, {:crank_store_conflict, ^machine_id, _expected}}} ->
-        :ignore
-
-      other ->
-        other
-    end
   end
 
   defp reject_forbidden!(opts) do
@@ -124,6 +112,17 @@ defmodule Crank.Server.Durable do
     else
       raise ArgumentError,
             "Crank.Server.Durable rejects #{inspect(bad)} (no journal/id/resource_limits v1)"
+    end
+  end
+
+  defp reject_spec_only!(opts) do
+    bad = Enum.filter(@spec_only_opts, &Keyword.has_key?(opts, &1))
+
+    if bad == [] do
+      opts
+    else
+      raise ArgumentError,
+            "Crank.Server.Durable start_link/5 rejects #{inspect(bad)}; child_spec/1 consumes :restart and :shutdown"
     end
   end
 

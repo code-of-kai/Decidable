@@ -5,6 +5,7 @@ defmodule Crank.Server.DurableTest do
   alias Crank.Recovery.Store
   alias Crank.Recovery.Store.ETS
   alias Crank.Server.Durable
+  alias Crank.Server.Durable.Child
 
   defmodule Door do
     use Crank
@@ -70,6 +71,17 @@ defmodule Crank.Server.DurableTest do
     def turn(_event, _state, memory), do: {:stay, memory}
   end
 
+  defmodule Halt do
+    use Crank
+
+    @impl true
+    def start(_), do: {:ok, :live, %{}}
+
+    @impl true
+    def turn(:halt, :live, memory), do: {:stop, :boom, memory}
+    def turn(:unlock, :live, memory), do: {:next, :gone, memory}
+  end
+
   defmodule BoomClock do
     def unix_ms(_), do: raise("clock sampled")
     def monotonic(_), do: raise("clock sampled")
@@ -122,6 +134,18 @@ defmodule Crank.Server.DurableTest do
     def commit(_store, _id, _expected, _snapshot, _pending), do: {:error, :disk}
   end
 
+  defmodule OrderStore do
+    defstruct [:inner, :parent]
+
+    def load(%{inner: inner}, id), do: Store.ETS.load(inner, id)
+
+    def commit(%{inner: inner, parent: parent}, id, expected, snapshot, pending) do
+      result = Store.ETS.commit(inner, id, expected, snapshot, pending)
+      send(parent, {:commit, expected, result, Enum.map(pending, & &1.id)})
+      result
+    end
+  end
+
   setup do
     Process.flag(:trap_exit, true)
     dest = :"dest_#{System.unique_integer([:positive])}"
@@ -163,6 +187,22 @@ defmodule Crank.Server.DurableTest do
     assert_raise ArgumentError, ~r/resource_limits/, fn ->
       Durable.start_link(store, id, Door, [], name: name, resource_limits: [])
     end
+
+    assert_raise ArgumentError, ~r/shutdown/, fn ->
+      Durable.start_link(store, id, Door, [], name: name, shutdown: 1)
+    end
+
+    assert_raise ArgumentError, ~r/restart/, fn ->
+      Durable.start_link(store, id, Door, [], name: name, restart: :transient)
+    end
+  end
+
+  test "public surface is only start_link/5 and child_spec/1" do
+    exported = Durable.__info__(:functions)
+    assert {:start_link, 5} in exported
+    assert {:child_spec, 1} in exported
+    refute {:start_supervised, 5} in exported
+    refute function_exported?(Durable, :start_supervised, 5)
   end
 
   test "child_spec id, transient restart, and shutdown default", %{
@@ -174,7 +214,7 @@ defmodule Crank.Server.DurableTest do
     assert spec.id == {Crank.Server.Durable, id}
     assert spec.restart == :transient
     assert spec.shutdown == 5_000
-    assert spec.start == {Durable, :start_supervised, [store, id, Door, [], [name: name]]}
+    assert spec.start == {Child, :start_link, [store, id, Door, [], [name: name]]}
 
     assert_raise ArgumentError, ~r/transient/, fn ->
       Durable.child_spec({store, id, Door, [], [name: name, restart: :permanent]})
@@ -244,8 +284,7 @@ defmodule Crank.Server.DurableTest do
     handler = attach_start(CreateSend)
     pid = start!(store, id, CreateSend, dest, name)
     assert_received :created
-    assert {:ok, version, _snap, []} = Store.load(store, id)
-    assert version >= 1
+    assert {:ok, 2, _snap, []} = Store.load(store, id)
     assert_received {:start_tel, %{module: CreateSend}}
     assert Crank.Server.reading(pid) == :idle
     :ok = Crank.Server.stop(pid)
@@ -351,7 +390,7 @@ defmodule Crank.Server.DurableTest do
     assert {:error, {:shutdown, {:crank_store_conflict, ^id, 0}}} =
              Durable.start_link(store, id, Door, [], name: other)
 
-    assert :ignore = Durable.start_supervised(store, id, Door, [], name: other)
+    assert :ignore = Child.start_link(store, id, Door, [], name: other)
 
     {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
     spec = Durable.child_spec({store, {:disk, id}, Door, [], [name: :"disk_#{name}"]})
@@ -360,8 +399,7 @@ defmodule Crank.Server.DurableTest do
       spec
       | id: {Durable, {:disk, id}},
         start:
-          {Durable, :start_supervised,
-           [%DiskError{}, {:disk, id}, Door, [], [name: :"disk_#{name}"]]}
+          {Child, :start_link, [%DiskError{}, {:disk, id}, Door, [], [name: :"disk_#{name}"]]}
     }
 
     assert {:error, {{:crank_store_error, {:disk, ^id}, :disk}, _}} =
@@ -382,6 +420,86 @@ defmodule Crank.Server.DurableTest do
 
     assert {:error, {:crank_durable_module_mismatch, ^id, Door, CreateSend}} =
              Durable.start_link(store, id, CreateSend, :none, name: name)
+  end
+
+  test "ALO create-send dispatches before completion CAS and ends at version 2", %{
+    id: id,
+    name: name,
+    dest: dest
+  } do
+    store = %OrderStore{inner: ETS.new(), parent: self()}
+    pid = start!(store, id, CreateSend, dest, name)
+    assert_receive {:commit, 0, {:ok, 1}, [_send_id]}
+
+    receive do
+      :created -> :ok
+      {:commit, 1, _, _} -> flunk("ALO completion CAS before dispatch")
+    after
+      100 -> flunk("missing ALO dispatch")
+    end
+
+    assert_receive {:commit, 1, {:ok, 2}, []}
+    assert {:ok, 2, _snap, []} = Store.load(store, id)
+    :ok = Crank.Server.stop(pid)
+  end
+
+  test "AMO create-send claims before dispatch and ends at version 2", %{
+    id: id,
+    name: name,
+    dest: dest
+  } do
+    store = %OrderStore{inner: ETS.new(), parent: self()}
+    pid = start!(store, id, CreateSend, dest, name, delivery: :at_most_once)
+    assert_receive {:commit, 0, {:ok, 1}, [_send_id]}
+
+    receive do
+      {:commit, 1, {:ok, 2}, []} -> :ok
+      :created -> flunk("AMO dispatch before claim CAS")
+    after
+      100 -> flunk("missing AMO claim CAS")
+    end
+
+    assert_receive :created
+    assert {:ok, 2, _snap, []} = Store.load(store, id)
+    :ok = Crank.Server.stop(pid)
+  end
+
+  test "turn CASes without reloading and replies the reading", %{
+    id: id,
+    name: name
+  } do
+    store = %OrderStore{inner: ETS.new(), parent: self()}
+    pid = start!(store, id, Door, [], name)
+    assert_receive {:commit, 0, {:ok, 1}, []}
+    assert :unlocked = Crank.Server.turn(pid, :unlock)
+    assert_receive {:commit, 1, {:ok, 2}, []}
+    refute_received {:commit, _, _, _}
+    assert {:ok, 2, %{state: :unlocked, visit_seq: 1}, []} = Store.load(store, id)
+    :ok = Crank.Server.stop(pid)
+  end
+
+  test "domain off persists the reason and stops OTP :normal", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    pid = start!(store, id, Halt, [], name)
+    ref = Process.monitor(pid)
+    assert {:live, {:off, :boom}} = Crank.Server.turn_with_engine(pid, :halt)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+    assert {:ok, _v, %{engine: {:off, :boom}, state: :live}, []} = Store.load(store, id)
+  end
+
+  test "administrative stop is a pause: row stays running", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    pid = start!(store, id, Door, [], name)
+    ref = Process.monitor(pid)
+    assert :ok = Crank.Server.stop(pid, :normal)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+    assert {:ok, 1, %{engine: :running, state: :locked}, []} = Store.load(store, id)
   end
 
   defp attach_start(module), do: attach_filtered([:crank, :start], module, :start_tel)
