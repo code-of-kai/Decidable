@@ -3,9 +3,9 @@ defmodule Crank.PropertyTest do
   Helpers for testing Crank machines under runtime purity tracing.
 
   Bridges `Crank.PurityTrace` (Phase 2.1) with the StreamData /
-  ExUnitProperties workflow. Given a machine and a list of events, every
-  `Crank.turn/2` call runs inside an isolated trace session; any forbidden
-  call observed during the turn fails the property.
+  ExUnitProperties workflow. Given a machine and a list of events, the
+  whole sequence shares one owner-safe trace session (one worker per
+  event). Any forbidden call observed during a turn fails the property.
 
   Combined with `StreamData` event generators, this turns a property test
   into a purity test for free: shrinking produces a minimal failing event
@@ -45,6 +45,7 @@ defmodule Crank.PropertyTest do
   """
 
   alias Crank.PurityTrace
+  alias Crank.PurityTrace.Session
 
   @typedoc """
   Result of `turn_traced/3`. The `:ok` tuple carries the per-step machine
@@ -60,7 +61,7 @@ defmodule Crank.PropertyTest do
              [PurityTrace.trace_event()], event :: term()}
 
   @doc """
-  Runs `events` through `machine`, tracing each `Crank.turn/2` call.
+  Runs `events` through `machine` under one PurityTrace sequence session.
 
   Returns `{:ok, machines}` if every turn was pure, where `machines` is the
   list `[initial | after_event_1, after_event_2, ...]` in event order. On
@@ -69,40 +70,40 @@ defmodule Crank.PropertyTest do
   and the offending event — exactly the information StreamData needs to
   produce a minimal failing input.
 
-  Options are forwarded to `Crank.PurityTrace.trace_pure/2`. See its
-  moduledoc for the full list (`:timeout`, `:max_heap_size`,
-  `:forbidden_modules`, `:allow`, `:atom_table_check`).
+  Options are forwarded to `Crank.PurityTrace.Session.trace_sequence/4`
+  (`:timeout`, `:max_heap_size`, `:forbidden_modules`, `:allow`,
+  `:atom_table_check`). Empty `events` performs no trace work.
   """
   @spec turn_traced(Crank.t(), [term()], keyword()) :: traced_result()
   def turn_traced(%Crank{} = machine, events, opts \\ []) when is_list(events) do
-    do_turn_traced(events, [machine], opts)
-  end
+    step = fn current, event ->
+      case Crank.turn(current, event) do
+        %Crank{} = next ->
+          {:cont, next}
 
-  defp do_turn_traced([], acc, _opts), do: {:ok, Enum.reverse(acc)}
+        other ->
+          {:halt, {:non_crank, other}}
+      end
+    end
 
-  defp do_turn_traced([event | rest], [last | _] = acc, opts) do
-    case PurityTrace.trace_pure(fn -> Crank.turn(last, event) end, opts) do
-      {:ok, %Crank{} = next, _trace} ->
-        do_turn_traced(rest, [next | acc], opts)
+    case Session.trace_sequence(machine, events, step, opts) do
+      {:ok, _last, prefix} ->
+        {:ok, prefix}
 
-      {:ok, other, _trace} ->
-        # `Crank.turn/2` is supposed to return a `%Crank{}`; if it didn't,
-        # surface that as a property failure rather than swallowing.
-        machines = Enum.reverse(acc)
-
+      {:halt, {:non_crank, other}, prefix, _trace, event} ->
         violation =
           Crank.Errors.build("CRANK_TYPE_003",
             context: "Crank.turn/2 returned non-%Crank{} value: #{inspect(other)}",
             metadata: %{layer: :runtime, returned: other}
           )
 
-        {:impurity, [violation], machines, [], event}
+        {:impurity, [violation], prefix, [], event}
 
-      {:impurity, violations, trace} ->
-        {:impurity, violations, Enum.reverse(acc), trace, event}
+      {:impurity, violations, prefix, trace, event} ->
+        {:impurity, violations, prefix, trace, event}
 
-      {:resource_exhausted, kind, trace} ->
-        {:resource_exhausted, kind, Enum.reverse(acc), trace, event}
+      {:resource_exhausted, kind, prefix, trace, event} ->
+        {:resource_exhausted, kind, prefix, trace, event}
     end
   end
 
@@ -116,7 +117,7 @@ defmodule Crank.PropertyTest do
   suggestion from each violation.
 
   Accepts a single event or a list. A bare event is treated as `[event]`.
-  Options are forwarded to `Crank.PurityTrace.trace_pure/2`.
+  Options are forwarded to `turn_traced/3`.
   """
   @spec assert_pure_turn(Crank.t(), term() | [term()], keyword()) :: Crank.t()
   def assert_pure_turn(machine, event_or_events, opts \\ [])

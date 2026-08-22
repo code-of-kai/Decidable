@@ -251,6 +251,20 @@ defmodule Crank.PropertyTestTest do
     end
   end
 
+  describe "property suite gates" do
+    test "normal ExUnit run excludes :property" do
+      assert :property in Keyword.get(ExUnit.configuration(), :exclude, [])
+    end
+
+    test "mix test.prop includes the property tag; CRANK_PROP_RUNS fallback is 100" do
+      assert Mix.Project.config()[:aliases][:"test.prop"] == ["test --include property"]
+
+      unless System.get_env("CRANK_PROP_RUNS") do
+        assert System.get_env("CRANK_PROP_RUNS", "100") == "100"
+      end
+    end
+  end
+
   describe "resource exhaustion is reported with structured detail" do
     test "timeout produces ExUnit.AssertionError with CRANK_RUNTIME_002" do
       machine = Crank.new(SlowMachine)

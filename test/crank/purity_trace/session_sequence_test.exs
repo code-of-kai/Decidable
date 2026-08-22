@@ -11,8 +11,6 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
   @rand_only [:rand]
   @datetime_only [{DateTime, :utc_now, :_}]
   @closed [forbidden_modules: @rand_only]
-  @property_test_blob "4ac5effe364cb6fdfda852acb020abea06519dd7"
-  @property_test_test_blob "fe5dfde9fe2005a61ae87878ba0c03ae2598951d"
 
   defp seq(initial, events, step, opts \\ @closed) do
     Session.trace_sequence(initial, events, step, opts)
@@ -606,11 +604,44 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       refute Crank.PurityTrace.Guardian in exports
     end
 
-    test "PropertyTest files stay byte-identical to bb1493a" do
-      {pt, 0} = System.cmd("git", ["hash-object", "lib/crank/property_test.ex"])
-      {ptt, 0} = System.cmd("git", ["hash-object", "test/crank/property_test_test.exs"])
-      assert String.trim(pt) == @property_test_blob
-      assert String.trim(ptt) == @property_test_test_blob
+    test "PropertyTest N events share one session, N workers, N+1 Coordinator trips" do
+      coordinator = Process.whereis(Coordinator)
+      observer = LifecycleObserver.open()
+      machine = Crank.new(Crank.Examples.Turnstile)
+      events = [:coin, :push, :coin, :push]
+
+      try do
+        execs =
+          count_coordinator_execs(fn ->
+            assert {:ok, machines} =
+                     Crank.PropertyTest.turn_traced(machine, events, @closed)
+
+            assert length(machines) == 5
+            assert hd(machines).state == :locked
+          end)
+
+        assert execs == 5
+        messages = LifecycleObserver.flush(observer)
+        counts = LifecycleObserver.count_subject(messages, coordinator, self())
+        assert counts.creates == 1
+        assert counts.destroys == 1
+        assert counts.attaches == 4
+        assert MapSet.size(MapSet.new(counts.workers)) == 4
+        assert Enum.all?(counts.workers, fn worker -> not Process.alive?(worker) end)
+      after
+        LifecycleObserver.close(observer)
+      end
+    end
+
+    test "PropertyTest empty events perform zero trace work" do
+      machine = Crank.new(Crank.Examples.Turnstile)
+
+      execs =
+        count_coordinator_execs(fn ->
+          assert {:ok, [^machine]} = Crank.PropertyTest.turn_traced(machine, [])
+        end)
+
+      assert execs == 0
     end
   end
 
