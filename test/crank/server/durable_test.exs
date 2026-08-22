@@ -182,6 +182,48 @@ defmodule Crank.Server.DurableTest do
     def turn(:boom, :idle, _memory), do: raise("turn boom")
   end
 
+  defmodule BoomReading do
+    use Crank
+
+    @impl true
+    def start(_), do: {:ok, :idle, %{}}
+
+    @impl true
+    def turn(:go, :idle, memory), do: {:next, :hot, memory}
+
+    @impl true
+    def reading(:hot, _), do: raise("reading boom")
+    def reading(state, _), do: state
+  end
+
+  defmodule PingDoor do
+    use Crank
+
+    @impl true
+    def start(parent) do
+      send(parent, :machine_start)
+      {:ok, :locked, %{}}
+    end
+
+    @impl true
+    def turn(:unlock, :locked, memory), do: {:next, :unlocked, memory}
+  end
+
+  defmodule OffBy do
+    use Crank
+
+    @impl true
+    def start(reason), do: {:ok, :live, %{reason: reason}}
+
+    @impl true
+    def turn(:halt, :live, %{reason: reason} = memory), do: {:stop, reason, memory}
+  end
+
+  defmodule ReturnClock do
+    def unix_ms(_), do: :not_integer
+    def monotonic(_), do: :not_integer
+  end
+
   defmodule OrderStore do
     defstruct [:inner, :parent]
 
@@ -246,11 +288,12 @@ defmodule Crank.Server.DurableTest do
   end
 
   test "public surface is only start_link/5 and child_spec/1" do
-    exported = Durable.__info__(:functions)
-    assert {:start_link, 5} in exported
-    assert {:child_spec, 1} in exported
-    refute {:start_supervised, 5} in exported
+    exported = Enum.sort(Durable.__info__(:functions))
+    assert exported == [child_spec: 1, start_link: 5]
     refute function_exported?(Durable, :start_supervised, 5)
+    refute function_exported?(Durable, :resume, 2)
+    refute function_exported?(Durable, :snapshot, 1)
+    assert Durable.__info__(:macros) == []
   end
 
   test "child_spec id, transient restart, and shutdown default", %{
@@ -271,6 +314,11 @@ defmodule Crank.Server.DurableTest do
     spec = Durable.child_spec({store, id, Door, [], [name: name, shutdown: 1]})
     assert spec.shutdown == 1
     assert spec.restart == :transient
+
+    spec =
+      Durable.child_spec({store, id, Door, [], [name: name, restart: :transient, shutdown: 1]})
+
+    assert spec.start == {Child, :start_link, [store, id, Door, [], [name: name]]}
   end
 
   test "local duplicate name is rejected before challenger Store.load", %{
@@ -453,6 +501,16 @@ defmodule Crank.Server.DurableTest do
     assert {:error, {{:crank_store_error, {:disk, ^id}, :disk}, _}} =
              Supervisor.start_child(sup, disk_spec)
 
+    conflict_spec = %{
+      Durable.child_spec({store, id, Door, [], [name: other]})
+      | id: {Durable, {:challenger, id}}
+    }
+
+    assert {:ok, :undefined} = Supervisor.start_child(sup, conflict_spec)
+
+    assert {_, :undefined, :worker, _} =
+             List.keyfind(Supervisor.which_children(sup), {Durable, {:challenger, id}}, 0)
+
     :ok = Crank.Server.stop(pid)
     Supervisor.stop(sup)
   end
@@ -631,6 +689,110 @@ defmodule Crank.Server.DurableTest do
     assert_received {:exc_tel, %{module: BoomTurn, event: :boom, kind: :error}}
     assert {:ok, 1, %{state: :idle, engine: :running}, []} = Store.load(store, id)
     :telemetry.detach(handler)
+  end
+
+  test "reading failure is pre-CAS, emits no exception, and is abnormal", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    handler = attach_filtered([:crank, :exception], BoomReading, :exc_tel)
+    pid = start!(store, id, BoomReading, [], name)
+    ref = Process.monitor(pid)
+
+    catch_exit do
+      Crank.Server.turn(pid, :go)
+    end
+
+    assert_receive {:DOWN, ^ref, :process, ^pid,
+                    {:crank_durable_callback_failure, ^id, :reading, :error, %RuntimeError{}}}
+
+    refute_received {:exc_tel, _}
+    assert {:ok, 1, %{state: :idle, engine: :running, visit_seq: 0}, []} = Store.load(store, id)
+    :telemetry.detach(handler)
+  end
+
+  test "clock non-integer return is callback_failure kind :return", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    assert {:error, {:crank_durable_callback_failure, ^id, :clock, :return, :not_integer}} =
+             Durable.start_link(store, id, Door, [], name: name, clock: {ReturnClock, nil})
+
+    assert is_nil(Process.whereis(name))
+  end
+
+  test "loaded running hydrates a non-start snapshot and never calls start/1", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    parent = self()
+
+    snap = %{
+      module: PingDoor,
+      state: :unlocked,
+      memory: %{},
+      visit_seq: 1,
+      engine: :running
+    }
+
+    assert {:ok, 1} = Store.commit(store, id, 0, Store.snapshot!(snap), [])
+    pid = start!(store, id, PingDoor, parent, name)
+    refute_received :machine_start
+    assert Crank.Server.reading(pid) == :unlocked
+    :ok = Crank.Server.stop(pid)
+    assert is_nil(Process.whereis(name))
+  end
+
+  test "local name is released after off :ignore so it can start again", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    snap = %{
+      module: OffProbe,
+      state: :idle,
+      memory: %{},
+      visit_seq: 0,
+      engine: {:off, :done}
+    }
+
+    assert {:ok, 1} = Store.commit(store, id, 0, Store.snapshot!(snap), [])
+    assert :ignore = Durable.start_link(store, id, OffProbe, self(), name: name)
+    assert is_nil(Process.whereis(name))
+    assert {:ok, pid} = Durable.start_link(ETS.new(), {:fresh, id}, Door, [], name: name)
+    :ok = Crank.Server.stop(pid)
+    assert is_nil(Process.whereis(name))
+  end
+
+  test "domain off reasons all OTP-stop :normal and transient does not restart", %{
+    store: store
+  } do
+    Enum.each([:normal, :shutdown, {:shutdown, :x}, :boom], fn reason ->
+      id = {:off, reason, System.unique_integer([:positive])}
+      name = :"off_#{System.unique_integer([:positive])}"
+      pid = start!(store, id, OffBy, reason, name)
+      ref = Process.monitor(pid)
+      assert {:live, {:off, ^reason}} = Crank.Server.turn_with_engine(pid, :halt)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+      assert {:ok, _v, %{engine: {:off, ^reason}}, []} = Store.load(store, id)
+    end)
+
+    Enum.each([:normal, :shutdown, {:shutdown, :x}, :boom], fn reason ->
+      id = {:tr, reason, System.unique_integer([:positive])}
+      name = :"tr_#{System.unique_integer([:positive])}"
+      {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
+      spec = Durable.child_spec({store, id, OffBy, reason, [name: name]})
+      child_id = spec.id
+      {:ok, pid} = Supervisor.start_child(sup, spec)
+      ref = Process.monitor(pid)
+      assert {:live, {:off, ^reason}} = Crank.Server.turn_with_engine(pid, :halt)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+      assert [{^child_id, :undefined, :worker, _}] = Supervisor.which_children(sup)
+      Supervisor.stop(sup)
+    end)
   end
 
   defp attach_start(module), do: attach_filtered([:crank, :start], module, :start_tel)
