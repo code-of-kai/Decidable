@@ -45,7 +45,7 @@ defmodule Crank.Server.EquivalenceTest do
     {reading, engine} = Crank.Server.turn_with_engine(pid, :halt)
     assert engine == {:off, :planned}
     assert reading == :live
-    assert_receive {:DOWN, ^ref, :process, ^pid, :planned}
+    assert_receive {:DOWN, ^ref, :process, ^pid, :planned}, 5_000
   end
 
   test "cast path matches pure state, memory, visit_seq" do

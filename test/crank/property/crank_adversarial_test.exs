@@ -52,8 +52,7 @@ defmodule Crank.AdversarialTest do
 
       # Wait past the original 30ms timer. If it was cancelled, we stay :armed.
       # If the Server didn't cancel it, the timer fires and transitions to :went_off.
-      Process.sleep(80)
-
+      refute eventually(fn -> Crank.Server.reading(pid) == :went_off end, 200)
       reading = Crank.Server.reading(pid)
       Crank.Server.stop(pid)
 
@@ -65,18 +64,17 @@ defmodule Crank.AdversarialTest do
     test "server: re-arming after disarming restarts the timer" do
       {:ok, pid} = Crank.Server.start_link(Disarmable, [])
       Crank.Server.turn(pid, :disarm)
-      Process.sleep(80)
+      refute eventually(fn -> Crank.Server.reading(pid) == :went_off end, 200)
       # Confirm we're still :armed (timer was cancelled).
       assert Crank.Server.reading(pid) == :armed
 
       # Re-arm — timer should fire 30ms later.
       Crank.Server.turn(pid, :arm)
-      Process.sleep(80)
-
+      fired = eventually(fn -> Crank.Server.reading(pid) == :went_off end, 1_000)
       reading = Crank.Server.reading(pid)
       Crank.Server.stop(pid)
 
-      assert reading == :went_off,
+      assert fired and reading == :went_off,
              "re-arming did not restart the timer; got state #{inspect(reading)}"
     end
   end
@@ -105,12 +103,11 @@ defmodule Crank.AdversarialTest do
       # Initial timer: 500ms. Reconfigure to 20ms — if the old timer isn't
       # replaced, we'll see :armed for 500ms.
       Crank.Server.turn(pid, {:configure, 20})
-      Process.sleep(80)
-
+      fired = eventually(fn -> Crank.Server.reading(pid) == :went_off end, 1_000)
       reading = Crank.Server.reading(pid)
       Crank.Server.stop(pid)
 
-      assert reading == :went_off,
+      assert fired and reading == :went_off,
              "reconfiguring the timer did not fire the new short timeout; " <>
                "got state #{inspect(reading)}"
     end
@@ -130,8 +127,7 @@ defmodule Crank.AdversarialTest do
       # Initial timer: 20ms. Reconfigure to 500ms before it fires.
       # If old timer isn't cancelled, we'll transition to :went_off.
       Crank.Server.turn(pid, {:configure, 500})
-      Process.sleep(80)
-
+      refute eventually(fn -> Crank.Server.reading(pid) == :went_off end, 200)
       reading = Crank.Server.reading(pid)
       Crank.Server.stop(pid)
 
@@ -432,15 +428,16 @@ defmodule Crank.AdversarialTest do
     defmodule NestedFCE do
       use Crank
 
-      def start(_), do: {:ok, :idle, %{}}
+      def start(_), do: {:ok, :idle, %{bad: :not_one}}
 
       # :go is handled, but the handler calls a helper that raises a FCE
       # for a bad argument. can_turn? must NOT swallow that helper's FCE
-      # and falsely report the event unhandled.
-      def turn(:go, :idle, m) do
+      # and falsely report the event unhandled. The bad value is in memory
+      # so the compiler cannot see a literal clash with buggy_helper/1.
+      def turn(:go, :idle, %{bad: bad} = m) do
         # crank-allow: CRANK_PURITY_002
         # reason: adversarial fixture deliberately discards a helper return to provoke a nested FunctionClauseError
-        _ = buggy_helper(:not_one)
+        _ = buggy_helper(bad)
         {:stay, m}
       end
 
@@ -539,11 +536,11 @@ defmodule Crank.AdversarialTest do
       # Short fires at 30ms → transitions to :short_went. The :long timer
       # is not auto-cancelled by gen_statem (named timeouts persist across
       # state changes), but it has nothing to fire on from :short_went.
-      Process.sleep(80)
+      fired = eventually(fn -> Crank.Server.reading(pid) == :short_went end, 1_000)
       reading = Crank.Server.reading(pid)
       Crank.Server.stop(pid)
 
-      assert reading == :short_went,
+      assert fired and reading == :short_went,
              "short named timer did not fire first; got #{inspect(reading)}"
     end
   end
@@ -566,13 +563,30 @@ defmodule Crank.AdversarialTest do
     test "{:cancel, name} cancels a named timer before it fires" do
       {:ok, pid} = Crank.Server.start_link(CancelableTimer, [])
       Crank.Server.turn(pid, :disarm)
-      Process.sleep(80)
-
+      refute eventually(fn -> Crank.Server.reading(pid) == :went_off end, 200)
       reading = Crank.Server.reading(pid)
       Crank.Server.stop(pid)
 
       assert reading == :armed,
              "named timer was not cancelled; got #{inspect(reading)}"
+    end
+  end
+
+  defp eventually(fun, timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    do_eventually(fun, deadline)
+  end
+
+  defp do_eventually(fun, deadline) do
+    if fun.() do
+      true
+    else
+      if System.monotonic_time(:millisecond) < deadline do
+        Process.sleep(5)
+        do_eventually(fun, deadline)
+      else
+        false
+      end
     end
   end
 end

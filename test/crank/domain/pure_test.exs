@@ -105,7 +105,7 @@ defmodule Crank.Domain.PureTest do
       end
       """)
 
-      assert probe.marker() == true
+      assert apply(probe, :marker, []) == true
     after
       :code.purge(Crank.Domain.PureTest.MarkerProbe)
       :code.delete(Crank.Domain.PureTest.MarkerProbe)
