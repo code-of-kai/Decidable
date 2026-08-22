@@ -144,26 +144,36 @@ defmodule Crank.Server do
   end
 
   @typedoc """
-  Domain snapshot from `Crank.snapshot/1`, or that map plus shell `pending`
-  from `snapshot/1`. Resume accepts both; missing `pending` starts empty.
+  Live `snapshot/1` output: domain keys plus shell `pending`.
   """
-  @type snapshot ::
-          Crank.snapshot()
-          | %{
-              module: module(),
-              state: term(),
-              memory: term(),
-              visit_seq: non_neg_integer(),
-              engine: :running | {:off, term()},
-              pending: map()
-            }
+  @type snapshot :: %{
+          module: module(),
+          state: term(),
+          memory: term(),
+          visit_seq: non_neg_integer(),
+          engine: :running | {:off, term()},
+          pending: map()
+        }
+
+  @typedoc """
+  Resume input. Domain keys `module`/`state`/`memory` are required.
+  `visit_seq`, `engine`, and shell `pending` may be omitted.
+  """
+  @type resume_snapshot :: %{
+          required(:module) => module(),
+          required(:state) => term(),
+          required(:memory) => term(),
+          optional(:visit_seq) => non_neg_integer(),
+          optional(:engine) => :running | {:off, term()},
+          optional(:pending) => map()
+        }
 
   @doc """
   Starts a supervised process from a snapshot. Skips `c:Crank.start/1`,
   re-arms the resumed state's wants (consulting the journal when one is
   given), emits `[:crank, :resume]` telemetry.
   """
-  @spec resume(snapshot(), keyword()) :: on_start()
+  @spec resume(resume_snapshot(), keyword()) :: on_start()
   def resume(%{module: module, state: _, memory: _} = snapshot, opts \\ []) do
     {name, extras, gen_opts} = split_opts(opts, module)
     do_start({:resume, snapshot, extras}, name, gen_opts)
@@ -367,7 +377,7 @@ defmodule Crank.Server.Adapter do
     extras = normalize_extras(extras, module)
     apply_mode_a_heap_cap!(extras.resource_limits)
     pending = restore_pending(snapshot)
-    machine = Crank.resume(Map.delete(snapshot, :pending))
+    machine = Crank.resume(domain_snapshot(snapshot))
 
     case machine.engine do
       {:off, reason} ->
@@ -412,9 +422,14 @@ defmodule Crank.Server.Adapter do
     }
   end
 
-  @spec restore_pending(Crank.Server.snapshot()) :: map()
+  @spec restore_pending(Crank.Server.resume_snapshot()) :: map()
   defp restore_pending(%{pending: pending}) when is_map(pending), do: pending
   defp restore_pending(_), do: %{}
+
+  @spec domain_snapshot(Crank.Server.resume_snapshot()) :: Crank.resume_snapshot()
+  defp domain_snapshot(snapshot) do
+    Map.take(snapshot, [:module, :state, :memory, :visit_seq, :engine])
+  end
 
   # Mode A only: heap cap applies to gen_statem itself when `turn_timeout`
   # is not set. In Mode B the cap is applied to the worker task at spawn

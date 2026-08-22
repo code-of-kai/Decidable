@@ -2,7 +2,6 @@ defmodule Crank.Server.DurableTest do
   use ExUnit.Case, async: true
 
   alias Crank.Clock.Manual
-  alias Crank.Clock.Native
   alias Crank.Journal
   alias Crank.Recovery.Store
   alias Crank.Recovery.Store.ETS
@@ -72,6 +71,11 @@ defmodule Crank.Server.DurableTest do
 
     @impl true
     def turn(_event, _state, memory), do: {:stay, memory}
+  end
+
+  defmodule FixedNative do
+    def unix_ms(_), do: 0
+    def monotonic(_), do: 0
   end
 
   defmodule NativeFire do
@@ -1071,18 +1075,19 @@ defmodule Crank.Server.DurableTest do
     }
 
     want = {:after, 30, :tick}
-    now = Crank.Clock.unix_ms({Native, nil})
 
     intent = %{
       id: Journal.effect_id(id, 0, want),
       want: want,
-      due_at: now + 200,
+      due_at: 30,
       delivery: :on_transition
     }
 
     assert {:ok, 1} = Store.commit(store, id, 0, Store.snapshot!(snap), [intent])
-    pid = start!(store, id, NativeFire, [], name)
-    assert eventually(fn -> Crank.Server.reading(pid) == :done end, 2_000)
+    pid = start!(store, id, NativeFire, [], name, clock: {FixedNative, nil})
+    {_state, data} = :sys.get_state(pid)
+    assert data.armed.anonymous === intent.id
+    assert eventually(fn -> Crank.Server.reading(pid) == :done end, 1_000)
 
     assert {:ok, 2, %{state: :done, visit_seq: 1}, []} = Store.load(store, id)
     :ok = Crank.Server.stop(pid)
