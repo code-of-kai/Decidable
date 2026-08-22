@@ -1076,14 +1076,15 @@ defmodule Crank.Server.DurableTest do
     intent = %{
       id: Journal.effect_id(id, 0, want),
       want: want,
-      due_at: now + 40,
+      due_at: now + 200,
       delivery: :on_transition
     }
 
     assert {:ok, 1} = Store.commit(store, id, 0, Store.snapshot!(snap), [intent])
     pid = start!(store, id, NativeFire, [], name)
-    assert eventually(fn -> Crank.Server.reading(pid) == :done end, 1_000)
-    assert {:ok, _v, %{state: :done}, []} = Store.load(store, id)
+    assert eventually(fn -> Crank.Server.reading(pid) == :done end, 2_000)
+
+    assert {:ok, 2, %{state: :done, visit_seq: 1}, []} = Store.load(store, id)
     :ok = Crank.Server.stop(pid)
   end
 

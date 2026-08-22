@@ -228,15 +228,16 @@ defmodule Crank.Server.Durable.TransactionTest do
   test "ALO dispatch raise/throw/exit leaves the pre-dispatch version with the live intent" do
     Enum.each(
       [
-        fn -> raise "alo boom" end,
-        fn -> throw(:alo_nope) end,
-        fn -> exit(:alo_nope) end
+        {:error, %RuntimeError{message: "alo boom"}, fn -> raise "alo boom" end},
+        {:throw, :alo_nope, fn -> throw(:alo_nope) end},
+        {:exit, :alo_nope, fn -> exit(:alo_nope) end}
       ],
-      fn boom ->
+      fn {kind, reason, boom} ->
         first = alo(0, {:send, :mailbox, :a})
         {store, base} = persist([first])
 
-        catch_crash(fn -> Transaction.drain_immediate(store, base, fn _ -> boom.() end) end)
+        assert {^kind, ^reason} =
+                 crash_dispatch(store, base, fn _ -> boom.() end)
 
         assert {:ok, 1, _snap, [^first]} = Store.load(store, :door)
       end
@@ -246,27 +247,28 @@ defmodule Crank.Server.Durable.TransactionTest do
   test "AMO dispatch raise/throw/exit keeps the claim committed and the intent absent" do
     Enum.each(
       [
-        fn -> raise "amo boom" end,
-        fn -> throw(:amo_nope) end,
-        fn -> exit(:amo_nope) end
+        {:error, %RuntimeError{message: "amo boom"}, fn -> raise "amo boom" end},
+        {:throw, :amo_nope, fn -> throw(:amo_nope) end},
+        {:exit, :amo_nope, fn -> exit(:amo_nope) end}
       ],
-      fn boom ->
+      fn {kind, reason, boom} ->
         first = amo(0, {:send, :mailbox, :a})
         {store, base} = persist([first])
 
-        catch_crash(fn -> Transaction.drain_immediate(store, base, fn _ -> boom.() end) end)
+        assert {^kind, ^reason} =
+                 crash_dispatch(store, base, fn _ -> boom.() end)
 
         assert {:ok, 2, _snap, []} = Store.load(store, :door)
       end
     )
   end
 
-  defp catch_crash(fun) do
-    fun.()
+  defp crash_dispatch(store, base, dispatch) do
+    Transaction.drain_immediate(store, base, dispatch)
+    flunk("expected dispatch to crash")
   rescue
-    _ -> :ok
+    e -> {:error, e}
   catch
-    :throw, _ -> :ok
-    :exit, _ -> :ok
+    kind, reason when kind in [:throw, :exit] -> {kind, reason}
   end
 end
