@@ -265,7 +265,7 @@ defmodule Crank.Server.DurableTest do
 
     def load(%{inner: inner}, id), do: Store.ETS.load(inner, id)
 
-    def commit(%{inner: inner, min_expected: min}, id, expected, snapshot, pending)
+    def commit(%{min_expected: min}, id, expected, snapshot, pending)
         when is_integer(min) and expected >= min do
       _ = {id, snapshot, pending}
       {:error, :conflict}
