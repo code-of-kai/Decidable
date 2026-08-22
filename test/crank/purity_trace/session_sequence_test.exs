@@ -436,6 +436,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
         end)
 
       assert_original_function_clause(raised)
+      assert_stack_origin(raised, :compute_deadline)
       assert counts.creates == 1
       assert counts.destroys == 1
       [worker] = spawned
@@ -720,7 +721,8 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     receive do
       {:DOWN, ^ref, :process, ^collector, _} -> :ok
     after
-      1_000 -> :ok
+      1_000 ->
+        flunk("spawn collector #{inspect(collector)} did not confirm DOWN after kill")
     end
   end
 
