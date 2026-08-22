@@ -112,6 +112,15 @@ defmodule Crank.Server.EffectPlanTest do
     end
   end
 
+  test "plan_turn rejects a non-map ctx with the exact map error" do
+    live = intent(0, {:send, :mailbox, :held})
+    base = {:door, 1, snap(0), [live]}
+
+    assert_raise ArgumentError, ~r/EffectPlan ctx must be a map/, fn ->
+      EffectPlan.plan_turn(base, crank(1, []), :none, :not_a_map)
+    end
+  end
+
   test "plan_create rejects a map; extras on %Crank{} are not in the snapshot" do
     assert_raise ArgumentError, ~r/%Crank\{\}/, fn ->
       EffectPlan.plan_create(:not_found, :door, snap(0), %{})
