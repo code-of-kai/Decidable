@@ -13,7 +13,7 @@ defmodule Crank.PurityTrace.Session do
   @flush_timeout_ms 5_000
 
   @spec trace((-> term()), keyword()) :: Crank.PurityTrace.result()
-  def trace(fun, opts \\ []) when is_function(fun, 0) do
+  def trace(fun, opts) when is_function(fun, 0) do
     timeout = Keyword.get(opts, :timeout, @default_timeout)
     max_heap_bytes = Keyword.get(opts, :max_heap_size, @default_max_heap_size_bytes)
     forbidden = Keyword.get(opts, :forbidden_modules, PurityTrace.default_forbidden_targets())
