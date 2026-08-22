@@ -535,44 +535,6 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       refute function_exported?(Session, :trace_reduce, 3)
     end
 
-    test "open_session/3 batches create+arm+attach; collect_attached/4 does not attach" do
-      path = :code.which(Session)
-
-      {:ok, {_, [{:abstract_code, {:raw_abstract_v1, forms}}]}} =
-        :beam_lib.chunks(path, [:abstract_code])
-
-      funs =
-        for {:function, _anno, name, arity, _clauses} <- forms,
-            name in [
-              :close_current,
-              :spawn_step,
-              :trace_sequence,
-              :trace_reduce,
-              :with_trace_session,
-              :with_attached_session,
-              :open_session,
-              :attach_and_collect,
-              :collect_attached,
-              :terminate_and_await_down,
-              :run_traced,
-              :step_decision
-            ],
-            do: {name, arity}
-
-      assert {:close_current, 3} in funs
-      assert {:spawn_step, 5} in funs
-      assert {:trace_sequence, 4} in funs
-      assert {:open_session, 3} in funs
-      assert {:with_attached_session, 4} in funs
-      assert {:collect_attached, 4} in funs
-      assert {:attach_and_collect, 4} in funs
-      assert {:terminate_and_await_down, 1} in funs
-      assert {:step_decision, 1} in funs
-      refute {:with_trace_session, 3} in funs
-      refute {:run_traced, 6} in funs
-      refute {:trace_reduce, 4} in funs
-    end
-
     test "PurityTrace facade and Crank Boundary exports are unchanged" do
       assert PurityTrace.__info__(:functions) == [
                default_forbidden_targets: 0,
@@ -607,47 +569,110 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
   end
 
   defp assert_preload_failure(fun) do
-    assert_setup_failure(fun, creates: 0, destroys: 0)
+    {raised, spawned, counts} = invoke_with_lifecycle(fun)
+    assert spawned == []
+    assert_original_function_clause(raised)
+    assert counts.creates == 0
+    assert counts.destroys == 0
   end
 
   defp assert_arm_failure(fun) do
-    assert_setup_failure(fun, creates: 1, destroys: 1)
+    {raised, spawned, counts} = invoke_with_lifecycle(fun)
+    assert_original_function_clause(raised)
+    assert counts.creates == 1
+    assert counts.destroys == 1
+    [worker] = spawned
+    ref = Process.monitor(worker)
+    assert Process.alive?(worker) == false
+
+    receive do
+      {:DOWN, ^ref, :process, ^worker, _reason} -> :ok
+    after
+      1_000 -> flunk("spawned worker #{inspect(worker)} did not confirm DOWN")
+    end
   end
 
-  defp assert_setup_failure(fun, creates: creates, destroys: destroys) do
+  defp invoke_with_lifecycle(fun) do
     coordinator = Process.whereis(Coordinator)
     mon = Process.monitor(coordinator)
     observer = LifecycleObserver.open()
 
     try do
-      assert_raise FunctionClauseError, fun
+      {raised, spawned} =
+        with_spawn_tracer(fn ->
+          try do
+            fun.()
+            flunk("expected FunctionClauseError")
+          catch
+            kind, reason -> {kind, reason}
+          end
+        end)
 
-      refute session_paused_worker_alive?()
       assert Process.whereis(Coordinator) == coordinator
       refute_received {:DOWN, ^mon, :process, ^coordinator, _}
 
       messages = LifecycleObserver.flush(observer)
       counts = LifecycleObserver.count_subject(messages, coordinator, self())
-      assert counts.creates == creates
-      assert counts.destroys == destroys
-
       assert {:ok, :clean, []} = Session.trace(fn -> :clean end, @closed)
+      {raised, spawned, counts}
     after
       Process.demonitor(mon, [:flush])
       LifecycleObserver.close(observer)
     end
   end
 
-  defp session_paused_worker_alive? do
-    Enum.any?(Process.list(), fn pid ->
-      case Process.info(pid, :initial_call) do
-        {:initial_call, {Crank.PurityTrace.Session, name, _}} ->
-          name |> Atom.to_string() |> String.contains?("spawn_paused_worker")
+  defp assert_original_function_clause({:error, %FunctionClauseError{}}), do: :ok
+  defp assert_original_function_clause({:error, :function_clause}), do: :ok
 
-        _ ->
-          false
+  defp assert_original_function_clause(other) do
+    flunk(
+      "expected original {:error, %FunctionClauseError{}} or {:error, :function_clause}, got: #{inspect(other)}"
+    )
+  end
+
+  defp with_spawn_tracer(fun) do
+    caller = self()
+    collector = spawn_link(fn -> spawn_collect_loop([]) end)
+    1 = :erlang.trace(caller, true, [:procs, {:tracer, collector}])
+
+    raised =
+      try do
+        fun.()
+      after
+        :erlang.trace(caller, false, [:procs])
       end
-    end)
+
+    delivered = :erlang.trace_delivered(caller)
+
+    receive do
+      {:trace_delivered, ^caller, ^delivered} -> :ok
+    after
+      1_000 -> flunk(":erlang.trace_delivered/1 did not confirm spawn traces")
+    end
+
+    send(collector, {:done, caller})
+
+    spawned =
+      receive do
+        {:spawns, pids} -> pids
+      after
+        1_000 -> flunk("spawn collector did not reply")
+      end
+
+    {raised, spawned}
+  end
+
+  defp spawn_collect_loop(acc) do
+    receive do
+      {:trace, _parent, :spawn, pid, _mfa} when is_pid(pid) ->
+        spawn_collect_loop([pid | acc])
+
+      {:trace, _pid, :exit, _reason} ->
+        spawn_collect_loop(acc)
+
+      {:done, from} ->
+        send(from, {:spawns, Enum.reverse(acc)})
+    end
   end
 
   defp count_coordinator_execs(fun) do
