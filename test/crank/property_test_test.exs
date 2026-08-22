@@ -6,10 +6,15 @@ defmodule Crank.PropertyTestTest do
   brief: pure-machine pass, impure-machine fail with structured error,
   StreamData-shrinking minimal-input snapshot, and `:allow` opt suppression.
   """
-  use ExUnit.Case, async: true
+  # Runtime tracing serialises on `Crank.PurityTrace.Coordinator`. Parallel
+  # cases queue on that GenServer and trip a finite ExUnit timeout even at
+  # small run counts; same contract as `Crank.Property.ExamplesPurityTest`.
+  use ExUnit.Case, async: false
   use ExUnitProperties
 
   import Crank.PropertyTest
+
+  @runs String.to_integer(System.get_env("CRANK_PROP_RUNS", "100"))
 
   # ── Pure-machine fixture (uses an existing example) ──────────────────────
 
@@ -37,17 +42,16 @@ defmodule Crank.PropertyTestTest do
     end
   end
 
-  # Property tests funnel every iteration through `Crank.PurityTrace.Coordinator`
-  # (the GenServer that serialises BEAM trace API calls for thread-safety).
-  # Under parallel async ExUnit and slow CI runners, the per-iteration overhead
-  # adds up — bump the per-test ExUnit timeout from the default 60s to 180s so
-  # a slow runner has headroom. Local runs typically complete in under 2s.
-  @tag timeout: 180_000
+  # Tracing cost is proportional to `@runs * sequence length`. Do not cap
+  # the ExUnit timeout: a 180_000ms tag loses under load at hardcoded
+  # `max_runs: 50` (~191s). Honour `CRANK_PROP_RUNS` like the rest of
+  # `mix test.prop`. Keep `max_length: 30` (do not shrink coverage).
+  @tag timeout: :infinity
   property "Turnstile is pure under any random event sequence" do
     check all(
             events <-
               list_of(StreamData.member_of([:coin, :push]), max_length: 30),
-            max_runs: 50
+            max_runs: @runs
           ) do
       machine = Crank.new(Crank.Examples.Turnstile)
       assert %Crank{} = assert_pure_turn(machine, events, timeout: 2_000)
