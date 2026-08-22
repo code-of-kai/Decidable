@@ -205,12 +205,21 @@ defmodule Crank.Server.Durable.AdapterSyncClockTest do
     assert :waiting = Crank.Server.turn(pid, :arm)
     {_state, data} = :sys.get_state(pid)
     assert data.armed == %{anonymous: nil, named: %{}}
+
+    native_name = :"native_#{name}"
+    native = start!(ETS.new(), {:native, id}, Wait, [], native_name, [])
+    assert :waiting = Crank.Server.turn(native, :arm)
+
     Process.sleep(20)
+    assert Crank.Server.reading(pid) == :waiting
+    assert Crank.Server.reading(native) == :expired
+    assert :ok = Crank.Server.sync_clock(pid)
     assert Crank.Server.reading(pid) == :waiting
     Manual.advance(manual, 5)
     assert :ok = Crank.Server.sync_clock(pid)
     assert Crank.Server.reading(pid) == :expired
     :ok = Crank.Server.stop(pid)
+    :ok = Crank.Server.stop(native)
   end
 
   test "blocked due callback: no sync_clock reply until :next is consumed", %{
