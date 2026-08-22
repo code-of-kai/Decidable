@@ -1,4 +1,6 @@
 defmodule Mix.Tasks.Crank.Gen.Config do
+  use Boundary, classify_to: Crank.Mix
+
   @shortdoc "Wires Crank into a project's .credo.exs and Boundary config"
 
   @moduledoc """

@@ -17,6 +17,12 @@ defmodule Crank.Snapshot do
   boundary so replayed visits are suppressed and post-snapshot visits fire.
   """
 
+  use Boundary,
+    top_level?: true,
+    type: :strict,
+    deps: [Crank, Crank.Persistence],
+    exports: [Payload, Plain]
+
   @type version :: pos_integer()
   @type dumped :: {version(), term()}
 

@@ -64,6 +64,12 @@ defmodule Crank.Server do
   `{:global, term}`, and `{:local, atom}` are used as-is.
   """
 
+  use Boundary,
+    top_level?: true,
+    type: :strict,
+    deps: [Crank, Crank.Recovery, Crank.Turns],
+    exports: [Turns, EffectPlan, EffectProtocol]
+
   @typedoc "A pid, registered name, or `{name, node}` tuple."
   @type server :: GenServer.server()
 

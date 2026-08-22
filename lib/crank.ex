@@ -5,6 +5,32 @@ defmodule Crank do
   runs the same callbacks inside `:gen_statem`. See the README for the guide.
   """
 
+  use Boundary,
+    type: :relaxed,
+    deps: [],
+    exports: [
+      Application,
+      BoundaryIntegration,
+      Check.Blacklist,
+      Check.CompileTime,
+      Domain.Pure,
+      Errors,
+      Errors.Catalog,
+      Errors.Violation,
+      Journal,
+      Journal.ETS,
+      Clock,
+      Clock.Manual,
+      Clock.Native,
+      PropertyTest,
+      PurityTrace,
+      StoppedError,
+      Suppressions,
+      Transitions,
+      Typing,
+      Wants
+    ]
+
   alias Crank.Domain.Pure
   alias Crank.Typing
 

@@ -1,4 +1,6 @@
 defmodule Mix.Tasks.Crank.Check do
+  use Boundary, classify_to: Crank.Mix
+
   @shortdoc "Runs the full Crank purity-enforcement gate"
 
   @moduledoc """

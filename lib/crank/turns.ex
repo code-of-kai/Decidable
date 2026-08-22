@@ -75,6 +75,8 @@ defmodule Crank.Turns do
   sagas are their own machine modules.
   """
 
+  use Boundary, top_level?: true, type: :strict, deps: [Crank]
+
   alias Crank.Turns
 
   @typedoc "A step's unique identifier within the descriptor."

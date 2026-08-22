@@ -1,4 +1,6 @@
 defmodule Mix.Tasks.Compile.Crank do
+  use Boundary, classify_to: Crank.Mix
+
   @moduledoc """
   Mix compiler that runs Boundary's topology check and emits Crank-formatted
   diagnostics carrying `CRANK_DEP_*` codes.
@@ -243,7 +245,8 @@ defmodule Mix.Tasks.Compile.Crank do
 
   defp location_file(_), do: nil
 
-  defp location_position(%Crank.Errors.Violation{location: %{line: line}}) when is_integer(line) do
+  defp location_position(%Crank.Errors.Violation{location: %{line: line}})
+       when is_integer(line) do
     line
   end
 
@@ -251,6 +254,7 @@ defmodule Mix.Tasks.Compile.Crank do
 
   defp format_message(%Crank.Errors.Violation{} = violation) do
     short = violation.context || "topology violation"
+
     "[#{violation.code}] #{short}\n  Fix: #{violation.fix.category}\n  See: #{violation.fix.doc_url}"
   end
 
