@@ -21,7 +21,8 @@ defmodule Crank.Errors.Catalog do
           required(:code) => binary(),
           required(:rule) => atom(),
           required(:severity) => :error | :warning,
-          required(:layer) => :static_call_site | :static_topology | :runtime | :type | :meta | :setup,
+          required(:layer) =>
+            :static_call_site | :static_topology | :runtime | :type | :meta | :setup,
           required(:short) => binary(),
           required(:doc_url) => binary(),
           required(:fix_category) => binary()
@@ -85,7 +86,8 @@ defmodule Crank.Errors.Catalog do
       severity: :error,
       layer: :runtime,
       short: "Runtime trace observed impure call via helper (transitive impurity).",
-      fix_category: "remove the impurity from the helper or move it behind a Crank.Domain.Pure marker"
+      fix_category:
+        "remove the impurity from the helper or move it behind a Crank.Domain.Pure marker"
     },
 
     # ── Phase 1.4 — topology violations (Boundary) ──────────────────────────
@@ -120,7 +122,8 @@ defmodule Crank.Errors.Catalog do
       rule: :memory_field_unknown,
       severity: :error,
       layer: :type,
-      short: "Struct-update or struct-literal references a field not declared in the memory struct.",
+      short:
+        "Struct-update or struct-literal references a field not declared in the memory struct.",
       fix_category: "add the field to defstruct, or remove the reference"
     },
     %{
@@ -207,7 +210,8 @@ defmodule Crank.Errors.Catalog do
       severity: :error,
       layer: :meta,
       short: "`# crank-allow:` references a code that this layer cannot suppress.",
-      fix_category: "use the correct suppression mechanism for this layer (Boundary config or `:allow` opt)"
+      fix_category:
+        "use the correct suppression mechanism for this layer (Boundary config or `:allow` opt)"
     },
 
     # ── Phase 4.6 / 4.7 — setup violations ──────────────────────────────────

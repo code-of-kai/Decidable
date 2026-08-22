@@ -14,7 +14,16 @@ defmodule Crank.Errors.CatalogTest do
         assert String.starts_with?(entry.code, "CRANK_")
         assert is_atom(entry.rule)
         assert entry.severity in [:error, :warning]
-        assert entry.layer in [:static_call_site, :static_topology, :runtime, :type, :meta, :setup]
+
+        assert entry.layer in [
+                 :static_call_site,
+                 :static_topology,
+                 :runtime,
+                 :type,
+                 :meta,
+                 :setup
+               ]
+
         assert is_binary(entry.short)
         assert is_binary(entry.fix_category)
         assert String.starts_with?(entry.doc_url, "https://hexdocs.pm/crank/")

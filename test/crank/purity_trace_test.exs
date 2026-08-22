@@ -165,7 +165,6 @@ defmodule Crank.PurityTraceTest do
         :telemetry.detach("test-flush-#{inspect(ref)}")
       end
     end
-
   end
 
   # ── Gate 4: non-termination ───────────────────────────────────────────────
@@ -214,6 +213,7 @@ defmodule Crank.PurityTraceTest do
       elapsed = :erlang.monotonic_time(:millisecond) - started_at
 
       assert {:resource_exhausted, :timeout, _trace} = result
+
       assert elapsed < 5_000,
              "expected timeout within ~200ms + overhead, took #{elapsed}ms — relative-per-message timeout regression?"
     end

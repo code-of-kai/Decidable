@@ -19,6 +19,7 @@ defmodule Crank.TurnsTest do
     @impl true
     def turn(:go, :live, memory), do: {:next, :running, memory}
     def turn(:bump, _state, memory), do: {:stay, %{memory | value: memory.value + 1}}
+
     def turn({:stop, reason}, state, memory) when state in [:live, :running] do
       {:stop, reason, memory}
     end
@@ -32,7 +33,7 @@ defmodule Crank.TurnsTest do
     def start(_), do: {:ok, :idle, %{}}
 
     @impl true
-    def turn(:boom, :idle, _memory), do: raise "user bug in turn/3"
+    def turn(:boom, :idle, _memory), do: raise("user bug in turn/3")
     def turn(_event, _state, memory), do: {:stay, memory}
   end
 
@@ -301,11 +302,15 @@ defmodule Crank.TurnsTest do
       {:ok, results} =
         Turns.new()
         |> Turns.turn(:a, m, :unlock)
-        |> Turns.turn(:b, fn prior ->
-          # At this point prior contains :a only, not :b
-          assert Map.keys(prior) == [:a]
-          m
-        end, :unlock)
+        |> Turns.turn(
+          :b,
+          fn prior ->
+            # At this point prior contains :a only, not :b
+            assert Map.keys(prior) == [:a]
+            m
+          end,
+          :unlock
+        )
         |> Turns.apply()
 
       assert results.a.state == :unlocked

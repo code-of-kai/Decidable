@@ -156,12 +156,18 @@ defmodule Crank.Check.CompileTimeTest do
       end
       """
 
-      path = Path.join(System.tmp_dir!(), "crank_suppression_test_#{:erlang.unique_integer([:positive])}.ex")
+      path =
+        Path.join(
+          System.tmp_dir!(),
+          "crank_suppression_test_#{:erlang.unique_integer([:positive])}.ex"
+        )
+
       File.write!(path, module_source)
 
       try do
         modules = Code.compile_file(path)
         assert is_list(modules)
+
         assert {CompileTimeTest.SuppressedImpurity, _bytecode} =
                  Enum.find(modules, fn {m, _} -> m == CompileTimeTest.SuppressedImpurity end)
       after
@@ -196,7 +202,9 @@ defmodule Crank.Check.CompileTimeTest do
       end
       """
 
-      path = Path.join(System.tmp_dir!(), "crank_meta_test_#{:erlang.unique_integer([:positive])}.ex")
+      path =
+        Path.join(System.tmp_dir!(), "crank_meta_test_#{:erlang.unique_integer([:positive])}.ex")
+
       File.write!(path, module_source)
 
       try do
@@ -225,7 +233,9 @@ defmodule Crank.Check.CompileTimeTest do
       end
       """
 
-      path = Path.join(System.tmp_dir!(), "crank_meta_test_#{:erlang.unique_integer([:positive])}.ex")
+      path =
+        Path.join(System.tmp_dir!(), "crank_meta_test_#{:erlang.unique_integer([:positive])}.ex")
+
       File.write!(path, module_source)
 
       try do
@@ -278,7 +288,8 @@ defmodule Crank.Check.CompileTimeTest do
       end
       """
 
-      assert {{:module, CompileTimeTest.OnlyTurnIsChecked, _, _}, _} = Code.eval_string(module_source)
+      assert {{:module, CompileTimeTest.OnlyTurnIsChecked, _, _}, _} =
+               Code.eval_string(module_source)
     after
       :code.purge(CompileTimeTest.OnlyTurnIsChecked)
       :code.delete(CompileTimeTest.OnlyTurnIsChecked)

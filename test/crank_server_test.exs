@@ -257,7 +257,8 @@ defmodule Crank.ServerTest do
       {:ok, pid} = Crank.Server.start_link(Door, [])
       Crank.Server.turn(pid, :unlock)
 
-      assert_received {^ref, %{module: Door, from: :locked, to: :unlocked, event: :unlock, memory: _}}
+      assert_received {^ref,
+                       %{module: Door, from: :locked, to: :unlocked, event: :unlock, memory: _}}
 
       :telemetry.detach(handler_id)
       Crank.Server.stop(pid)

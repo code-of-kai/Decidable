@@ -118,7 +118,10 @@ defmodule Crank.Integration.PurityE2ETest do
     dir = unique_dir("crank_purity_e2e_suppressed")
     File.mkdir_p!(Path.join(dir, "lib"))
 
-    File.write!(Path.join(dir, "mix.exs"), basic_mix_exs(:test_app_purity_e2e_suppressed, crank_root))
+    File.write!(
+      Path.join(dir, "mix.exs"),
+      basic_mix_exs(:test_app_purity_e2e_suppressed, crank_root)
+    )
 
     File.write!(Path.join([dir, "lib", "suppressed.ex"]), """
     defmodule SuppressedMachine do

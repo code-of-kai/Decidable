@@ -136,7 +136,8 @@ defmodule Crank.BoundaryIntegration do
   `Mix.Task.Compiler.Diagnostic`.
   """
   @spec translate_unclassified(module(), Boundary.ref()) :: Errors.Violation.t()
-  def translate_unclassified(helper, domain_reference) when is_atom(helper) and is_map(domain_reference) do
+  def translate_unclassified(helper, domain_reference)
+      when is_atom(helper) and is_map(domain_reference) do
     Errors.build("CRANK_DEP_002",
       location: %{
         file: Map.get(domain_reference, :file),
@@ -241,6 +242,7 @@ defmodule Crank.BoundaryIntegration do
 
   defp context_for_reference(info, "CRANK_DEP_003") do
     target_app = Map.get(info, :target_app)
+
     "Domain boundary #{inspect(Map.get(info, :from_boundary))} calls third-party app #{inspect(target_app)}, which is not classified in the Boundary config."
   end
 

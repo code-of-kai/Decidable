@@ -155,7 +155,9 @@ defmodule Crank.Typing do
         :ok
 
       [_ | _] = forbidden ->
-        raise Crank.Errors.to_compile_error(build_forbidden_violation(memory_module, forbidden, env))
+        raise Crank.Errors.to_compile_error(
+                build_forbidden_violation(memory_module, forbidden, env)
+              )
     end
   end
 
@@ -211,7 +213,8 @@ defmodule Crank.Typing do
     Enum.flat_map(args, &collect_forbidden_from_ast/1)
   end
 
-  defp collect_forbidden_from_ast({:ann_type, _, [_var, type]}), do: collect_forbidden_from_ast(type)
+  defp collect_forbidden_from_ast({:ann_type, _, [_var, type]}),
+    do: collect_forbidden_from_ast(type)
 
   defp collect_forbidden_from_ast(_), do: []
 

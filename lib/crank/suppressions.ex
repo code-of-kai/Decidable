@@ -221,13 +221,21 @@ defmodule Crank.Suppressions do
   defp finalize_with_reason(reason, after_reason, annotation_line, codes) do
     case consume_target_line(after_reason, annotation_line, @max_lookahead) do
       {:ok, suppressed_line, remaining} ->
-        build_suppression(codes, reason, annotation_line, suppressed_line, remaining, after_reason)
+        build_suppression(
+          codes,
+          reason,
+          annotation_line,
+          suppressed_line,
+          remaining,
+          after_reason
+        )
 
       :not_found ->
         meta = %{
           code: "CRANK_META_003",
           line: annotation_line,
-          message: "# crank-allow: annotation has no following code line within #{@max_lookahead} lines"
+          message:
+            "# crank-allow: annotation has no following code line within #{@max_lookahead} lines"
         }
 
         {:meta_violations, [meta], after_reason}
@@ -277,7 +285,8 @@ defmodule Crank.Suppressions do
 
   # Walk forward up to `remaining` lines looking for a non-blank, non-comment
   # line. Return its line number on success; `:not_found` on failure.
-  defp consume_target_line([{line_text, line_no} | rest], start_line, remaining) when remaining > 0 do
+  defp consume_target_line([{line_text, line_no} | rest], start_line, remaining)
+       when remaining > 0 do
     cond do
       blank?(line_text) ->
         consume_target_line(rest, start_line, remaining - 1)

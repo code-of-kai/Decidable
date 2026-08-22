@@ -144,8 +144,7 @@ defmodule Crank.PurityTrace do
 
   @typedoc "Layer-C suppression entry; `:reason` is required and non-empty."
   @type allow_entry ::
-          {module() | :_, atom() | :_, arity_or_wildcard(),
-           [reason: String.t()]}
+          {module() | :_, atom() | :_, arity_or_wildcard(), [reason: String.t()]}
 
   @typedoc "What `trace_pure/2` returns."
   @type result ::

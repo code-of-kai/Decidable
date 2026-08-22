@@ -81,7 +81,14 @@ if Code.ensure_loaded?(Credo.Check) and not Code.ensure_loaded?(Crank.Check.Turn
     # ── Visitor ─────────────────────────────────────────────────────────────
 
     # Only inspect defmodule blocks that `use Crank`.
-    defp visit({:defmodule, _meta, [_name, [do: body]]} = ast, issues, source_file, suppressions, meta, issue_meta) do
+    defp visit(
+           {:defmodule, _meta, [_name, [do: body]]} = ast,
+           issues,
+           source_file,
+           suppressions,
+           meta,
+           issue_meta
+         ) do
       if uses_crank?(body) do
         meta_issues = build_meta_issues(meta, issue_meta)
         new_issues = collect_turn_issues(body, source_file, suppressions, issue_meta)
@@ -106,14 +113,24 @@ if Code.ensure_loaded?(Credo.Check) and not Code.ensure_loaded?(Crank.Check.Turn
       Enum.flat_map(stmts, &collect_turn_issues(&1, source_file, suppressions, issue_meta))
     end
 
-    defp collect_turn_issues({:def, _meta, [{:turn, _, args}, [do: body]]}, source_file, suppressions, issue_meta)
+    defp collect_turn_issues(
+           {:def, _meta, [{:turn, _, args}, [do: body]]},
+           source_file,
+           suppressions,
+           issue_meta
+         )
          when length(args) == 3 do
       find_impure_calls(body, source_file, suppressions, issue_meta)
     end
 
     # Also walk `def` clauses inside `Crank.Domain.Pure` modules (every public
     # function in a domain-pure module is subject to the same blacklist).
-    defp collect_turn_issues({:def, _meta, [{_fun, _, _args}, [do: body]]}, source_file, suppressions, issue_meta) do
+    defp collect_turn_issues(
+           {:def, _meta, [{_fun, _, _args}, [do: body]]},
+           source_file,
+           suppressions,
+           issue_meta
+         ) do
       if Process.get(:__crank_domain_pure_walk__, false) do
         find_impure_calls(body, source_file, suppressions, issue_meta)
       else
@@ -130,7 +147,17 @@ if Code.ensure_loaded?(Credo.Check) and not Code.ensure_loaded?(Crank.Check.Turn
         Macro.prewalk(ast, [], fn node, acc ->
           case Blacklist.match_call(node) do
             {:violation, code, message, doc_url} ->
-              {node, accumulate(node, code, message, doc_url, acc, source_file, suppressions, issue_meta)}
+              {node,
+               accumulate(
+                 node,
+                 code,
+                 message,
+                 doc_url,
+                 acc,
+                 source_file,
+                 suppressions,
+                 issue_meta
+               )}
 
             nil ->
               {node, acc}
@@ -142,7 +169,12 @@ if Code.ensure_loaded?(Credo.Check) and not Code.ensure_loaded?(Crank.Check.Turn
 
     defp accumulate(node, code, message, doc_url, acc, source_file, suppressions, issue_meta) do
       line = call_line(node)
-      violation = Errors.build(code, location: %{file: source_file.filename, line: line}, fix_category: message)
+
+      violation =
+        Errors.build(code,
+          location: %{file: source_file.filename, line: line},
+          fix_category: message
+        )
 
       if Suppressions.suppressed?(violation, suppressions) do
         suppression = Map.get(suppressions, line)
