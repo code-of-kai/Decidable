@@ -79,6 +79,7 @@ defmodule Crank.Server.Durable.Runtime do
     raise ArgumentError, "Durable.Runtime unknown event type, got: #{inspect(type)}"
   end
 
+  @spec malformed(term(), term()) :: no_return()
   defp malformed(:internal, content) do
     raise ArgumentError,
           "Durable.Runtime actual :internal content is not " <>

@@ -143,12 +143,27 @@ defmodule Crank.Server do
     }
   end
 
+  @typedoc """
+  Domain snapshot from `Crank.snapshot/1`, or that map plus shell `pending`
+  from `snapshot/1`. Resume accepts both; missing `pending` starts empty.
+  """
+  @type snapshot ::
+          Crank.snapshot()
+          | %{
+              module: module(),
+              state: term(),
+              memory: term(),
+              visit_seq: non_neg_integer(),
+              engine: :running | {:off, term()},
+              pending: map()
+            }
+
   @doc """
   Starts a supervised process from a snapshot. Skips `c:Crank.start/1`,
   re-arms the resumed state's wants (consulting the journal when one is
   given), emits `[:crank, :resume]` telemetry.
   """
-  @spec resume(Crank.snapshot(), keyword()) :: on_start()
+  @spec resume(snapshot(), keyword()) :: on_start()
   def resume(%{module: module, state: _, memory: _} = snapshot, opts \\ []) do
     {name, extras, gen_opts} = split_opts(opts, module)
     do_start({:resume, snapshot, extras}, name, gen_opts)
@@ -162,7 +177,7 @@ defmodule Crank.Server do
   Named timeouts that outlive the arming state's `wants/2` live here.
   `Crank.snapshot/1` stays domain-only and omits `pending`.
   """
-  @spec snapshot(server(), timeout()) :: map()
+  @spec snapshot(server(), timeout()) :: snapshot()
   def snapshot(server, timeout \\ 5_000) do
     :gen_statem.call(server, :"$crank_snapshot", timeout)
   end
@@ -398,6 +413,7 @@ defmodule Crank.Server.Adapter do
     }
   end
 
+  @spec restore_pending(Crank.Server.snapshot()) :: map()
   defp restore_pending(%{pending: pending}) when is_map(pending), do: pending
   defp restore_pending(_), do: %{}
 

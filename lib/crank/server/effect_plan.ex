@@ -77,8 +77,8 @@ defmodule Crank.Server.EffectPlan do
   The first argument is `:not_found`. Visit 0 and `engine: :running` only.
   Does not infer create from visit 0 plus empty pending.
   """
-  @spec plan_create(:not_found, Store.machine_id(), Crank.t(), ctx()) :: plan()
-  def plan_create(:not_found, machine_id, %Crank{} = machine, ctx) when is_map(ctx) do
+  @spec plan_create(:not_found, Store.machine_id(), Crank.t(), term()) :: plan()
+  def plan_create(:not_found, machine_id, %Crank{} = machine, ctx) do
     snapshot = store_snapshot(machine)
     assert_create!(snapshot)
     folded = fold_and_unique!(machine.wants)
@@ -112,9 +112,9 @@ defmodule Crank.Server.EffectPlan do
     * off: do not read wants; drop timer / `:next`; keep send / telemetry
     * same/off reject forged module, visit, or state changes
   """
-  @spec plan_turn(base(), Crank.t(), cause(), ctx()) :: plan()
+  @spec plan_turn(base(), Crank.t(), cause(), term()) :: plan()
   def plan_turn({machine_id, version, snapshot, pending}, %Crank{} = new_machine, cause, ctx)
-      when is_integer(version) and version > 0 and is_map(ctx) do
+      when is_integer(version) and version > 0 do
     snapshot = Store.snapshot!(snapshot)
     {snapshot, pending} = store_row!(machine_id, snapshot, pending)
     new_snapshot = store_snapshot(new_machine)
@@ -251,11 +251,13 @@ defmodule Crank.Server.EffectPlan do
           "EffectPlan.plan_turn same-visit/off rejects state change, got #{inspect(old.state)} -> #{inspect(new.state)}"
   end
 
+  @spec raise_frontier(term(), term()) :: no_return()
   defp raise_frontier(previous, visit) do
     raise ArgumentError,
           "EffectPlan.plan_turn visit frontier allows same, visit+1, or same-visit off, got previous_visit: #{inspect(previous)}, visit_seq: #{inspect(visit)}"
   end
 
+  @spec fold_and_unique!(term()) :: list()
   defp fold_and_unique!(wants) do
     folded = wants |> wants!() |> fold_wants()
 
@@ -269,6 +271,8 @@ defmodule Crank.Server.EffectPlan do
     folded
   end
 
+  @dialyzer {:nowarn_function, wants!: 1}
+  @spec wants!(term()) :: list()
   defp wants!(wants) when is_list(wants), do: wants
 
   defp wants!(other) do
@@ -415,6 +419,7 @@ defmodule Crank.Server.EffectPlan do
     delivery
   end
 
+  @spec ctx_now_ms(term()) :: integer() | nil
   defp ctx_now_ms(ctx) when is_map(ctx) do
     if Map.has_key?(ctx, :now) do
       raise ArgumentError, "EffectPlan ctx.now_ms is the clock key, not :now"

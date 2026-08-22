@@ -441,7 +441,8 @@ defmodule Crank do
       iex> Crank.resume(snap).state
       :unlocked
   """
-  @spec resume(snapshot()) :: t()
+  @spec resume(snapshot() | %{module: module(), state: term(), memory: term(), pending: map()}) ::
+          t()
   def resume(%{module: _module, state: _state, memory: _memory} = snap) do
     hydrate(snap)
   end

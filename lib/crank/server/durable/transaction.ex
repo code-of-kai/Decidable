@@ -3,15 +3,11 @@ defmodule Crank.Server.Durable.Transaction do
   # Internal Durable CAS/drain. Not a public Boundary export.
 
   alias Crank.Recovery.Store
+  alias Crank.Server.EffectPlan
   alias Crank.Server.EffectProtocol
 
   @type base :: EffectProtocol.base()
-  @type plan :: %{
-          machine_id: Store.machine_id(),
-          expected_version: Store.version(),
-          snapshot: Store.snapshot(),
-          next_pending: [Store.intent()]
-        }
+  @type plan :: EffectPlan.plan() | EffectProtocol.claim() | EffectProtocol.complete()
   @type conflict :: {:shutdown, {:crank_store_conflict, Store.machine_id(), Store.version()}}
   @type store_error ::
           {:error, {:crank_store_error, Store.machine_id(), term()}}
@@ -120,10 +116,11 @@ defmodule Crank.Server.Durable.Transaction do
 
   defp claim_amo(store, base, id, dispatch) do
     plan = EffectProtocol.plan_claim_amo(base, id)
+    execute = plan.execute
 
     case commit_entry(store, plan) do
       {:ok, next} ->
-        dispatch.(plan.execute)
+        dispatch.(execute)
         drain_immediate(store, next, dispatch)
 
       other ->

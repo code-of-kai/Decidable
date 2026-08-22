@@ -36,7 +36,7 @@ defmodule Crank.MixProject do
 
   defp dialyzer do
     [
-      plt_add_apps: [:mix, :ex_unit, :credo],
+      plt_add_apps: [:mix, :ex_unit, :credo, :boundary],
       flags: [:error_handling, :unknown],
       ignore_warnings: ".dialyzer_ignore.exs"
     ]
