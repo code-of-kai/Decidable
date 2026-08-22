@@ -18,8 +18,8 @@ defmodule Crank.PurityTrace.Coordinator do
   # one entry. Arm/attach after session_create commits :releasing with the
   # original error before cleanup. One release transition kills the current
   # worker then session_destroy: true drops and replies; false drops with
-  # {:error, :session_already_gone}; a caught destroy keeps :release_failed
-  # for retry. exec/2 keeps its 30s default and is refused while owned.
+  # {:error, :session_already_gone}; a caught destroy keeps :retry_wait
+  # with one timer. exec/2 keeps its 30s default and is refused while owned.
 
   use GenServer
 
@@ -45,39 +45,49 @@ defmodule Crank.PurityTrace.Coordinator do
     end
   end
 
-  @spec open(reference(), pid(), pid(), [term()], pid()) ::
+  @spec open(pid(), reference(), pid(), pid(), [term()], pid()) ::
           {:ok, term(), pos_integer()}
           | {:raise, atom(), term(), list()}
           | {:error, term()}
-  def open(op_ref, guardian, tracer, forbidden, worker)
-      when is_reference(op_ref) and is_pid(guardian) and is_pid(tracer) and is_pid(worker) do
+  def open(coordinator, op_ref, guardian, tracer, forbidden, worker)
+      when is_pid(coordinator) and is_reference(op_ref) and is_pid(guardian) and is_pid(tracer) and
+             is_pid(worker) do
     GenServer.call(
-      @name,
+      coordinator,
       {:open, op_ref, guardian, tracer, forbidden, worker},
       @call_timeout
     )
   end
 
-  @spec replace(reference(), pid(), pos_integer(), pid(), pid()) ::
+  @spec replace(pid(), reference(), pid(), pos_integer(), pid(), pid()) ::
           {:ok, pos_integer()} | {:raise, atom(), term(), list()} | {:error, term()}
-  def replace(op_ref, guardian, generation, prev_worker, next_worker)
-      when is_reference(op_ref) and is_pid(guardian) and is_integer(generation) and
-             generation >= 1 and
-             is_pid(prev_worker) and is_pid(next_worker) do
+  def replace(coordinator, op_ref, guardian, generation, prev_worker, next_worker)
+      when is_pid(coordinator) and is_reference(op_ref) and is_pid(guardian) and
+             is_integer(generation) and generation >= 1 and is_pid(prev_worker) and
+             is_pid(next_worker) do
     GenServer.call(
-      @name,
+      coordinator,
       {:replace, op_ref, guardian, generation, prev_worker, next_worker},
       @call_timeout
     )
   end
 
-  @spec close(reference(), pid()) :: :ok | {:error, term()}
-  def close(op_ref, guardian) when is_reference(op_ref) and is_pid(guardian) do
-    GenServer.call(@name, {:close, op_ref, guardian}, @call_timeout)
+  @spec close(pid(), reference(), pid()) :: :ok | {:error, term()}
+  def close(coordinator, op_ref, guardian)
+      when is_pid(coordinator) and is_reference(op_ref) and is_pid(guardian) do
+    GenServer.call(coordinator, {:close, op_ref, guardian}, @call_timeout)
   end
 
   @impl true
-  def init(:ok), do: {:ok, %{ops: %{}, by_guardian: %{}, monitors: %{}}}
+  def init(:ok) do
+    case scavenge_orphaned_sessions() do
+      :ok ->
+        {:ok, %{ops: %{}, by_guardian: %{}, monitors: %{}}, {:continue, :scavenge}}
+
+      {:error, reason} ->
+        {:stop, {:scavenge_failed, reason}}
+    end
+  end
 
   @impl true
   def handle_call({:exec, fun}, _from, state) do
@@ -242,6 +252,16 @@ defmodule Crank.PurityTrace.Coordinator do
   end
 
   @impl true
+  def handle_continue(:scavenge, state) do
+    case scavenge_orphaned_sessions() do
+      :ok ->
+        {:noreply, state}
+
+      {:error, reason} ->
+        {:stop, {:scavenge_failed, reason}, state}
+    end
+  end
+
   def handle_continue({:adopt, op_ref}, state) do
     case Map.get(state.ops, op_ref) do
       %{phase: :active, reply: {:reply, from, {:ok, session, 1}}} = entry ->
@@ -318,7 +338,7 @@ defmodule Crank.PurityTrace.Coordinator do
   def handle_info({:retry_release, op_ref, attempt}, state) do
     case Map.get(state.ops, op_ref) do
       %{phase: :retry_wait, retry: %{attempt: ^attempt}} = entry ->
-        {:noreply, put_entry(state, op_ref, %{entry | phase: :releasing, retry: nil}),
+        {:noreply, put_entry(state, op_ref, %{entry | phase: :releasing}),
          {:continue, {:release, op_ref}}}
 
       _ ->
@@ -376,8 +396,11 @@ defmodule Crank.PurityTrace.Coordinator do
 
   defp reply_waiters(waiters, :destroyed) do
     Enum.each(List.wrap(waiters), fn
-      {from, :ok} -> GenServer.reply(from, :ok)
-      {from, {:raise, kind, reason, stack}} -> GenServer.reply(from, {:raise, kind, reason, stack})
+      {from, :ok} ->
+        GenServer.reply(from, :ok)
+
+      {from, {:raise, kind, reason, stack}} ->
+        GenServer.reply(from, {:raise, kind, reason, stack})
     end)
   end
 
@@ -423,6 +446,30 @@ defmodule Crank.PurityTrace.Coordinator do
   end
 
   defp clear_pending(op_ref), do: Process.delete({:pending_session, op_ref})
+
+  defp scavenge_orphaned_sessions do
+    Enum.reduce_while(crank_session_handles(), :ok, fn session, :ok ->
+      case destroy_session(session) do
+        true ->
+          {:cont, :ok}
+
+        false ->
+          {:cont, :ok}
+
+        :failed ->
+          {:halt, {:error, {:destroy_failed, session}}}
+      end
+    end)
+  end
+
+  defp crank_session_handles do
+    :trace.session_info(:all)
+    |> List.wrap()
+    |> Enum.flat_map(fn
+      {:crank_purity_trace, _id} = pair -> [pair]
+      _ -> []
+    end)
+  end
 
   defp arm_pattern(session, mod) when is_atom(mod) do
     :trace.function(session, {mod, :_, :_}, true, [])

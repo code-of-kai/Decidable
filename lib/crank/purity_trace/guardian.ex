@@ -13,12 +13,16 @@ defmodule Crank.PurityTrace.Guardian do
 
   @call_timeout :infinity
 
-  @spec start(pid()) :: {:ok, pid(), reference()}
-  def start(caller) when is_pid(caller) do
-    {:ok, pid} = GenServer.start(__MODULE__, {caller, self()})
+  @spec start(pid(), pid()) :: {:ok, pid(), reference()} | {:error, term()}
+  def start(caller, coordinator) when is_pid(caller) and is_pid(coordinator) do
+    case GenServer.start(__MODULE__, {caller, self(), coordinator}) do
+      {:ok, pid} ->
+        receive do
+          {:guardian_ready, ^pid, op_ref} -> {:ok, pid, op_ref}
+        end
 
-    receive do
-      {:guardian_ready, ^pid, op_ref} -> {:ok, pid, op_ref}
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -55,23 +59,35 @@ defmodule Crank.PurityTrace.Guardian do
   defp unwrap(other), do: other
 
   @impl true
-  def init({caller, starter}) do
-    Process.flag(:trap_exit, true)
-    caller_ref = Process.monitor(caller)
-    op_ref = make_ref()
-    send(starter, {:guardian_ready, self(), op_ref})
+  def init({caller, starter, coordinator}) do
+    cond do
+      not is_pid(coordinator) ->
+        {:stop, :coordinator_missing}
 
-    {:ok,
-     %{
-       caller: caller,
-       caller_ref: caller_ref,
-       op_ref: op_ref,
-       generation: nil,
-       worker: nil,
-       status: :idle,
-       heap_words: nil,
-       check_atom_table: nil
-     }}
+      Process.info(coordinator) == nil ->
+        {:stop, :coordinator_missing}
+
+      true ->
+        Process.flag(:trap_exit, true)
+        caller_ref = Process.monitor(caller)
+        coordinator_ref = Process.monitor(coordinator)
+        op_ref = make_ref()
+        send(starter, {:guardian_ready, self(), op_ref})
+
+        {:ok,
+         %{
+           caller: caller,
+           caller_ref: caller_ref,
+           coordinator: coordinator,
+           coordinator_ref: coordinator_ref,
+           op_ref: op_ref,
+           generation: nil,
+           worker: nil,
+           status: :idle,
+           heap_words: nil,
+           check_atom_table: nil
+         }}
+    end
   end
 
   @impl true
@@ -89,8 +105,11 @@ defmodule Crank.PurityTrace.Guardian do
       true ->
         worker = spawn_linked_worker(fun, heap_words, check_atom_table)
 
-        case Coordinator.open(state.op_ref, self(), tracer, forbidden, worker) do
+        case Coordinator.open(state.coordinator, state.op_ref, self(), tracer, forbidden, worker) do
           {:ok, session, 1} ->
+            # Ledger owns cleanup; drop the link so the worker result EXIT is not copied here.
+            true = Process.unlink(worker)
+
             {:reply, {:ok, session, worker, 1},
              %{
                state
@@ -134,6 +153,7 @@ defmodule Crank.PurityTrace.Guardian do
         next = spawn_linked_worker(fun, heap_words, check_atom_table)
 
         case Coordinator.replace(
+               state.coordinator,
                state.op_ref,
                self(),
                state.generation,
@@ -141,6 +161,9 @@ defmodule Crank.PurityTrace.Guardian do
                next
              ) do
           {:ok, next_gen} ->
+            # Same as setup: Coordinator adopted next; do not copy its EXIT payload.
+            true = Process.unlink(next)
+
             {:reply, {:ok, next, next_gen},
              %{state | generation: next_gen, worker: next, status: :running}}
 
@@ -167,8 +190,18 @@ defmodule Crank.PurityTrace.Guardian do
 
   @impl true
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{caller_ref: ref} = state) do
-    _ = Coordinator.close(state.op_ref, self())
+    try do
+      Coordinator.close(state.coordinator, state.op_ref, self())
+    catch
+      :exit, _ -> :ok
+    end
+
     {:stop, :normal, state}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{coordinator_ref: ref} = state) do
+    if is_pid(state.worker), do: kill_await(state.worker)
+    {:stop, {:shutdown, :coordinator_down}, %{state | worker: nil}}
   end
 
   def handle_info({:EXIT, pid, _reason}, state) do
@@ -180,6 +213,14 @@ defmodule Crank.PurityTrace.Guardian do
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, %{worker: pid}) when is_pid(pid) do
+    kill_await(pid)
+    :ok
+  end
+
+  def terminate(_reason, _state), do: :ok
 
   defp caller?({from_pid, _tag}, state), do: from_pid == state.caller
 

@@ -6,7 +6,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
   alias Crank.PurityTrace.Coordinator
   alias Crank.PurityTrace.Session
   alias Crank.PurityTrace.SessionSequenceTest.LifecycleObserver
-  alias Crank.PurityTrace.CoordinatorLedgerTest.DestroyObserver
+  alias Crank.PurityTraceTest.DestroyObserver
 
   @rand_only [:rand]
   @datetime_only [{DateTime, :utc_now, :_}]
@@ -714,10 +714,10 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
           :erlang.trace(caller, false, [:procs])
         end
 
-      delivered = :erlang.trace_delivered(caller)
+      delivered = :erlang.trace_delivered(:all)
 
       receive do
-        {:trace_delivered, ^caller, ^delivered} -> :ok
+        {:trace_delivered, :all, ^delivered} -> :ok
       after
         1_000 -> flunk(":erlang.trace_delivered/1 did not confirm spawn traces")
       end
@@ -842,10 +842,10 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
           worker
         end
 
-      delivered = :erlang.trace_delivered(caller)
+      delivered = :erlang.trace_delivered(:all)
 
       receive do
-        {:trace_delivered, ^caller, ^delivered} -> :ok
+        {:trace_delivered, :all, ^delivered} -> :ok
       after
         1_000 -> flunk("kill-probe :erlang.trace_delivered/1 did not confirm")
       end
@@ -881,7 +881,10 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       if kind == :caller do
         assert_receive {:DOWN, ^caller_ref, :process, ^caller, :killed}, 1_000
       else
-        assert_receive {:DOWN, ^caller_ref, :process, ^caller, _}, 1_000
+        assert_receive {:DOWN, ^caller_ref, :process, ^caller, reason}, 1_000
+
+        assert reason == :killed,
+               "Guardian :kill must surface exact :killed, got #{inspect(reason)}"
       end
 
       assert Process.alive?(guardian) == false
@@ -917,17 +920,40 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       Process.delete(token)
       DestroyObserver.close(observer)
 
-      extras = crank_sessions() -- baseline
+      case await_ledger_idle() do
+        :idle ->
+          extras = crank_sessions() -- baseline
 
-      Enum.each(extras, fn session ->
-        try do
-          :trace.session_destroy(session)
-        rescue
-          ArgumentError -> :ok
-        end
-      end)
+          Enum.each(extras, fn session ->
+            try do
+              :trace.session_destroy(session)
+            rescue
+              ArgumentError -> :ok
+            end
+          end)
+
+        :busy ->
+          :ok
+      end
     end
   end
+
+  defp await_ledger_idle(remaining \\ 10_000)
+
+  defp await_ledger_idle(remaining) when remaining > 0 do
+    try do
+      Coordinator.exec(fn -> :ok end)
+      :idle
+    rescue
+      ArgumentError ->
+        :erlang.yield()
+        await_ledger_idle(remaining - 1)
+    catch
+      _, _ -> :busy
+    end
+  end
+
+  defp await_ledger_idle(0), do: :busy
 
   defp crank_sessions do
     :trace.session_info(:all)

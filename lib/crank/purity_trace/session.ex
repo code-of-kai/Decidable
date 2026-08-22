@@ -31,16 +31,17 @@ defmodule Crank.PurityTrace.Session do
     heap_words = div(max_heap_bytes, :erlang.system_info(:wordsize))
 
     Enum.each(forbidden, &preload_target/1)
-    {:ok, guardian, op_ref} = Guardian.start(parent)
+    coordinator = required_coordinator!()
+    {:ok, guardian, op_ref} = Guardian.start(parent, coordinator)
     gmon = Process.monitor(guardian)
 
     try do
       {session, worker, gen} =
         Guardian.setup(guardian, parent, forbidden, fun, heap_words, check_atom_table)
 
-      collect_attached(worker, session, timeout, allow, guardian, gen)
+      collect_attached(worker, session, timeout, allow, guardian, gen, gmon)
     after
-      barrier_close(op_ref, guardian, gmon)
+      barrier_close(coordinator, op_ref, guardian, gmon)
     end
   end
 
@@ -73,7 +74,8 @@ defmodule Crank.PurityTrace.Session do
 
     Enum.each(forbidden, &preload_target/1)
     emit_allow_telemetry(allow)
-    {:ok, guardian, op_ref} = Guardian.start(parent)
+    coordinator = required_coordinator!()
+    {:ok, guardian, op_ref} = Guardian.start(parent, coordinator)
     gmon = Process.monitor(guardian)
 
     try do
@@ -99,10 +101,11 @@ defmodule Crank.PurityTrace.Session do
         check_atom_table,
         timeout,
         allow,
-        guardian
+        guardian,
+        gmon
       )
     after
-      barrier_close(op_ref, guardian, gmon)
+      barrier_close(coordinator, op_ref, guardian, gmon)
     end
   end
 
@@ -112,25 +115,41 @@ defmodule Crank.PurityTrace.Session do
     fn -> step.(current, event) end
   end
 
-  defp barrier_close(op_ref, guardian, gmon) do
-    case Coordinator.close(op_ref, guardian) do
+  defp required_coordinator! do
+    case Process.whereis(Coordinator) do
+      pid when is_pid(pid) ->
+        pid
+
+      _ ->
+        raise ArgumentError, "PurityTrace Coordinator is not running"
+    end
+  end
+
+  defp barrier_close(coordinator, op_ref, guardian, gmon) do
+    close_result =
+      try do
+        Coordinator.close(coordinator, op_ref, guardian)
+      catch
+        kind, reason ->
+          join_guardian(guardian, gmon)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    join_guardian(guardian, gmon)
+
+    case close_result do
       :ok ->
-        join_guardian(guardian, gmon)
         :ok
 
       {:error, :session_already_gone} ->
-        join_guardian(guardian, gmon)
         raise ArgumentError, "Coordinator.close found session already gone"
 
       other ->
-        join_guardian(guardian, gmon)
         raise ArgumentError, "Coordinator.close failed: #{inspect(other)}"
     end
   end
 
   defp join_guardian(guardian, gmon) do
-    Process.demonitor(gmon, [:flush])
-
     if Process.alive?(guardian) do
       try do
         GenServer.stop(guardian, :normal, :infinity)
@@ -139,7 +158,18 @@ defmodule Crank.PurityTrace.Session do
       end
     end
 
-    :ok
+    receive do
+      {:DOWN, ^gmon, :process, ^guardian, :killed} ->
+        exit(:killed)
+
+      {:DOWN, ^gmon, :process, ^guardian, reason}
+      when reason in [:normal, :shutdown] or
+             (is_tuple(reason) and elem(reason, 0) == :shutdown) ->
+        :ok
+
+      {:DOWN, ^gmon, :process, ^guardian, reason} ->
+        exit({:guardian_down, reason})
+    end
   end
 
   defp scan_from_attached(
@@ -154,10 +184,11 @@ defmodule Crank.PurityTrace.Session do
          check_atom_table,
          timeout,
          allow,
-         guardian
+         guardian,
+         gmon
        ) do
     case decide_step(
-           collect_attached(first_worker, session, timeout, allow, guardian, gen),
+           collect_attached(first_worker, session, timeout, allow, guardian, gen, gmon),
            first_event,
            [initial]
          ) do
@@ -176,7 +207,8 @@ defmodule Crank.PurityTrace.Session do
                    check_atom_table,
                    timeout,
                    allow,
-                   guardian
+                   guardian,
+                   gmon
                  ) do
               {:continue, next, new_acc} ->
                 {:cont, {:scan, next, new_acc}}
@@ -206,7 +238,8 @@ defmodule Crank.PurityTrace.Session do
          check_atom_table,
          timeout,
          allow,
-         guardian
+         guardian,
+         gmon
        ) do
     case Guardian.replace(
            guardian,
@@ -215,7 +248,11 @@ defmodule Crank.PurityTrace.Session do
            check_atom_table
          ) do
       {worker, gen} when is_pid(worker) and is_integer(gen) ->
-        decide_step(collect_attached(worker, session, timeout, allow, guardian, gen), event, acc)
+        decide_step(
+          collect_attached(worker, session, timeout, allow, guardian, gen, gmon),
+          event,
+          acc
+        )
 
       other ->
         raise ArgumentError, "Guardian.replace failed: #{inspect(other)}"
@@ -245,12 +282,12 @@ defmodule Crank.PurityTrace.Session do
           "Crank.PurityTrace.Session.trace_sequence/4 step must return {:cont, next} or {:halt, payload}, got: #{inspect(other)}"
   end
 
-  defp collect_attached(worker, session, timeout, allow, guardian, gen) do
+  defp collect_attached(worker, session, timeout, allow, guardian, gen, gmon) do
     monitor_ref = Process.monitor(worker)
 
     try do
       send(worker, :start)
-      collect_loop(worker, monitor_ref, timeout, [], allow, session, guardian, gen)
+      collect_loop(worker, monitor_ref, timeout, [], allow, session, guardian, gen, gmon)
     after
       Process.demonitor(monitor_ref, [:flush])
     end
@@ -279,9 +316,9 @@ defmodule Crank.PurityTrace.Session do
 
   # ── Collection loop ───────────────────────────────────────────────────────
 
-  defp collect_loop(worker, monitor_ref, timeout, trace_acc, allow, session, guardian, gen) do
+  defp collect_loop(worker, monitor_ref, timeout, trace_acc, allow, session, guardian, gen, gmon) do
     deadline = compute_deadline(timeout)
-    do_collect(worker, monitor_ref, deadline, trace_acc, allow, session, guardian, gen)
+    do_collect(worker, monitor_ref, deadline, trace_acc, allow, session, guardian, gen, gmon)
   end
 
   # `:infinity` is a valid Erlang timeout shape and was previously
@@ -298,7 +335,7 @@ defmodule Crank.PurityTrace.Session do
   # user fun that emits traced calls forever resets the after-clock on
   # every message and the timeout path is unreachable. With absolute
   # deadlines, the timeout fires regardless of trace volume.
-  defp do_collect(worker, monitor_ref, deadline, trace_acc, allow, session, guardian, gen) do
+  defp do_collect(worker, monitor_ref, deadline, trace_acc, allow, session, guardian, gen, gmon) do
     remaining = remaining_ms(deadline)
 
     receive do
@@ -311,29 +348,55 @@ defmodule Crank.PurityTrace.Session do
           allow,
           session,
           guardian,
-          gen
+          gen,
+          gmon
         )
 
       {:trace, ^worker, :return_to, _} ->
-        do_collect(worker, monitor_ref, deadline, trace_acc, allow, session, guardian, gen)
+        do_collect(
+          worker,
+          monitor_ref,
+          deadline,
+          trace_acc,
+          allow,
+          session,
+          guardian,
+          gen,
+          gmon
+        )
+
+      {:DOWN, ^gmon, :process, ^guardian, reason} ->
+        send(self(), {:DOWN, gmon, :process, guardian, reason})
+        exit(killed_or_guardian_down(reason))
 
       {:DOWN, ^monitor_ref, :process, ^worker, reason} ->
         case flush_trace(session, worker) do
           :ok ->
+            exit_if_guardian_dead(guardian, gmon)
+
             :ok = Guardian.retire(guardian, gen, worker)
             final_trace = drain_trace(worker, trace_acc)
-            finalize_down(reason, Enum.reverse(final_trace), allow)
+            finalize_down(reason, Enum.reverse(final_trace), allow, guardian)
 
           :timeout ->
+            exit_if_guardian_dead(guardian, gmon)
+
             final_trace = drain_trace(worker, trace_acc)
             {:resource_exhausted, :trace_sync_timeout, Enum.reverse(final_trace)}
         end
     after
       remaining ->
+        exit_if_guardian_dead(guardian, gmon)
+
         case Guardian.kill_current(guardian, gen, worker) do
           :ok ->
             receive do
-              {:DOWN, ^monitor_ref, :process, ^worker, _} -> :ok
+              {:DOWN, ^gmon, :process, ^guardian, reason} ->
+                send(self(), {:DOWN, gmon, :process, guardian, reason})
+                exit(killed_or_guardian_down(reason))
+
+              {:DOWN, ^monitor_ref, :process, ^worker, _} ->
+                :ok
             end
 
           {:error, reason} ->
@@ -342,8 +405,13 @@ defmodule Crank.PurityTrace.Session do
         end
 
         case flush_trace(session, worker) do
-          :ok -> :ok = Guardian.retire(guardian, gen, worker)
-          _ -> :ok
+          :ok ->
+            exit_if_guardian_dead(guardian, gmon)
+
+            :ok = Guardian.retire(guardian, gen, worker)
+
+          _ ->
+            exit_if_guardian_dead(guardian, gmon)
         end
 
         final_trace = drain_trace(worker, trace_acc)
@@ -407,7 +475,8 @@ defmodule Crank.PurityTrace.Session do
   defp finalize_down(
          {:crank_trace_result, captured, dict_before, dict_after, atom_before, atom_after},
          trace,
-         allow
+         allow,
+         _guardian
        ) do
     case captured do
       {:ok, result} ->
@@ -424,14 +493,35 @@ defmodule Crank.PurityTrace.Session do
 
   # The BEAM kills the worker with reason `:killed` when the
   # `Process.flag(:max_heap_size, %{kill: true})` cap is hit.
-  defp finalize_down(:killed, trace, _allow),
-    do: {:resource_exhausted, :heap, trace}
+  defp finalize_down(:killed, trace, _allow, guardian) do
+    if Process.alive?(guardian) do
+      {:resource_exhausted, :heap, trace}
+    else
+      exit(:killed)
+    end
+  end
 
   # Shouldn't happen on supported releases — kept as a safety net for
   # any historical OTP that produced this shape. If we get here on a
   # current release, the worker died for a reason we did not expect;
   # propagate it so the failure is visible rather than masked.
-  defp finalize_down(reason, _trace, _allow), do: exit(reason)
+  defp finalize_down(reason, _trace, _allow, _guardian), do: exit(reason)
+
+  defp killed_or_guardian_down(:killed), do: :killed
+  defp killed_or_guardian_down(reason), do: {:guardian_down, reason}
+
+  defp exit_if_guardian_dead(guardian, gmon) do
+    unless Process.alive?(guardian) do
+      receive do
+        {:DOWN, ^gmon, :process, ^guardian, reason} ->
+          send(self(), {:DOWN, gmon, :process, guardian, reason})
+          exit(killed_or_guardian_down(reason))
+      after
+        0 ->
+          exit(:killed)
+      end
+    end
+  end
 
   defp finalize_ok(result, trace, allow, dict_before, dict_after, atom_before, atom_after) do
     impurity = build_impurity_violations(trace, allow)
