@@ -186,7 +186,10 @@ defmodule Crank.TypingTest do
 
     defp walk_ast({:type, _, :fun, _}), do: [:function]
     defp walk_ast({:type, _, :module, []}), do: [:module]
-    defp walk_ast({:type, _, _name, args}) when is_list(args), do: Enum.flat_map(args, &walk_ast/1)
+
+    defp walk_ast({:type, _, _name, args}) when is_list(args),
+      do: Enum.flat_map(args, &walk_ast/1)
+
     defp walk_ast({:remote_type, _, [_, _, args]}), do: Enum.flat_map(args, &walk_ast/1)
     defp walk_ast({:user_type, _, _, args}), do: Enum.flat_map(args, &walk_ast/1)
     defp walk_ast({:ann_type, _, [_, type]}), do: walk_ast(type)
@@ -316,7 +319,7 @@ defmodule Crank.TypingTest do
         def start(_), do: {:ok, %TypingTest.IdleStateF{}, %{}}
 
         @impl true
-        def turn(:stay, _state, memory), do: :stay
+        def turn(:stay, _state, _memory), do: :stay
 
         def turn(:keep, _state, memory), do: {:stay, memory}
 
