@@ -391,6 +391,24 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     end
   end
 
+  describe "setup-failure isolation" do
+    @malformed_forbidden [{DateTime, "utc_now", 0}]
+
+    test "malformed forbidden on one-event sequence: worker dead, session destroyed, Coordinator unchanged" do
+      assert_setup_failure_isolated(fn ->
+        seq(0, [:e], fn current, _event -> {:cont, current + 1} end,
+          forbidden_modules: @malformed_forbidden
+        )
+      end)
+    end
+
+    test "malformed forbidden on trace/2: worker dead, session destroyed, Coordinator unchanged" do
+      assert_setup_failure_isolated(fn ->
+        Session.trace(fn -> 1 end, forbidden_modules: @malformed_forbidden)
+      end)
+    end
+  end
+
   describe "Coordinator setup batching" do
     test "trace/2 is two Coordinator.exec calls: one setup batch plus destroy" do
       execs = count_coordinator_execs(fn -> Session.trace(fn -> 1 + 1 end, @closed) end)
@@ -570,6 +588,40 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       assert String.trim(pt) == @property_test_blob
       assert String.trim(ptt) == @property_test_test_blob
     end
+  end
+
+  defp assert_setup_failure_isolated(fun) do
+    coordinator = Process.whereis(Coordinator)
+    mon = Process.monitor(coordinator)
+    observer = LifecycleObserver.open()
+
+    try do
+      assert_raise FunctionClauseError, fun
+
+      refute session_paused_worker_alive?()
+      assert Process.whereis(Coordinator) == coordinator
+      refute_received {:DOWN, ^mon, :process, ^coordinator, _}
+
+      messages = LifecycleObserver.flush(observer)
+      counts = LifecycleObserver.count_subject(messages, coordinator, self())
+      assert counts.creates == 1
+      assert counts.destroys == 1
+    after
+      Process.demonitor(mon, [:flush])
+      LifecycleObserver.close(observer)
+    end
+  end
+
+  defp session_paused_worker_alive? do
+    Enum.any?(Process.list(), fn pid ->
+      case Process.info(pid, :initial_call) do
+        {:initial_call, {Crank.PurityTrace.Session, name, _}} ->
+          name |> Atom.to_string() |> String.contains?("spawn_paused_worker")
+
+        _ ->
+          false
+      end
+    end)
   end
 
   defp count_coordinator_execs(fun) do

@@ -151,29 +151,55 @@ defmodule Crank.PurityTrace.Session do
     spawn_paused_worker(close_current(step, current, event), heap_words, check_atom_table)
   end
 
-  defp open_session(parent, forbidden, first_worker) do
-    Coordinator.exec(fn ->
-      s = :trace.session_create(:crank_purity_trace, parent, [])
+  defp coord(fun) when is_function(fun, 0) do
+    case Coordinator.exec(fn ->
+           try do
+             {:ok, fun.()}
+           catch
+             kind, reason -> {:failed, kind, reason, __STACKTRACE__}
+           end
+         end) do
+      {:ok, result} ->
+        result
 
-      try do
-        Enum.each(forbidden, &arm_pattern(s, &1))
-        1 = :trace.process(s, first_worker, true, [:call, :arity])
-        s
-      catch
-        kind, reason ->
-          :trace.session_destroy(s)
-          :erlang.raise(kind, reason, __STACKTRACE__)
-      end
-    end)
+      {:failed, kind, reason, stack} ->
+        :erlang.raise(kind, reason, stack)
+    end
+  end
+
+  defp open_session(parent, forbidden, first_worker) do
+    case coord(fn ->
+           s = :trace.session_create(:crank_purity_trace, parent, [])
+
+           try do
+             Enum.each(forbidden, &arm_pattern(s, &1))
+             1 = :trace.process(s, first_worker, true, [:call, :arity])
+             {:ok, s}
+           catch
+             kind, reason ->
+               :trace.session_destroy(s)
+               {:failed, kind, reason, __STACKTRACE__}
+           end
+         end) do
+      {:ok, session} ->
+        session
+
+      {:failed, kind, reason, stack} ->
+        :erlang.raise(kind, reason, stack)
+    end
   end
 
   defp with_attached_session(parent, forbidden, first_worker, fun) do
-    session = open_session(parent, forbidden, first_worker)
-
     try do
-      fun.(session)
+      session = open_session(parent, forbidden, first_worker)
+
+      try do
+        fun.(session)
+      after
+        _ = coord(fn -> :trace.session_destroy(session) end)
+      end
     after
-      _ = Coordinator.exec(fn -> :trace.session_destroy(session) end)
+      Process.exit(first_worker, :kill)
     end
   end
 
@@ -266,7 +292,7 @@ defmodule Crank.PurityTrace.Session do
 
   defp attach_and_collect(worker, session, timeout, allow) do
     try do
-      Coordinator.exec(fn ->
+      coord(fn ->
         1 = :trace.process(session, worker, true, [:call, :arity])
       end)
 
