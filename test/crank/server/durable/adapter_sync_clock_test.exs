@@ -60,6 +60,20 @@ defmodule Crank.Server.Durable.AdapterSyncClockTest do
     def wants(_, _), do: []
   end
 
+  defmodule JumpWait do
+    use Crank
+
+    @impl true
+    def start(_), do: {:ok, :idle, %{}}
+
+    @impl true
+    def turn(:arm, :idle, m), do: {:next, :wait, m}
+
+    @impl true
+    def wants(:wait, _), do: [{:after, 60_000, :soon}, {:after, :later, 5_000, :later}]
+    def wants(_, _), do: []
+  end
+
   defmodule BlockDue do
     use Crank
 
@@ -129,14 +143,14 @@ defmodule Crank.Server.Durable.AdapterSyncClockTest do
     name: name
   } do
     {:ok, agent} = Agent.start_link(fn -> {0, 0} end)
-    pid = start!(store, id, Chain, [], name, clock: {JumpAfterFirst, agent})
+    pid = start!(store, id, JumpWait, [], name, clock: {JumpAfterFirst, agent})
     assert :wait = Crank.Server.turn(pid, :arm)
     Agent.update(agent, fn {now, _n} -> {now, 0} end)
     assert :ok = Crank.Server.sync_clock(pid)
     assert {_now, 1} = Agent.get(agent, & &1)
     assert Crank.Server.reading(pid) == :wait
     assert {:ok, _, %{state: :wait}, pending} = Store.load(store, id)
-    assert Enum.any?(pending, &match?(%{want: {:after, 50, :due}}, &1))
+    assert Enum.any?(pending, &match?(%{want: {:after, 60_000, :soon}}, &1))
     assert Enum.any?(pending, &match?(%{want: {:after, :later, 5_000, :later}}, &1))
     :ok = Crank.Server.stop(pid)
   end

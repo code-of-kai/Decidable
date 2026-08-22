@@ -867,7 +867,7 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
     end
   end
 
-  defp await_coordinator_restart(old, remaining \\ 10_000)
+  defp await_coordinator_restart(old, remaining \\ 2_000)
 
   defp await_coordinator_restart(old, remaining) when remaining > 0 do
     case Process.whereis(Coordinator) do
@@ -875,8 +875,10 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
         pid
 
       _ ->
-        :erlang.yield()
-        await_coordinator_restart(old, remaining - 1)
+        receive do
+        after
+          1 -> await_coordinator_restart(old, remaining - 1)
+        end
     end
   end
 
