@@ -438,15 +438,9 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       assert_original_function_clause(raised)
       assert counts.creates == 1
       assert counts.destroys == 1
-      [worker] = spawned
-      assert Process.alive?(worker) == false
-
-      receive do
-        {:DOWN, _ref, :process, ^worker, _reason} ->
-          flunk("stale worker DOWN remained in caller mailbox")
-      after
-        0 -> :ok
-      end
+      [pid] = spawned
+      assert Process.alive?(pid) == false
+      refute_receive {:DOWN, _, :process, ^pid, _}
     end
   end
 
@@ -599,6 +593,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     {raised, spawned, counts} = invoke_with_lifecycle(fun)
     assert spawned == []
     assert_original_function_clause(raised)
+    assert_stack_origin(raised, :preload_target)
     assert counts.creates == 0
     assert counts.destroys == 0
   end
@@ -606,17 +601,12 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
   defp assert_arm_failure(fun) do
     {raised, spawned, counts} = invoke_with_lifecycle(fun)
     assert_original_function_clause(raised)
+    assert_stack_origin(raised, :arm_pattern)
     assert counts.creates == 1
     assert counts.destroys == 1
     [worker] = spawned
-    ref = Process.monitor(worker)
     assert Process.alive?(worker) == false
-
-    receive do
-      {:DOWN, ^ref, :process, ^worker, _reason} -> :ok
-    after
-      1_000 -> flunk("spawned worker #{inspect(worker)} did not confirm DOWN")
-    end
+    refute_receive {:DOWN, _, :process, ^worker, _}
   end
 
   defp invoke_with_lifecycle(fun) do
@@ -631,7 +621,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
             fun.()
             flunk("expected FunctionClauseError")
           catch
-            kind, reason -> {kind, reason}
+            kind, reason -> {kind, reason, __STACKTRACE__}
           end
         end)
 
@@ -648,45 +638,87 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     end
   end
 
-  defp assert_original_function_clause({:error, %FunctionClauseError{}}), do: :ok
-  defp assert_original_function_clause({:error, :function_clause}), do: :ok
+  defp assert_original_function_clause({:error, %FunctionClauseError{}, _stack}), do: :ok
+  defp assert_original_function_clause({:error, :function_clause, _stack}), do: :ok
 
   defp assert_original_function_clause(other) do
     flunk(
-      "expected original {:error, %FunctionClauseError{}} or {:error, :function_clause}, got: #{inspect(other)}"
+      "expected original {:error, %FunctionClauseError{}} or {:error, :function_clause} with stack, got: #{inspect(other)}"
     )
+  end
+
+  defp assert_stack_origin({_kind, _reason, stack}, fun) when is_list(stack) do
+    {top_mod, _top_fun, _arity, _info} = hd(stack)
+
+    refute top_mod in [GenServer, Crank.PurityTrace.Coordinator],
+           "setup failure originated in #{inspect(top_mod)}, not Session.#{fun}/_"
+
+    session_frame =
+      Enum.find(stack, fn
+        {Crank.PurityTrace.Session, ^fun, _, _} -> true
+        _ -> false
+      end)
+
+    assert session_frame,
+           "expected Session.#{fun} on the stack, got: #{inspect(Enum.take(stack, 8))}"
+
+    {Crank.PurityTrace.Session, first_session_fun, _, _} =
+      Enum.find(stack, fn
+        {Crank.PurityTrace.Session, _, _, _} -> true
+        _ -> false
+      end)
+
+    assert first_session_fun == fun,
+           "top Session frame was #{inspect(first_session_fun)}, expected #{inspect(fun)}"
   end
 
   defp with_spawn_tracer(fun) do
     caller = self()
-    collector = spawn_link(fn -> spawn_collect_loop([]) end)
-    1 = :erlang.trace(caller, true, [:procs, {:tracer, collector}])
+    collector = spawn(fn -> spawn_collect_loop([]) end)
 
-    raised =
-      try do
-        fun.()
+    try do
+      1 = :erlang.trace(caller, true, [:procs, {:tracer, collector}])
+
+      raised =
+        try do
+          fun.()
+        after
+          :erlang.trace(caller, false, [:procs])
+        end
+
+      delivered = :erlang.trace_delivered(caller)
+
+      receive do
+        {:trace_delivered, ^caller, ^delivered} -> :ok
       after
-        :erlang.trace(caller, false, [:procs])
+        1_000 -> flunk(":erlang.trace_delivered/1 did not confirm spawn traces")
       end
 
-    delivered = :erlang.trace_delivered(caller)
+      send(collector, {:done, caller})
+
+      spawned =
+        receive do
+          {:spawns, pids} -> pids
+        after
+          1_000 -> flunk("spawn collector did not reply")
+        end
+
+      {raised, spawned}
+    after
+      :erlang.trace(caller, false, [:procs])
+      stop_collector(collector)
+    end
+  end
+
+  defp stop_collector(collector) when is_pid(collector) do
+    ref = Process.monitor(collector)
+    Process.exit(collector, :kill)
 
     receive do
-      {:trace_delivered, ^caller, ^delivered} -> :ok
+      {:DOWN, ^ref, :process, ^collector, _} -> :ok
     after
-      1_000 -> flunk(":erlang.trace_delivered/1 did not confirm spawn traces")
+      1_000 -> :ok
     end
-
-    send(collector, {:done, caller})
-
-    spawned =
-      receive do
-        {:spawns, pids} -> pids
-      after
-        1_000 -> flunk("spawn collector did not reply")
-      end
-
-    {raised, spawned}
   end
 
   defp spawn_collect_loop(acc) do

@@ -288,8 +288,9 @@ defmodule Crank.PurityTrace.Session do
       send(worker, :start)
       collect_loop(worker, monitor_ref, timeout, [], allow, session)
     after
-      # collect_loop may raise before consuming this monitor (invalid
-      # timeout). Flush it so cleanup's own monitor is the only DOWN.
+      # Owns this monitor. collect_loop may already have consumed its
+      # DOWN, or an exception may have left it pending. Flush first,
+      # then a fresh monitor→kill→await.
       Process.demonitor(monitor_ref, [:flush])
       terminate_and_await_down(worker)
     end
