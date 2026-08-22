@@ -23,8 +23,9 @@ defmodule Crank.Typing do
   call-site purity walk; this module's `@before_compile` is registered
   separately so the two concerns stay decoupled.
 
-  Typespec verification in tests uses the public `Code.Typespec.fetch_types/1`
-  API (and *not* `Module.spec_to_callback/2`, which is not the right API
+  Typespec verification in tests uses
+  [Code.Typespec.fetch_types/1](https://hexdocs.pm/elixir/Code.Typespec.html#fetch_types/1)
+  (and not `Module.spec_to_callback/2`, which is not the right API
   for this purpose).
   """
 

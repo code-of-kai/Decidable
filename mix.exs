@@ -159,6 +159,25 @@ defmodule Crank.MixProject do
       groups_for_extras: [
         Violations: ~r/guides\/violations\/.*/,
         Guides: ~r/guides\/.*/
+      ],
+      # Private, hidden, or historically removed names kept as code spans.
+      # Exact list so a new typo still fails `mix docs --warnings-as-errors`.
+      skip_code_autolink_to: [
+        "Crank.Server.Adapter",
+        "Mix.Tasks.Compile.Crank.run/1",
+        "Crank.Recovery",
+        "Crank.Mix",
+        "Crank.PurityTrace.Coordinator",
+        "Crank.Server.Durable.Child.start_link/5",
+        "Crank.Server.Durable.Transaction",
+        "Crank.Server.Durable.Runtime",
+        "Crank.Server.call/3",
+        "Crank.Server.start_from_snapshot/2",
+        "Crank.can_crank?/2",
+        "Crank.from_snapshot/1",
+        "Crank.resume/3",
+        "Crank.crank/2",
+        "Crank.crank!/2"
       ]
     ]
   end
