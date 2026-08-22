@@ -1,0 +1,412 @@
+defmodule Crank.Server.DurableTest do
+  use ExUnit.Case, async: true
+
+  alias Crank.Journal
+  alias Crank.Recovery.Store
+  alias Crank.Recovery.Store.ETS
+  alias Crank.Server.Durable
+
+  defmodule Door do
+    use Crank
+
+    @impl true
+    def start(_), do: {:ok, :locked, %{}}
+
+    @impl true
+    def turn(:unlock, :locked, memory), do: {:next, :unlocked, memory}
+    def turn(:lock, :unlocked, memory), do: {:next, :locked, memory}
+  end
+
+  defmodule CreateSend do
+    use Crank
+
+    @impl true
+    def start(dest), do: {:ok, :idle, %{dest: dest}}
+
+    @impl true
+    def turn(_event, _state, memory), do: {:stay, memory}
+
+    @impl true
+    def wants(:idle, %{dest: dest}), do: [{:send, dest, :created}]
+    def wants(_, _), do: []
+  end
+
+  defmodule OffProbe do
+    use Crank
+
+    @impl true
+    def start(parent) do
+      send(parent, :machine_start)
+      {:ok, :idle, %{parent: parent}}
+    end
+
+    @impl true
+    def turn(_event, _state, memory), do: {:stay, memory}
+
+    @impl true
+    def wants(_state, %{parent: parent}) do
+      send(parent, :machine_wants)
+      []
+    end
+  end
+
+  defmodule StopStart do
+    use Crank
+
+    @impl true
+    def start(_), do: {:stop, :nope}
+
+    @impl true
+    def turn(_event, _state, memory), do: {:stay, memory}
+  end
+
+  defmodule BadStart do
+    use Crank
+
+    @impl true
+    def start(_), do: :oops
+
+    @impl true
+    def turn(_event, _state, memory), do: {:stay, memory}
+  end
+
+  defmodule BoomClock do
+    def unix_ms(_), do: raise("clock sampled")
+    def monotonic(_), do: raise("clock sampled")
+  end
+
+  defmodule BlockLoad do
+    defstruct [:parent, :inner]
+
+    def load(%{parent: parent, inner: inner}, id) do
+      send(parent, {:load, id, self()})
+
+      receive do
+        :proceed -> Store.ETS.load(inner, id)
+      after
+        5_000 -> {:error, :block_timeout}
+      end
+    end
+
+    def commit(%{inner: inner}, id, expected, snapshot, pending) do
+      Store.ETS.commit(inner, id, expected, snapshot, pending)
+    end
+  end
+
+  defmodule SpyLoad do
+    defstruct [:parent, :inner]
+
+    def load(%{parent: parent, inner: inner}, id) do
+      send(parent, {:challenger_load, id})
+      Store.ETS.load(inner, id)
+    end
+
+    def commit(%{inner: inner}, id, expected, snapshot, pending) do
+      Store.ETS.commit(inner, id, expected, snapshot, pending)
+    end
+  end
+
+  defmodule AlwaysMissing do
+    defstruct [:inner]
+
+    def load(_store, _id), do: :not_found
+
+    def commit(%{inner: inner}, id, expected, snapshot, pending) do
+      Store.ETS.commit(inner, id, expected, snapshot, pending)
+    end
+  end
+
+  defmodule DiskError do
+    defstruct []
+    def load(_store, _id), do: {:error, :disk}
+    def commit(_store, _id, _expected, _snapshot, _pending), do: {:error, :disk}
+  end
+
+  setup do
+    Process.flag(:trap_exit, true)
+    dest = :"dest_#{System.unique_integer([:positive])}"
+    true = Process.register(self(), dest)
+
+    on_exit(fn ->
+      if Process.whereis(dest) == self(), do: Process.unregister(dest)
+    end)
+
+    %{
+      dest: dest,
+      store: ETS.new(),
+      name: :"dur_#{System.unique_integer([:positive])}",
+      id: {:machine, System.unique_integer([:positive])}
+    }
+  end
+
+  defp start!(store, id, module, args, name, extra \\ []) do
+    assert {:ok, pid} =
+             Durable.start_link(store, id, module, args, Keyword.put(extra, :name, name))
+
+    pid
+  end
+
+  test "start_link requires :name and does not load without it", %{store: store, id: id} do
+    assert {:error, {:crank_durable_name_required, ^id}} =
+             Durable.start_link(store, id, Door, [], [])
+  end
+
+  test "rejects journal, id, and resource_limits", %{store: store, id: id, name: name} do
+    assert_raise ArgumentError, ~r/journal/, fn ->
+      Durable.start_link(store, id, Door, [], name: name, journal: :x)
+    end
+
+    assert_raise ArgumentError, ~r/:id/, fn ->
+      Durable.start_link(store, id, Door, [], name: name, id: :x)
+    end
+
+    assert_raise ArgumentError, ~r/resource_limits/, fn ->
+      Durable.start_link(store, id, Door, [], name: name, resource_limits: [])
+    end
+  end
+
+  test "child_spec id, transient restart, and shutdown default", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    spec = Durable.child_spec({store, id, Door, [], [name: name]})
+    assert spec.id == {Crank.Server.Durable, id}
+    assert spec.restart == :transient
+    assert spec.shutdown == 5_000
+    assert spec.start == {Durable, :start_supervised, [store, id, Door, [], [name: name]]}
+
+    assert_raise ArgumentError, ~r/transient/, fn ->
+      Durable.child_spec({store, id, Door, [], [name: name, restart: :permanent]})
+    end
+
+    spec = Durable.child_spec({store, id, Door, [], [name: name, shutdown: 1]})
+    assert spec.shutdown == 1
+    assert spec.restart == :transient
+  end
+
+  test "local duplicate name is rejected before challenger Store.load", %{
+    id: id,
+    name: name
+  } do
+    inner = ETS.new()
+    blocked = %BlockLoad{parent: self(), inner: inner}
+    parent = self()
+
+    starter =
+      spawn(fn ->
+        send(parent, {:starter, Durable.start_link(blocked, id, Door, [], name: name)})
+      end)
+
+    assert_receive {:load, ^id, loader}
+    spy = %SpyLoad{parent: self(), inner: ETS.new()}
+
+    assert {:error, {:already_started, _pid}} =
+             Durable.start_link(spy, {:other, 1}, Door, [], name: name)
+
+    refute_received {:challenger_load, _}
+    send(loader, :proceed)
+    assert_receive {:starter, {:ok, pid}}
+    assert Process.alive?(pid)
+    Process.exit(starter, :kill)
+    :ok = Crank.Server.stop(pid)
+  end
+
+  test "Registry via duplicate name is rejected before challenger Store.load", %{id: id} do
+    {:ok, _} = Registry.start_link(keys: :unique, name: __MODULE__.Reg)
+    via = {:via, Registry, {__MODULE__.Reg, id}}
+    inner = ETS.new()
+    blocked = %BlockLoad{parent: self(), inner: inner}
+    parent = self()
+
+    spawn(fn ->
+      send(parent, {:starter, Durable.start_link(blocked, id, Door, [], name: via)})
+    end)
+
+    assert_receive {:load, ^id, loader}
+    spy = %SpyLoad{parent: self(), inner: ETS.new()}
+
+    assert {:error, {:already_started, _pid}} =
+             Durable.start_link(spy, {:other, 2}, Door, [], name: via)
+
+    refute_received {:challenger_load, _}
+    send(loader, :proceed)
+    assert_receive {:starter, {:ok, pid}}
+    :ok = Crank.Server.stop(pid)
+  end
+
+  test "create drains immediate send before start_link acknowledgement", %{
+    store: store,
+    id: id,
+    name: name,
+    dest: dest
+  } do
+    handler = attach_start(CreateSend)
+    pid = start!(store, id, CreateSend, dest, name)
+    assert_received :created
+    assert {:ok, version, _snap, []} = Store.load(store, id)
+    assert version >= 1
+    assert_received {:start_tel, %{module: CreateSend}}
+    assert Crank.Server.reading(pid) == :idle
+    :ok = Crank.Server.stop(pid)
+    :telemetry.detach(handler)
+  end
+
+  test "running resume drains leftover immediate before acknowledgement", %{
+    store: store,
+    id: id,
+    name: name,
+    dest: dest
+  } do
+    want = {:send, dest, :resumed}
+    snap = Store.snapshot!(Crank.snapshot(Crank.new(Door)))
+
+    intent = %{
+      id: Journal.effect_id(id, 0, want),
+      want: want,
+      due_at: nil,
+      delivery: :at_least_once
+    }
+
+    assert {:ok, 1} = Store.commit(store, id, 0, snap, [intent])
+
+    handler = attach_resume(Door)
+    pid = start!(store, id, Door, [], name)
+    assert_received :resumed
+    assert {:ok, _v, _snap, []} = Store.load(store, id)
+    assert_received {:resume_tel, %{module: Door}}
+    assert Crank.Server.reading(pid) == :locked
+    :ok = Crank.Server.stop(pid)
+    :telemetry.detach(handler)
+  end
+
+  test "off recovery drains residual send, calls no machine or Clock, returns :ignore", %{
+    store: store,
+    id: id,
+    name: name,
+    dest: dest
+  } do
+    parent = self()
+    want = {:send, dest, :off_send}
+
+    snap = %{
+      module: OffProbe,
+      state: :idle,
+      memory: %{},
+      visit_seq: 0,
+      engine: {:off, :done}
+    }
+
+    intent = %{
+      id: Journal.effect_id(id, 0, want),
+      want: want,
+      due_at: nil,
+      delivery: :at_least_once
+    }
+
+    assert {:ok, 1} = Store.commit(store, id, 0, Store.snapshot!(snap), [intent])
+
+    {h1, h2} = attach_lifecycle(OffProbe)
+
+    assert :ignore =
+             Durable.start_link(store, id, OffProbe, parent, name: name, clock: {BoomClock, nil})
+
+    assert_received :off_send
+    refute_received :machine_start
+    refute_received :machine_wants
+    refute_received {:start_tel, _}
+    refute_received {:resume_tel, _}
+    assert {:ok, _v, %{engine: {:off, :done}}, []} = Store.load(store, id)
+    :telemetry.detach(h1)
+    :telemetry.detach(h2)
+  end
+
+  test "instantiate {:stop, reason} is a visible start error, not :ignore", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    assert {:error, {:crank_durable_start_stopped, ^id, :nope}} =
+             Durable.start_link(store, id, StopStart, [], name: name)
+  end
+
+  test "instantiate tagged error is crank_durable_start_error", %{
+    store: store,
+    id: id,
+    name: name
+  } do
+    assert {:error, {:crank_durable_start_error, ^id, {:invalid_start_result, :oops}}} =
+             Durable.start_link(store, id, BadStart, [], name: name)
+  end
+
+  test "direct start_link keeps initial CAS conflict; wrapper maps only that to :ignore", %{
+    id: id,
+    name: name
+  } do
+    inner = ETS.new()
+    store = %AlwaysMissing{inner: inner}
+    pid = start!(store, id, Door, [], name)
+    other = :"other_#{System.unique_integer([:positive])}"
+
+    assert {:error, {:shutdown, {:crank_store_conflict, ^id, 0}}} =
+             Durable.start_link(store, id, Door, [], name: other)
+
+    assert :ignore = Durable.start_supervised(store, id, Door, [], name: other)
+
+    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
+    spec = Durable.child_spec({store, {:disk, id}, Door, [], [name: :"disk_#{name}"]})
+
+    disk_spec = %{
+      spec
+      | id: {Durable, {:disk, id}},
+        start:
+          {Durable, :start_supervised,
+           [%DiskError{}, {:disk, id}, Door, [], [name: :"disk_#{name}"]]}
+    }
+
+    assert {:error, {{:crank_store_error, {:disk, ^id}, :disk}, _}} =
+             Supervisor.start_child(sup, disk_spec)
+
+    :ok = Crank.Server.stop(pid)
+    Supervisor.stop(sup)
+  end
+
+  test "generic store error stays visible on direct start_link", %{id: id, name: name} do
+    assert {:error, {:crank_store_error, ^id, :disk}} =
+             Durable.start_link(%DiskError{}, id, Door, [], name: name)
+  end
+
+  test "module mismatch is a bare abnormal reason", %{store: store, id: id, name: name} do
+    snap = Store.snapshot!(Crank.snapshot(Crank.new(Door)))
+    assert {:ok, 1} = Store.commit(store, id, 0, snap, [])
+
+    assert {:error, {:crank_durable_module_mismatch, ^id, Door, CreateSend}} =
+             Durable.start_link(store, id, CreateSend, :none, name: name)
+  end
+
+  defp attach_start(module), do: attach_filtered([:crank, :start], module, :start_tel)
+  defp attach_resume(module), do: attach_filtered([:crank, :resume], module, :resume_tel)
+
+  defp attach_lifecycle(module) do
+    h1 = attach_start(module)
+    h2 = attach_resume(module)
+    {h1, h2}
+  end
+
+  defp attach_filtered(event, module, tag) do
+    parent = self()
+    handler = "#{tag}-#{inspect(parent)}-#{System.unique_integer([:positive])}"
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    :telemetry.attach(
+      handler,
+      event,
+      fn _, _, metadata, _ ->
+        if metadata.module == module, do: send(parent, {tag, metadata})
+      end,
+      nil
+    )
+
+    handler
+  end
+end
