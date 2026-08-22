@@ -2,9 +2,10 @@ defmodule Crank.PurityTrace.Session do
   @moduledoc false
 
   # Private extract of the PurityTrace engine. Public facade delegates
-  # `trace_pure/2` here. `trace/2` is one session per call. `trace_sequence/4`
-  # is one session per nonempty event list and one worker per event; the
-  # parent holds the successful-machine prefix.
+  # `trace_pure/2` here. `trace/2` is one session via `with_trace_session/3`.
+  # `trace_sequence/4` is one session per nonempty event list and one worker
+  # per event. Step results are `{:cont, next} | {:halt, payload}`; the parent
+  # prefix includes the initial machine, matching PropertyTest acc-before.
 
   alias Crank.Errors
   alias Crank.PurityTrace
@@ -28,58 +29,26 @@ defmodule Crank.PurityTrace.Session do
     parent = self()
     heap_words = div(max_heap_bytes, :erlang.system_info(:wordsize))
 
-    # Step 1 — Spawn paused worker. The worker is unlinked from the caller
-    # so user-fun crashes don't propagate; a monitor is set up below.
-    worker = spawn_paused_worker(fun, heap_words, check_atom_table)
-
-    # Step 2 — Pre-load forbidden targets in the caller's process so
+    # Pre-load forbidden targets in the caller's process so
     # `:trace.function/4` arms (it returns 0 silently for unloaded
     # modules). Done outside the Coordinator to avoid blocking it on
     # `:code_server.call/1`.
     Enum.each(forbidden, &preload_target/1)
 
-    # Step 3 — Set up the entire trace session in ONE Coordinator
-    # round-trip: create session, arm every forbidden pattern, attach
-    # to the worker. The Coordinator funnels every `:trace.*` call
-    # because the underlying BEAM API is not thread-safe across
-    # concurrent callers — empirically, ~30% of trace events are
-    # dropped without serialisation. Doing setup as one call
-    # (instead of 3) keeps the Coordinator's mailbox bounded under
-    # parallel property tests; per-call round-trips saturated it
-    # and triggered ExUnit's 60s property timeout (CI run 25586902676).
-    session =
-      Coordinator.exec(fn ->
-        s = :trace.session_create(:crank_purity_trace, parent, [])
-        Enum.each(forbidden, &arm_pattern(s, &1))
-        :trace.process(s, worker, true, [:call, :arity])
-        s
-      end)
-
-    try do
-      monitor_ref = Process.monitor(worker)
-
-      # Step 4 — Release the worker. Trace is fully armed.
-      send(worker, :start)
-
-      # Step 5 — Collect trace events until the worker exits or times out.
-      collect_loop(worker, monitor_ref, timeout, [], allow, session)
-    after
-      # Step 6 — Cleanup is unconditional. session_destroy is idempotent.
-      _ =
-        Coordinator.exec(fn ->
-          :trace.session_destroy(session)
-        end)
-    end
+    with_trace_session(parent, forbidden, fn session ->
+      run_traced(fun, session, heap_words, check_atom_table, timeout, allow)
+    end)
   end
 
   @spec trace_sequence(term(), [term()], (term(), term() -> term()), keyword()) ::
           {:ok, term(), [term()]}
+          | {:halt, term(), [term()], [PurityTrace.trace_event()], term()}
           | {:impurity, [Crank.Errors.Violation.t()], [term()], [PurityTrace.trace_event()],
              term()}
           | {:resource_exhausted, :heap | :timeout | :trace_sync_timeout, [term()],
              [PurityTrace.trace_event()], term()}
   def trace_sequence(initial, [], step, _opts) when is_function(step, 2) do
-    {:ok, initial, []}
+    {:ok, initial, [initial]}
   end
 
   def trace_sequence(initial, events, step, opts)
@@ -162,6 +131,11 @@ defmodule Crank.PurityTrace.Session do
     spawn_paused_worker(close_current(step, current, event), heap_words, check_atom_table)
   end
 
+  defp run_traced(fun, session, heap_words, check_atom_table, timeout, allow) do
+    worker = spawn_paused_worker(fun, heap_words, check_atom_table)
+    attach_and_collect(worker, session, timeout, allow)
+  end
+
   defp with_trace_session(parent, forbidden, fun) do
     session =
       Coordinator.exec(fn ->
@@ -186,12 +160,18 @@ defmodule Crank.PurityTrace.Session do
 
   defp scan_events(events, initial, step, session, heap_words, check_atom_table, timeout, allow) do
     result =
-      Enum.reduce_while(events, {:scan, initial, []}, fn event, {:scan, current, acc} ->
+      Enum.reduce_while(events, {:scan, initial, [initial]}, fn event, {:scan, current, acc} ->
         emit_allow_telemetry(allow)
 
         case run_step(step, current, event, session, heap_words, check_atom_table, timeout, allow) do
-          {:ok, next, _trace} ->
-            {:cont, {:scan, next, [next | acc]}}
+          {:ok, step_result, trace} ->
+            case step_decision(step_result) do
+              {:continue, next} ->
+                {:cont, {:scan, next, [next | acc]}}
+
+              {:stop, payload} ->
+                {:halt, {:halt, payload, Enum.reverse(acc), trace, event}}
+            end
 
           {:impurity, vs, trace} ->
             {:halt, {:impurity, vs, Enum.reverse(acc), trace, event}}
@@ -207,9 +187,16 @@ defmodule Crank.PurityTrace.Session do
     end
   end
 
+  defp step_decision({:cont, next}), do: {:continue, next}
+  defp step_decision({:halt, payload}), do: {:stop, payload}
+  defp step_decision(other), do: {:stop, other}
+
   defp run_step(step, current, event, session, heap_words, check_atom_table, timeout, allow) do
     worker = spawn_step(step, current, event, heap_words, check_atom_table)
+    attach_and_collect(worker, session, timeout, allow)
+  end
 
+  defp attach_and_collect(worker, session, timeout, allow) do
     try do
       Coordinator.exec(fn ->
         1 = :trace.process(session, worker, true, [:call, :arity])

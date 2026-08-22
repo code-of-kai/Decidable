@@ -17,20 +17,20 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     Session.trace_sequence(initial, events, step, opts)
   end
 
-  defp add(current, event), do: current + event
+  defp add(current, event), do: {:cont, current + event}
 
   describe "empty sequence" do
-    test "returns {:ok, initial, []} without creating a session" do
+    test "returns {:ok, initial, [initial]} without creating a session" do
       coordinator = Process.whereis(Coordinator)
       observer = LifecycleObserver.open()
 
       try do
-        assert {:ok, :init, []} = seq(:init, [], fn current, _event -> current end)
+        assert {:ok, :init, [:init]} = seq(:init, [], fn current, _event -> {:cont, current} end)
         assert LifecycleObserver.delivered_count(observer) == 0
 
         messages = LifecycleObserver.flush(observer)
 
-        assert %{creates: 0, destroys: 0, attaches: 0} =
+        assert %{creates: 0, destroys: 0, attaches: 0, arms: 0} =
                  LifecycleObserver.count_subject(messages, coordinator, self())
       after
         LifecycleObserver.close(observer)
@@ -38,15 +38,15 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     end
 
     test "skips validate_allow! so a malformed :allow list is ignored" do
-      assert {:ok, :init, []} =
-               seq(:init, [], fn current, _event -> current end, allow: [:not_a_tuple])
+      assert {:ok, :init, [:init]} =
+               seq(:init, [], fn current, _event -> {:cont, current} end, allow: [:not_a_tuple])
     end
 
     test "emits no :allow telemetry" do
       ref = :telemetry_test.attach_event_handlers(self(), [[:crank, :suppression]])
 
       try do
-        assert {:ok, 0, []} =
+        assert {:ok, 0, [0]} =
                  seq(0, [], &add/2,
                    forbidden_modules: @rand_only,
                    allow: [{:rand, :_, :_, reason: "unused"}]
@@ -60,14 +60,14 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
   end
 
   describe "successful scan" do
-    test "parent keeps the successful-machine prefix; last is the final current" do
-      assert {:ok, 6, [1, 3, 6]} = seq(0, [1, 2, 3], &add/2)
+    test "parent prefix includes the initial machine" do
+      assert {:ok, 6, [0, 1, 3, 6]} = seq(0, [1, 2, 3], &add/2)
     end
 
-    test "N=10 and N=100 stay current-only in the result prefix" do
+    test "N=10 and N=100 stay current-only in the worker; prefix keeps initial" do
       for n <- [10, 100] do
         events = Enum.to_list(1..n)
-        expected = Enum.scan(events, 0, &(&1 + &2))
+        expected = [0 | Enum.scan(events, 0, &(&1 + &2))]
         last = List.last(expected)
         assert {:ok, ^last, ^expected} = seq(0, events, &add/2)
         assert last == div(n * (n + 1), 2)
@@ -75,8 +75,80 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     end
   end
 
+  describe "first-terminal halt" do
+    test "[:ok, :bad, :later] tagged outcomes halt at :bad and do not run :later" do
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      try do
+        step = fn current, event ->
+          Agent.update(counter, &(&1 + 1))
+
+          case event do
+            :ok -> {:cont, current + 1}
+            :bad -> {:halt, :invalid}
+            :later -> {:cont, current + 100}
+          end
+        end
+
+        assert {:halt, :invalid, prefix, _trace, :bad} = seq(0, [:ok, :bad, :later], step)
+        assert prefix == [0, 1]
+        assert Agent.get(counter, & &1) == 2
+      after
+        Agent.stop(counter)
+      end
+    end
+
+    test "bare (non-cont/halt) step results halt rather than becoming current" do
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      try do
+        step = fn current, event ->
+          Agent.update(counter, &(&1 + 1))
+
+          case event do
+            :ok -> {:cont, current + 1}
+            :bad -> :not_a_decision
+            :later -> {:cont, current + 100}
+          end
+        end
+
+        assert {:halt, :not_a_decision, [0, 1], _trace, :bad} =
+                 seq(0, [:ok, :bad, :later], step)
+
+        assert Agent.get(counter, & &1) == 2
+      after
+        Agent.stop(counter)
+      end
+    end
+
+    test "impurity outranks halt" do
+      step = fn current, event ->
+        if event == :bad do
+          _ = DateTime.utc_now()
+          {:halt, :should_not_surface}
+        else
+          {:cont, current + 1}
+        end
+      end
+
+      assert {:impurity, violations, prefix, trace, :bad} =
+               seq(0, [:ok, :bad, :later], step, forbidden_modules: @datetime_only)
+
+      assert prefix == [0, 1]
+
+      assert Enum.any?(violations, fn v ->
+               v.code == "CRANK_PURITY_007" and v.violating_call.module == DateTime
+             end)
+
+      assert Enum.any?(trace, fn
+               {:call, {DateTime, _, _}} -> true
+               _ -> false
+             end)
+    end
+  end
+
   describe "stop at first failure" do
-    test "impurity returns prefix excluding the failing turn and the offending event" do
+    test "impurity prefix includes initial and excludes the failing turn" do
       {:ok, counter} = Agent.start_link(fn -> 0 end)
 
       try do
@@ -85,16 +157,16 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
 
           if event == :bad do
             _ = DateTime.utc_now()
-            current
+            {:cont, current}
           else
-            current + 1
+            {:cont, current + 1}
           end
         end
 
         assert {:impurity, violations, prefix, trace, :bad} =
                  seq(0, [:a, :b, :bad, :c], step, forbidden_modules: @datetime_only)
 
-        assert prefix == [1, 2]
+        assert prefix == [0, 1, 2]
         assert Agent.get(counter, & &1) == 3
 
         assert Enum.any?(violations, fn v ->
@@ -110,38 +182,38 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       end
     end
 
-    test "impurity on the first event returns an empty prefix" do
-      assert {:impurity, [_ | _], [], _trace, :e} =
+    test "impurity on the first event keeps only the initial machine" do
+      assert {:impurity, [_ | _], [:unused], _trace, :e} =
                seq(:unused, [:e], fn _current, _event -> DateTime.utc_now() end,
                  forbidden_modules: @datetime_only
                )
     end
 
-    test "timeout returns prefix excluding the exhausting turn" do
+    test "timeout prefix includes initial and excludes the exhausting turn" do
       tight_loop = fn f -> f.(f) end
 
       step = fn current, event ->
         if event == :hang do
           tight_loop.(tight_loop)
         else
-          current + 1
+          {:cont, current + 1}
         end
       end
 
-      assert {:resource_exhausted, :timeout, [1], _trace, :hang} =
+      assert {:resource_exhausted, :timeout, [0, 1], _trace, :hang} =
                seq(0, [:ok, :hang, :later], step, timeout: 100, forbidden_modules: @rand_only)
     end
 
-    test "heap exhaustion returns prefix excluding the exhausting turn" do
+    test "heap exhaustion prefix includes initial and excludes the exhausting turn" do
       step = fn current, event ->
         if event == :blow do
           Enum.to_list(1..10_000_000)
         else
-          current + 1
+          {:cont, current + 1}
         end
       end
 
-      assert {:resource_exhausted, :heap, [1], _trace, :blow} =
+      assert {:resource_exhausted, :heap, [0, 1], _trace, :blow} =
                seq(0, [:ok, :blow, :later], step,
                  max_heap_size: 200_000,
                  timeout: 5_000,
@@ -149,7 +221,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
                )
     end
 
-    test "worker raise destroys the session and does not run later events" do
+    test "worker throw destroys the session and does not run later events" do
       {:ok, counter} = Agent.start_link(fn -> 0 end)
       coordinator = Process.whereis(Coordinator)
       observer = LifecycleObserver.open()
@@ -157,7 +229,59 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       try do
         step = fn current, event ->
           Agent.update(counter, &(&1 + 1))
-          if event == :boom, do: raise("boom"), else: current + 1
+          if event == :boom, do: throw(:nope), else: {:cont, current + 1}
+        end
+
+        assert catch_throw(seq(0, [:ok, :boom, :later], step)) == :nope
+        assert Agent.get(counter, & &1) == 2
+
+        messages = LifecycleObserver.flush(observer)
+        counts = LifecycleObserver.count_subject(messages, coordinator, self())
+        assert counts.creates == 1
+        assert counts.destroys == 1
+        assert counts.attaches == 2
+        assert Enum.all?(counts.workers, fn worker -> not Process.alive?(worker) end)
+      after
+        LifecycleObserver.close(observer)
+        Agent.stop(counter)
+      end
+    end
+
+    test "worker exit destroys the session and does not run later events" do
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+      coordinator = Process.whereis(Coordinator)
+      observer = LifecycleObserver.open()
+
+      try do
+        step = fn current, event ->
+          Agent.update(counter, &(&1 + 1))
+          if event == :boom, do: exit(:nope), else: {:cont, current + 1}
+        end
+
+        assert catch_exit(seq(0, [:ok, :boom, :later], step)) == :nope
+        assert Agent.get(counter, & &1) == 2
+
+        messages = LifecycleObserver.flush(observer)
+        counts = LifecycleObserver.count_subject(messages, coordinator, self())
+        assert counts.creates == 1
+        assert counts.destroys == 1
+        assert counts.attaches == 2
+        assert Enum.all?(counts.workers, fn worker -> not Process.alive?(worker) end)
+      after
+        LifecycleObserver.close(observer)
+        Agent.stop(counter)
+      end
+    end
+
+    test "worker raise still 1/1 destroy and zero surviving workers" do
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+      coordinator = Process.whereis(Coordinator)
+      observer = LifecycleObserver.open()
+
+      try do
+        step = fn current, event ->
+          Agent.update(counter, &(&1 + 1))
+          if event == :boom, do: raise("boom"), else: {:cont, current + 1}
         end
 
         assert_raise RuntimeError, "boom", fn ->
@@ -167,9 +291,11 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
         assert Agent.get(counter, & &1) == 2
 
         messages = LifecycleObserver.flush(observer)
-
-        assert %{creates: 1, destroys: 1, attaches: 2} =
-                 LifecycleObserver.count_subject(messages, coordinator, self())
+        counts = LifecycleObserver.count_subject(messages, coordinator, self())
+        assert counts.creates == 1
+        assert counts.destroys == 1
+        assert counts.attaches == 2
+        assert Enum.all?(counts.workers, fn worker -> not Process.alive?(worker) end)
       after
         LifecycleObserver.close(observer)
         Agent.stop(counter)
@@ -178,26 +304,24 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
   end
 
   describe "lifecycle" do
-    test "nonempty sequence is one create, one arm-session, N attaches, N delivered, one destroy" do
+    test "nonempty sequence is one create, one arm, N attaches, N delivered, one true destroy" do
       coordinator = Process.whereis(Coordinator)
       observer = LifecycleObserver.open()
       events = [:a, :b, :c, :d]
 
       try do
-        assert {:ok, 4, [1, 2, 3, 4]} = seq(0, events, fn current, _event -> current + 1 end)
+        assert {:ok, 4, [0, 1, 2, 3, 4]} =
+                 seq(0, events, fn current, _event -> {:cont, current + 1} end)
 
-        # `:trace.delivered/2` does not emit meta `{:trace, ...}` call messages
-        # (it is `erlang:trace_delivered/1`; the confirmation is
-        # `{:trace_delivered, worker, ref}`, consumed by collect_loop).
-        # Session-scoped `:call_count` still increments on the observer.
         assert LifecycleObserver.delivered_count(observer) == 4
 
         messages = LifecycleObserver.flush(observer)
 
-        assert %{creates: 1, destroys: 1, attaches: 4, workers: workers} =
+        assert %{creates: 1, destroys: 1, attaches: 4, arms: 1, workers: workers} =
                  LifecycleObserver.count_subject(messages, coordinator, self())
 
         assert MapSet.size(MapSet.new(workers)) == 4
+        assert Enum.all?(workers, fn worker -> not Process.alive?(worker) end)
       after
         LifecycleObserver.close(observer)
       end
@@ -208,11 +332,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       observer = LifecycleObserver.open()
 
       try do
-        # {:ok, _, _} means collect_loop got `{:trace_delivered, worker, ref}`
-        # in this mailbox. If `:trace.delivered/2` moved into Coordinator.exec,
-        # the reply would land on the Coordinator and this would be
-        # {:resource_exhausted, :trace_sync_timeout, _}.
-        assert {:ok, 1, [1]} = seq(0, [:e], fn current, _event -> current + 1 end)
+        assert {:ok, 1, [0, 1]} = seq(0, [:e], fn current, _event -> {:cont, current + 1} end)
         messages = LifecycleObserver.flush(observer)
         counts = LifecycleObserver.count_subject(messages, coordinator, self())
         assert counts.creates == 1
@@ -220,6 +340,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
         assert counts.create_caller == coordinator
         assert counts.destroy_caller == coordinator
         assert counts.attach_caller == coordinator
+        assert Enum.all?(counts.workers, fn worker -> not Process.alive?(worker) end)
       after
         LifecycleObserver.close(observer)
       end
@@ -236,7 +357,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       ]
 
       try do
-        assert {:ok, 6, [1, 3, 6]} =
+        assert {:ok, 6, [0, 1, 3, 6]} =
                  seq(0, [1, 2, 3], &add/2, forbidden_modules: @rand_only, allow: allow)
 
         events =
@@ -255,7 +376,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
 
     test "malformed :allow on a nonempty sequence still raises ArgumentError" do
       assert_raise ArgumentError, ~r/must be \{module/, fn ->
-        seq(:init, [:e], fn current, _event -> current end, allow: [:not_a_tuple])
+        seq(:init, [:e], fn current, _event -> {:cont, current} end, allow: [:not_a_tuple])
       end
     end
   end
@@ -264,12 +385,14 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     test "one event matches Session.trace/2 verdicts" do
       opts = @closed
       assert {:ok, 4, []} = Session.trace(fn -> 2 + 2 end, opts)
-      assert {:ok, 4, [4]} = seq(:unused, [:e], fn _current, _event -> 2 + 2 end, opts)
+
+      assert {:ok, 4, [:unused, 4]} =
+               seq(:unused, [:e], fn _current, _event -> {:cont, 2 + 2} end, opts)
 
       assert {:impurity, vs1, _trace1} =
                Session.trace(fn -> DateTime.utc_now() end, forbidden_modules: @datetime_only)
 
-      assert {:impurity, vs2, [], _trace2, :e} =
+      assert {:impurity, vs2, [:unused], _trace2, :e} =
                seq(:unused, [:e], fn _current, _event -> DateTime.utc_now() end,
                  forbidden_modules: @datetime_only
                )
@@ -309,7 +432,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       step = fn current, event ->
         {:total_heap_size, heap} = Process.info(self(), :total_heap_size)
         send(parent, {:worker_heap, current.visit_seq, heap})
-        %{current | visit_seq: current.visit_seq + 1, extra: List.duplicate(event, 8)}
+        {:cont, %{current | visit_seq: current.visit_seq + 1, extra: List.duplicate(event, 8)}}
       end
 
       initial = make.(0)
@@ -317,7 +440,8 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
 
       assert {:ok, last, prefix} = seq(initial, events, step)
       assert last.visit_seq == n
-      assert length(prefix) == n
+      assert length(prefix) == n + 1
+      assert hd(prefix).visit_seq == 0
 
       heaps =
         for _ <- 1..n do
@@ -342,7 +466,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       refute function_exported?(Session, :trace_reduce, 3)
     end
 
-    test "close_current/3 and spawn_step/5 are the isolation seam" do
+    test "close_current/3, spawn_step/5, with_trace_session/3, and attach_and_collect/4 exist" do
       path = :code.which(Session)
 
       {:ok, {_, [{:abstract_code, {:raw_abstract_v1, forms}}]}} =
@@ -350,12 +474,25 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
 
       funs =
         for {:function, _anno, name, arity, _clauses} <- forms,
-            name in [:close_current, :spawn_step, :trace_sequence, :trace_reduce],
+            name in [
+              :close_current,
+              :spawn_step,
+              :trace_sequence,
+              :trace_reduce,
+              :with_trace_session,
+              :attach_and_collect,
+              :run_traced,
+              :step_decision
+            ],
             do: {name, arity}
 
       assert {:close_current, 3} in funs
       assert {:spawn_step, 5} in funs
       assert {:trace_sequence, 4} in funs
+      assert {:with_trace_session, 3} in funs
+      assert {:attach_and_collect, 4} in funs
+      assert {:run_traced, 6} in funs
+      assert {:step_decision, 1} in funs
       refute {:trace_reduce, 4} in funs
     end
 
@@ -370,8 +507,6 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       [boundary] = boundaries
       exports = boundary.opts[:exports]
 
-      # `use Boundary` inside `Crank` stores the alias atom `PurityTrace`,
-      # not the expanded `Crank.PurityTrace` this test module aliases.
       assert Enum.any?(exports, fn
                mod when is_atom(mod) -> Module.split(mod) == ["PurityTrace"]
                _ -> false
@@ -424,7 +559,8 @@ defmodule Crank.PurityTrace.SessionSequenceTest.LifecycleObserver do
   @observed_mfas [
     {:trace, :session_create, 3},
     {:trace, :session_destroy, 1},
-    {:trace, :process, 4}
+    {:trace, :process, 4},
+    {:trace, :function, 4}
   ]
 
   def open do
@@ -451,7 +587,8 @@ defmodule Crank.PurityTrace.SessionSequenceTest.LifecycleObserver do
     receive do
       {:trace_delivered, :all, ^ref} -> :ok
     after
-      1_000 -> :ok
+      1_000 ->
+        raise "observer :trace.delivered/2 did not confirm within 1000ms"
     end
 
     drain([])
@@ -480,7 +617,8 @@ defmodule Crank.PurityTrace.SessionSequenceTest.LifecycleObserver do
         %{
           caller: ^coordinator,
           mfa: {:trace, :session_destroy, 1},
-          args: [session]
+          args: [session],
+          return: true
         } ->
           session in session_handles
 
@@ -503,6 +641,19 @@ defmodule Crank.PurityTrace.SessionSequenceTest.LifecycleObserver do
           false
       end)
 
+    arms =
+      Enum.filter(pairs, fn
+        %{
+          caller: ^coordinator,
+          mfa: {:trace, :function, 4},
+          args: [session, _mfa, true, []]
+        } ->
+          session in session_handles
+
+        _ ->
+          false
+      end)
+
     workers =
       Enum.map(attaches, fn %{args: [_session, worker, true, _flags]} -> worker end)
 
@@ -510,6 +661,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest.LifecycleObserver do
       creates: length(creates),
       destroys: length(destroys),
       attaches: length(attaches),
+      arms: length(arms),
       workers: workers,
       create_caller: if(creates == [], do: nil, else: coordinator),
       destroy_caller: if(destroys == [], do: nil, else: coordinator),
