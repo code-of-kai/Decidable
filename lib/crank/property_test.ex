@@ -75,20 +75,25 @@ defmodule Crank.PropertyTest do
   """
   @spec turn_traced(Crank.t(), [term()], keyword()) :: traced_result()
   def turn_traced(%Crank{} = machine, events, opts \\ []) when is_list(events) do
-    do_turn_traced(events, [machine], opts)
+    case Crank.PurityTrace.Session.trace_reduce(machine, events, &Crank.turn/2, opts) do
+      {:ok, accs, _trace} ->
+        map_ok_machines(accs)
+
+      {:impurity, violations, accs, trace, event} ->
+        {:impurity, violations, accs, trace, event}
+
+      {:resource_exhausted, kind, accs, trace, event} ->
+        {:resource_exhausted, kind, accs, trace, event}
+    end
   end
 
-  defp do_turn_traced([], acc, _opts), do: {:ok, Enum.reverse(acc)}
+  defp map_ok_machines(accs) do
+    case Enum.split_while(accs, &match?(%Crank{}, &1)) do
+      {all, []} ->
+        {:ok, all}
 
-  defp do_turn_traced([event | rest], [last | _] = acc, opts) do
-    case PurityTrace.trace_pure(fn -> Crank.turn(last, event) end, opts) do
-      {:ok, %Crank{} = next, _trace} ->
-        do_turn_traced(rest, [next | acc], opts)
-
-      {:ok, other, _trace} ->
-        # `Crank.turn/2` is supposed to return a `%Crank{}`; if it didn't,
-        # surface that as a property failure rather than swallowing.
-        machines = Enum.reverse(acc)
+      {prefix, [other | _]} ->
+        event = :invalid_turn_result
 
         violation =
           Crank.Errors.build("CRANK_TYPE_003",
@@ -96,13 +101,7 @@ defmodule Crank.PropertyTest do
             metadata: %{layer: :runtime, returned: other}
           )
 
-        {:impurity, [violation], machines, [], event}
-
-      {:impurity, violations, trace} ->
-        {:impurity, violations, Enum.reverse(acc), trace, event}
-
-      {:resource_exhausted, kind, trace} ->
-        {:resource_exhausted, kind, Enum.reverse(acc), trace, event}
+        {:impurity, [violation], prefix, [], event}
     end
   end
 

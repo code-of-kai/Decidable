@@ -5,7 +5,7 @@
 # true, so a stale description fails too.
 
 [
-  {"lib/crank/purity_trace.ex",
+  {"lib/crank/purity_trace/session.ex",
    "The created anonymous function only terminates with explicit exception."},
   {"lib/crank/server.ex", "Function handle_worker_timeout/3 has no local return."}
 ]
