@@ -38,7 +38,8 @@ defmodule Crank.MixProject do
     [
       plt_add_apps: [:mix, :ex_unit, :credo, :boundary],
       flags: [:error_handling, :unknown],
-      ignore_warnings: ".dialyzer_ignore.exs"
+      ignore_warnings: ".dialyzer_ignore.exs",
+      list_unused_filters: true
     ]
   end
 

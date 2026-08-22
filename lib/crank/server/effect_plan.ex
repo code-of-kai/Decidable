@@ -77,8 +77,8 @@ defmodule Crank.Server.EffectPlan do
   The first argument is `:not_found`. Visit 0 and `engine: :running` only.
   Does not infer create from visit 0 plus empty pending.
   """
-  @spec plan_create(:not_found, Store.machine_id(), Crank.t(), term()) :: plan()
-  def plan_create(:not_found, machine_id, %Crank{} = machine, ctx) do
+  @spec plan_create(:not_found, Store.machine_id(), Crank.t(), ctx()) :: plan()
+  def plan_create(:not_found, machine_id, %Crank{} = machine, ctx) when is_map(ctx) do
     snapshot = store_snapshot(machine)
     assert_create!(snapshot)
     folded = fold_and_unique!(machine.wants)
@@ -112,9 +112,9 @@ defmodule Crank.Server.EffectPlan do
     * off: do not read wants; drop timer / `:next`; keep send / telemetry
     * same/off reject forged module, visit, or state changes
   """
-  @spec plan_turn(base(), Crank.t(), cause(), term()) :: plan()
+  @spec plan_turn(base(), Crank.t(), cause(), ctx()) :: plan()
   def plan_turn({machine_id, version, snapshot, pending}, %Crank{} = new_machine, cause, ctx)
-      when is_integer(version) and version > 0 do
+      when is_integer(version) and version > 0 and is_map(ctx) do
     snapshot = Store.snapshot!(snapshot)
     {snapshot, pending} = store_row!(machine_id, snapshot, pending)
     new_snapshot = store_snapshot(new_machine)
@@ -257,7 +257,6 @@ defmodule Crank.Server.EffectPlan do
           "EffectPlan.plan_turn visit frontier allows same, visit+1, or same-visit off, got previous_visit: #{inspect(previous)}, visit_seq: #{inspect(visit)}"
   end
 
-  @spec fold_and_unique!(term()) :: list()
   defp fold_and_unique!(wants) do
     folded = wants |> wants!() |> fold_wants()
 
@@ -271,8 +270,7 @@ defmodule Crank.Server.EffectPlan do
     folded
   end
 
-  @dialyzer {:nowarn_function, wants!: 1}
-  @spec wants!(term()) :: list()
+  @dialyzer {:no_match, wants!: 1}
   defp wants!(wants) when is_list(wants), do: wants
 
   defp wants!(other) do
@@ -419,7 +417,7 @@ defmodule Crank.Server.EffectPlan do
     delivery
   end
 
-  @spec ctx_now_ms(term()) :: integer() | nil
+  @dialyzer {:no_match, ctx_now_ms: 1}
   defp ctx_now_ms(ctx) when is_map(ctx) do
     if Map.has_key?(ctx, :now) do
       raise ArgumentError, "EffectPlan ctx.now_ms is the clock key, not :now"

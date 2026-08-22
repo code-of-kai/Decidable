@@ -77,6 +77,18 @@ defmodule Crank do
           engine: :running | {:off, term()}
         }
 
+  @typedoc """
+  Domain resume input. `visit_seq` and `engine` may be omitted on maps
+  written before those keys existed. Shell `pending` is not a domain key.
+  """
+  @type resume_snapshot :: %{
+          required(:module) => module(),
+          required(:state) => term(),
+          required(:memory) => term(),
+          optional(:visit_seq) => non_neg_integer(),
+          optional(:engine) => :running | {:off, term()}
+        }
+
   defstruct [:module, :state, :memory, wants: [], engine: :running, visit_seq: 0]
 
   # ──────────────────────────────────────────────────────────────────────────
@@ -441,8 +453,7 @@ defmodule Crank do
       iex> Crank.resume(snap).state
       :unlocked
   """
-  @spec resume(snapshot() | %{module: module(), state: term(), memory: term(), pending: map()}) ::
-          t()
+  @spec resume(resume_snapshot()) :: t()
   def resume(%{module: _module, state: _state, memory: _memory} = snap) do
     hydrate(snap)
   end
