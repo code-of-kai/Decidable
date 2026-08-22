@@ -438,9 +438,12 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
       assert_original_function_clause(raised)
       assert counts.creates == 1
       assert counts.destroys == 1
-      [pid] = spawned
-      assert Process.alive?(pid) == false
-      refute_receive {:DOWN, _, :process, ^pid, _}
+      [worker] = spawned
+      assert Process.alive?(worker) == false
+      # Without demonitor, the collect-monitor DOWN and the cleanup DOWN
+      # can arrive in either order. after 0 only sees what is already in
+      # the mailbox; 100ms quiescence lets a late original DOWN show.
+      refute_receive {:DOWN, _, :process, ^worker, _}, 100
     end
   end
 
@@ -606,7 +609,7 @@ defmodule Crank.PurityTrace.SessionSequenceTest do
     assert counts.destroys == 1
     [worker] = spawned
     assert Process.alive?(worker) == false
-    refute_receive {:DOWN, _, :process, ^worker, _}
+    refute_receive {:DOWN, _, :process, ^worker, _}, 100
   end
 
   defp invoke_with_lifecycle(fun) do
