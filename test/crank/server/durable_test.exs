@@ -236,6 +236,30 @@ defmodule Crank.Server.DurableTest do
     def commit(_store, _id, _expected, _snapshot, _pending), do: {:error, :disk}
   end
 
+  defmodule BoomThenHalt do
+    use Crank
+
+    @impl true
+    def start(_), do: {:ok, :idle, %{}}
+
+    @impl true
+    def turn(:boom, :idle, _memory), do: raise("turn boom")
+    def turn(:halt, :idle, memory), do: {:stop, :done, memory}
+  end
+
+  defmodule CountLoad do
+    defstruct [:inner, :loads]
+
+    def load(%{inner: inner, loads: loads}, id) do
+      Agent.update(loads, &(&1 + 1))
+      Store.ETS.load(inner, id)
+    end
+
+    def commit(%{inner: inner}, id, expected, snapshot, pending) do
+      Store.ETS.commit(inner, id, expected, snapshot, pending)
+    end
+  end
+
   defmodule ConflictAfter do
     defstruct [:inner, :min_expected]
 
@@ -914,6 +938,66 @@ defmodule Crank.Server.DurableTest do
     assert [{^child_id, :undefined, :worker, _}] = Supervisor.which_children(sup)
     assert is_nil(Process.whereis(name))
     Supervisor.stop(sup)
+  end
+
+  test "one supervised machine: turn failure restarts with load 1→2; domain-off then leaves load at 2",
+       %{id: id, name: name} do
+    inner = ETS.new()
+    {:ok, loads} = Agent.start_link(fn -> 0 end)
+    store = %CountLoad{inner: inner, loads: loads}
+    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
+    spec = Durable.child_spec({store, id, BoomThenHalt, [], [name: name]})
+    child_id = spec.id
+    {:ok, pid} = Supervisor.start_child(sup, spec)
+    assert Agent.get(loads, & &1) == 1
+    assert {:ok, 1, %{state: :idle, engine: :running}, []} = Store.load(inner, id)
+    ref = Process.monitor(pid)
+
+    catch_exit do
+      Crank.Server.turn(pid, :boom)
+    end
+
+    assert_receive {:DOWN, ^ref, :process, ^pid,
+                    {:crank_durable_callback_failure, ^id, :turn, :error, %RuntimeError{}}}
+
+    new_pid = await_child(sup, child_id, pid)
+    assert Process.whereis(name) == new_pid
+    assert Agent.get(loads, & &1) == 2
+    assert {:ok, 1, %{state: :idle, engine: :running}, []} = Store.load(inner, id)
+
+    ref2 = Process.monitor(new_pid)
+    assert {:idle, {:off, :done}} = Crank.Server.turn_with_engine(new_pid, :halt)
+    assert_receive {:DOWN, ^ref2, :process, ^new_pid, :normal}
+    assert [{^child_id, :undefined, :worker, _}] = Supervisor.which_children(sup)
+    assert Agent.get(loads, & &1) == 2
+    assert {:ok, 2, %{engine: {:off, :done}, state: :idle}, []} = Store.load(inner, id)
+    assert is_nil(Process.whereis(name))
+    assert {:ok, reused} = Durable.start_link(ETS.new(), {:reuse, id}, Door, [], name: name)
+    :ok = Crank.Server.stop(reused)
+    Supervisor.stop(sup)
+  end
+
+  test "preseeded CAS-conflict challenger is ignored with no start telemetry", %{
+    id: id,
+    name: name
+  } do
+    inner = ETS.new()
+    snap = Store.snapshot!(Crank.snapshot(Crank.new(Door)))
+    assert {:ok, 1} = Store.commit(inner, id, 0, snap, [])
+    store = %AlwaysMissing{inner: inner}
+    handler = attach_start(Door)
+    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
+    spec = Durable.child_spec({store, id, Door, [], [name: name]})
+    child_id = spec.id
+    assert {:ok, :undefined} = Supervisor.start_child(sup, spec)
+    assert [{^child_id, :undefined, :worker, _}] = Supervisor.which_children(sup)
+    refute_received {:start_tel, _}
+    assert {:ok, 1, ^snap, []} = Store.load(inner, id)
+    assert is_nil(Process.whereis(name))
+    assert {:ok, pid} = Durable.start_link(ETS.new(), {:fresh, id}, Door, [], name: name)
+    :ok = Crank.Server.stop(pid)
+    Supervisor.stop(sup)
+    :telemetry.detach(handler)
   end
 
   defp await_child(sup, child_id, old_pid) do
