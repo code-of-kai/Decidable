@@ -7,15 +7,34 @@ defmodule Crank.Server.Durable.TransactionTest do
   alias Crank.Server.Durable.Transaction
   alias Crank.Server.EffectPlan
 
+  defmodule Fake do
+    @moduledoc false
+    defstruct [:reply, :from]
+
+    def commit(%{from: from, reply: reply}, _id, _expected, _snapshot, _pending) do
+      send(from, :backend_commit)
+      reply
+    end
+
+    def load(%{from: from}, _id) do
+      send(from, :backend_load)
+      raise "Transaction must not load"
+    end
+  end
+
   defp machine do
     Crank.new(Crank.Examples.Door)
   end
 
+  defp snapshot do
+    Store.snapshot!(Crank.snapshot(machine()))
+  end
+
   defp persist(pending) do
     store = ETS.new()
-    snapshot = Store.snapshot!(Crank.snapshot(machine()))
-    assert {:ok, 1} = Store.commit(store, :door, 0, snapshot, pending)
-    {store, {:door, 1, snapshot, pending}}
+    snap = snapshot()
+    assert {:ok, 1} = Store.commit(store, :door, 0, snap, pending)
+    {store, {:door, 1, snap, pending}}
   end
 
   defp amo(visit, want) do
@@ -36,14 +55,22 @@ defmodule Crank.Server.Durable.TransactionTest do
     }
   end
 
+  defp fake(reply) do
+    %Fake{reply: reply, from: self()}
+  end
+
+  defp refute_load do
+    refute_received :backend_load
+  end
+
   test "commit_entry advances the local base and never needs a reload" do
     store = ETS.new()
     m = machine()
     plan = EffectPlan.plan_create(:not_found, :door, m, %{now_ms: 0})
-    assert {:ok, {:door, 1, snapshot, pending}} = Transaction.commit_entry(store, plan)
-    assert snapshot == plan.snapshot
+    assert {:ok, {:door, 1, snap, pending}} = Transaction.commit_entry(store, plan)
+    assert snap == plan.snapshot
     assert pending == plan.next_pending
-    assert {:ok, 1, ^snapshot, ^pending} = Store.load(store, :door)
+    assert {:ok, 1, ^snap, ^pending} = Store.load(store, :door)
   end
 
   test "commit_entry conflict is terminal shutdown with no retry" do
@@ -57,18 +84,18 @@ defmodule Crank.Server.Durable.TransactionTest do
              Transaction.commit_entry(store, b)
   end
 
-  test "AMO drain is claim CAS then dispatch; ALO is dispatch then complete CAS" do
+  test "AMO drain is claim CAS then dispatch; ALO is plan then dispatch then complete CAS" do
     first = amo(0, {:send, :mailbox, :a})
     second = alo(0, {:send, :other, :b})
     {store, base} = persist([first, second])
     parent = self()
 
     dispatch = fn intent ->
-      {:ok, version, _snapshot, pending} = Store.load(store, :door)
+      {:ok, version, _snap, pending} = Store.load(store, :door)
       send(parent, {:dispatch, intent.id, version, Enum.map(pending, & &1.id)})
     end
 
-    assert {:ok, {_id, 3, _snapshot, []}, []} =
+    assert {:ok, {_id, 3, _snap, []}, []} =
              Transaction.drain_immediate(store, base, 0, dispatch)
 
     assert_receive {:dispatch, id1, 2, live1}
@@ -78,5 +105,87 @@ defmodule Crank.Server.Durable.TransactionTest do
     assert_receive {:dispatch, id2, 2, live2}
     assert id2 === second.id
     assert second.id in live2
+  end
+
+  test "bogus success is a store error, never a trusted base, and never loads" do
+    plan = EffectPlan.plan_create(:not_found, :door, machine(), %{now_ms: 0})
+    store = fake({:ok, 99})
+
+    assert {:shutdown, {:crank_store_error, :door, {:unexpected_version, 99}}} =
+             Transaction.commit_entry(store, plan)
+
+    assert_received :backend_commit
+    refute_load()
+
+    store = fake({:ok, 1.0})
+
+    assert {:shutdown, {:crank_store_error, :door, {:unexpected_version, 1.0}}} =
+             Transaction.commit_entry(store, plan)
+
+    refute_load()
+  end
+
+  test "generic backend error and non-tuple result are store errors, not CaseClause" do
+    plan = EffectPlan.plan_create(:not_found, :door, machine(), %{now_ms: 0})
+
+    assert {:shutdown, {:crank_store_error, :door, :disk}} =
+             Transaction.commit_entry(fake({:error, :disk}), plan)
+
+    assert {:shutdown, {:crank_store_error, :door, {:unexpected_result, :bogus}}} =
+             Transaction.commit_entry(fake(:bogus), plan)
+
+    refute_load()
+  end
+
+  test "exact expected+1 from a fake backend is local success with no load" do
+    plan = EffectPlan.plan_create(:not_found, :door, machine(), %{now_ms: 0})
+    store = fake({:ok, 1})
+    assert {:ok, {:door, 1, snap, pending}} = Transaction.commit_entry(store, plan)
+    assert snap == plan.snapshot
+    assert pending == plan.next_pending
+    assert_received :backend_commit
+    refute_load()
+  end
+
+  test "AMO conflict and bogus claim success never dispatch" do
+    first = amo(0, {:send, :mailbox, :a})
+    parent = self()
+    dispatch = fn intent -> send(parent, {:dispatch, intent.id}) end
+
+    {store, base} = persist([first])
+    {_id, 1, snap, _pending} = base
+    assert {:ok, 2} = Store.commit(store, :door, 1, snap, [])
+
+    assert {:shutdown, {:crank_store_conflict, :door, 1}} =
+             Transaction.drain_immediate(store, base, 0, dispatch)
+
+    refute_received {:dispatch, _}
+
+    fake_store = fake({:ok, 99})
+    live = {:door, 1, snapshot(), [first]}
+
+    assert {:shutdown, {:crank_store_error, :door, {:unexpected_version, 99}}} =
+             Transaction.drain_immediate(fake_store, live, 0, dispatch)
+
+    refute_received {:dispatch, _}
+    refute_load()
+  end
+
+  test "ALO conflict dispatches exactly once and has no tail" do
+    first = alo(0, {:send, :mailbox, :a})
+    second = amo(0, {:send, :other, :b})
+    {store, base} = persist([first, second])
+    {_id, 1, snap, pending} = base
+    assert {:ok, 2} = Store.commit(store, :door, 1, snap, pending)
+
+    parent = self()
+    dispatch = fn intent -> send(parent, {:dispatch, intent.id}) end
+
+    assert {:shutdown, {:crank_store_conflict, :door, 1}} =
+             Transaction.drain_immediate(store, base, 0, dispatch)
+
+    assert_received {:dispatch, id}
+    assert id === first.id
+    refute_received {:dispatch, _}
   end
 end
