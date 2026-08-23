@@ -21,6 +21,48 @@ defmodule Crank.Server.EffectsTest do
     }
   end
 
+  describe "rearm/2 with a deadline that moved into the future" do
+    # arm_timeout stores kind: :internal WITH a deadline when a want fires
+    # immediately (remaining == 0). rearm/2's first clause matches on the
+    # presence of :deadline, so that entry reaches timeout_actions/5 as
+    # :internal. If the clock has since moved backwards -- a corrected clock,
+    # or a snapshot resumed on a node whose peer ran ahead -- remaining is
+    # positive again and no cond branch matches.
+    #
+    # This is the durable resume path, so the crash lands exactly where the
+    # feature promises to work: coming back after a restart.
+    test "an immediate effect whose deadline is now in the future still re-arms" do
+      id = Journal.effect_id(:m, 1, {:after, 0, :tick})
+
+      restored = %{
+        id => %{id: id, want: {:after, 0, :tick}, event: :tick, kind: :internal, deadline: 10_000}
+      }
+
+      actions = Effects.rearm(restored, ctx(clock: {Fixed, 5_000}))
+
+      assert actions == [{:next_event, :internal, Effects.envelope(id, :tick)}],
+             "an effect already decided to be immediate must stay immediate"
+    end
+
+    test "NEGATIVE CONTROL: a state timeout with a future deadline arms a timer" do
+      id = Journal.effect_id(:m, 1, {:after, 10_000, :tick})
+
+      restored = %{
+        id => %{
+          id: id,
+          want: {:after, 10_000, :tick},
+          event: :tick,
+          kind: :state,
+          deadline: 10_000
+        }
+      }
+
+      actions = Effects.rearm(restored, ctx(clock: {Fixed, 5_000}))
+
+      assert actions == [{:state_timeout, 5_000, Effects.envelope(id, :tick)}]
+    end
+  end
+
   describe "pending is keyed by effect id" do
     test "two wants that share a gen_statem payload both stay pending" do
       next = {:next, :tick}

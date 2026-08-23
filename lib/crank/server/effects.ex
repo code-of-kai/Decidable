@@ -315,6 +315,22 @@ defmodule Crank.Server.Effects do
       match?({:named, _}, kind) ->
         {:named, name} = kind
         [{{:timeout, name}, remaining, payload}]
+
+      # `kind` is `:internal`: `arm_timeout/5` decided this effect fires
+      # immediately and stored it with the deadline it was measured against.
+      # `rearm/2` matches any pending entry carrying a deadline, so it arrives
+      # here — and `remaining` is positive again only when the clock moved
+      # backwards since, either corrected locally or because the snapshot was
+      # written by a node running ahead.
+      #
+      # Deliver immediately rather than arming a timer. The decision to fire
+      # now was already taken and journalled; re-arming would resurrect a timer
+      # that never existed and delay an effect the machine believes it has
+      # already scheduled. Without this clause the cond had no match and the
+      # resume crashed with CondClauseError — on the durable restart path,
+      # which is precisely where this code exists to work.
+      true ->
+        [{:next_event, :internal, payload}]
     end
   end
 
