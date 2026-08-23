@@ -1,10 +1,5 @@
 defmodule Crank.TypingFixtures do
   @moduledoc false
-  use Boundary,
-    top_level?: true,
-    type: :strict,
-    deps: [Crank],
-    exports: [ActiveState, IdleState, Memory]
 end
 
 defmodule Crank.TypingFixtures.IdleState do

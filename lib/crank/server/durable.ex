@@ -24,10 +24,6 @@ defmodule Crank.Server.Durable do
   running and a `:transient` supervisor does not restart the child.
   """
 
-  use Boundary,
-    top_level?: true,
-    type: :strict,
-    deps: [Crank, Crank.Recovery, Crank.Server]
 
   alias Crank.Recovery.Store
   alias Crank.Server.Durable.Adapter

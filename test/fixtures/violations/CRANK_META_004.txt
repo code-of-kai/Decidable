@@ -1,8 +1,0 @@
-CRANK_META_004 — `# crank-allow:` references a code that this layer cannot suppress.
-
-Layer A (source comments) cannot silence Layer B (Boundary topology) or the
-Layer C call-MFA diagnostic. Runtime resource/state outcomes and the META rules
-themselves are not suppressible; trying the wrong mechanism raises this code.
-
-Exercised by:
-- test/crank/suppressions_test.exs — parser tests for wrong-layer attempts.

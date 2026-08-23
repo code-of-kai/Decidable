@@ -8,18 +8,11 @@ defmodule Crank.MixProject do
     [
       app: :crank,
       version: @version,
-      # OTP 27 is a hard runtime requirement (`Crank.Application.check_otp_version!/0`,
-      # CRANK_SETUP_002), and OTP 27 support begins at Elixir 1.17. A default runtime
-      # trace target also uses `Process.set_label/1`, added in 1.17. Declaring ~> 1.15
-      # promised an installation that could not run.
+      # CI tests 1.17 and 1.18 only. The OTP-27 floor is gone with the tracer,
+      # so this can widen — but not before something actually builds on 1.15/1.16.
       elixir: "~> 1.17",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
-      # Self-host topology uses raw :boundary in :dev/:test only.
-      # Consumer projects use :crank (CRANK_DEP_*). Do not add :crank here
-      # (zero production `use Crank` in this library; mix crank.check is
-      # CRANK_SETUP_001 by design). Never enable both compilers.
-      compilers: if(Mix.env() in [:dev, :test], do: [:boundary], else: []) ++ Mix.compilers(),
       deps: deps(),
       aliases: aliases(),
       name: "Crank",
@@ -40,7 +33,7 @@ defmodule Crank.MixProject do
 
   defp dialyzer do
     [
-      plt_add_apps: [:mix, :ex_unit, :credo, :boundary],
+      plt_add_apps: [:mix, :ex_unit, :credo],
       flags: [:error_handling, :unknown],
       ignore_warnings: ".dialyzer_ignore.exs",
       list_unused_filters: true
@@ -94,7 +87,6 @@ defmodule Crank.MixProject do
   defp deps do
     [
       {:telemetry, "~> 1.0"},
-      {:boundary, "~> 0.10", runtime: false},
       {:stream_data, "~> 1.1", only: :test},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev], runtime: false},
@@ -133,35 +125,6 @@ defmodule Crank.MixProject do
         "guides/moore.md",
         "guides/hierarchy.md",
         "guides/typing-state-and-memory.md",
-        "guides/property-testing.md",
-        "guides/boundary-setup.md",
-        "guides/suppressions.md",
-        "guides/violations/index.md",
-        "guides/violations/CRANK_PURITY_001.md",
-        "guides/violations/CRANK_PURITY_002.md",
-        "guides/violations/CRANK_PURITY_003.md",
-        "guides/violations/CRANK_PURITY_004.md",
-        "guides/violations/CRANK_PURITY_005.md",
-        "guides/violations/CRANK_PURITY_006.md",
-        "guides/violations/CRANK_PURITY_007.md",
-        "guides/violations/CRANK_DEP_001.md",
-        "guides/violations/CRANK_DEP_002.md",
-        "guides/violations/CRANK_DEP_003.md",
-        "guides/violations/CRANK_DEP_004.md",
-        "guides/violations/CRANK_DEP_005.md",
-        "guides/violations/CRANK_TYPE_001.md",
-        "guides/violations/CRANK_TYPE_002.md",
-        "guides/violations/CRANK_TYPE_003.md",
-        "guides/violations/CRANK_RUNTIME_001.md",
-        "guides/violations/CRANK_RUNTIME_002.md",
-        "guides/violations/CRANK_TRACE_001.md",
-        "guides/violations/CRANK_TRACE_002.md",
-        "guides/violations/CRANK_META_001.md",
-        "guides/violations/CRANK_META_002.md",
-        "guides/violations/CRANK_META_003.md",
-        "guides/violations/CRANK_META_004.md",
-        "guides/violations/CRANK_SETUP_001.md",
-        "guides/violations/CRANK_SETUP_002.md",
         "CHANGELOG.md",
         "DESIGN.md",
         "ROADMAP.md"

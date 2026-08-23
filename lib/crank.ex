@@ -5,37 +5,6 @@ defmodule Crank do
   runs the same callbacks inside `:gen_statem`. See the README for the guide.
   """
 
-  use Boundary,
-    type: :relaxed,
-    deps: [],
-    exports: [
-      Application,
-      BoundaryIntegration,
-      {Check, []},
-      Clock,
-      Clock.Manual,
-      Clock.Native,
-      Domain.Pure,
-      Errors,
-      Errors.Catalog,
-      Errors.Violation,
-      Journal,
-      Journal.ETS,
-      Persistence.Term,
-      PropertyTest,
-      PurityTrace,
-      Snapshot,
-      Snapshot.Payload,
-      Snapshot.Plain,
-      StoppedError,
-      Suppressions,
-      Transitions,
-      Turns,
-      Typing,
-      Wants
-    ]
-
-  alias Crank.Domain.Pure
   alias Crank.Typing
 
   @typedoc "A machine. Six fields: `module`, `state`, `memory`, `wants`, `engine`, `visit_seq`."
@@ -155,15 +124,10 @@ defmodule Crank do
   @optional_callbacks wants: 2, reading: 2, transitions: 0
 
   # ──────────────────────────────────────────────────────────────────────────
-  # Using macro — domain marker, Boundary tag, purity and typing hooks
+  # Using macro — behaviour adoption and typing hooks
   # ──────────────────────────────────────────────────────────────────────────
 
   defmacro __using__(opts) do
-    # `:runtime`: an FSM runs inside Crank and legitimately calls its runtime
-    # API (`Crank.Turns`, `Crank.Wants`, the `%Crank{}` struct). A pure helper
-    # does not, so `Crank.Domain.Pure` defaults to a compile-time grant.
-    boundary_opts = Pure.build_boundary_opts(opts, :runtime)
-
     states = expand_states(Keyword.get(opts, :states), __CALLER__)
     memory_struct = expand_alias(Keyword.get(opts, :memory), __CALLER__)
 
@@ -175,30 +139,9 @@ defmodule Crank do
     quote location: :keep do
       @behaviour Crank
 
-      # Persistent marker (Mix.Tasks.Compile.Crank reads this via
-      # `module.__info__(:attributes)`) so the topology post-processor
-      # can identify Crank-domain modules and emit `CRANK_DEP_002` for
-      # references into unclassified first-party helpers.
-      #
-      # `accumulate: true` makes the marker tamper-resistant: a later
-      # `@__crank_domain__ false` (deliberate or accidental) adds to
-      # the list rather than replacing the `true` we set here.
-      # Detection logic asks "is `true` anywhere in the list?", so
-      # the marker can only be added, never removed.
-      Module.register_attribute(__MODULE__, :__crank_domain__, accumulate: true, persist: true)
-      @__crank_domain__ true
-
-      # Topology layer (Phase 1.4): tag this module as a `:domain` Boundary
-      # so the post-compile graph check (via `Mix.Tasks.Compile.Crank` →
-      # Boundary) rejects cross-boundary references to infrastructure modules.
-      # See `Crank.Domain.Pure` for the parallel marker for non-FSM helpers.
-      use Boundary, unquote(boundary_opts)
-
-      # Compile-time purity enforcement: capture turn/3 clause bodies as they
-      # are defined, then walk them in @before_compile to flag impure calls.
-      # Suppression honours # crank-allow: comments per Crank.Suppressions.
-      @on_definition Crank.Check.CompileTime
-      @before_compile Crank.Check.CompileTime
+      # Typing needs `turn/3` bodies to validate returns against the declared
+      # state union, so it registers its own @on_definition hook.
+      @on_definition Crank.Typing
       Module.register_attribute(__MODULE__, :__crank_turn_bodies__, accumulate: false)
 
       # Typing layer (Phase 1.7): when `states:` and/or `memory:` are passed,

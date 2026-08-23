@@ -19,7 +19,7 @@ defmodule Crank.Typing do
       can't see through them, and runtime tracing is the right enforcement
       mechanism for those cases.
 
-  The `Crank.Check.CompileTime` `@before_compile` already handles the
+  The typing `@before_compile` handles the
   call-site purity walk; this module's `@before_compile` is registered
   separately so the two concerns stay decoupled.
 
@@ -156,19 +156,17 @@ defmodule Crank.Typing do
         :ok
 
       [_ | _] = forbidden ->
-        raise Crank.Errors.to_compile_error(
-                build_forbidden_violation(memory_module, forbidden, env)
-              )
+        raise CompileError,
+          file: env.file,
+          line: 0,
+          description: forbidden_message(memory_module, forbidden)
     end
   end
 
-  defp build_forbidden_violation(memory_module, forbidden, env) do
-    Crank.Errors.build("CRANK_TYPE_002",
-      location: %{file: env.file, line: 0},
-      context:
-        "memory struct #{inspect(memory_module)} declares forbidden type(s) #{inspect(forbidden)} in its typespec — function/0 and module/0 are not allowed in memory because they make memory unserializable and break replayability.",
-      metadata: %{memory_module: memory_module, forbidden_types: forbidden}
-    )
+  defp forbidden_message(memory_module, forbidden) do
+    "memory struct #{inspect(memory_module)} declares forbidden type(s) " <>
+      "#{inspect(forbidden)} in its typespec. function/0 and module/0 are not " <>
+      "allowed in memory: they make memory unserializable and break replayability."
   end
 
   defp fetch_memory_types(memory_module) do
@@ -220,6 +218,23 @@ defmodule Crank.Typing do
   defp collect_forbidden_from_ast(_), do: []
 
   @doc """
+  `@on_definition` callback. Captures `turn/3` clause bodies so
+  `__before_compile__/1` can check their returns against the declared state
+  union.
+
+  This lived in the purity checker until that was removed; the typing layer
+  now carries its own hook rather than depending on another feature's.
+  """
+  def __on_definition__(env, kind, :turn, args, _guards, body)
+      when kind in [:def, :defp] and length(args) == 3 do
+    existing = Module.get_attribute(env.module, :__crank_turn_bodies__) || []
+    Module.put_attribute(env.module, :__crank_turn_bodies__, [body | existing])
+    :ok
+  end
+
+  def __on_definition__(_env, _kind, _name, _args, _guards, _body), do: :ok
+
+  @doc """
   `@before_compile` callback that validates `turn/3` returns against the
   declared state union.
 
@@ -240,8 +255,8 @@ defmodule Crank.Typing do
         [] ->
           :ok
 
-        [first | _] ->
-          raise Crank.Errors.to_compile_error(first)
+        [{file, line, description} | _] ->
+          raise CompileError, file: file, line: line, description: description
       end
     end
 
@@ -281,12 +296,9 @@ defmodule Crank.Typing do
   end
 
   defp build_unknown_state_violation(module, line, state_union, env) do
-    Crank.Errors.build("CRANK_TYPE_003",
-      location: %{file: env.file, line: line},
-      context:
-        "turn/3 returns state #{inspect(module)}, which is not in the declared :states union (#{inspect(state_union)})",
-      metadata: %{returned_state: module, declared_states: state_union}
-    )
+    {env.file, line,
+     "turn/3 returns state #{inspect(module)}, which is not in the declared " <>
+       ":states union (#{inspect(state_union)})"}
   end
 
   # Pattern: {:next, %Module{...}, memory}

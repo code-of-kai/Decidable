@@ -1,26 +1,6 @@
 defmodule Crank.ApplicationTest do
   use ExUnit.Case, async: true
 
-  describe "otp_release/0" do
-    test "returns an integer at or above the minimum" do
-      release = Crank.Application.otp_release()
-      assert is_integer(release)
-      assert release >= Crank.Application.minimum_otp_release()
-    end
-  end
-
-  describe "minimum_otp_release/0" do
-    test "is 27 (the :trace module floor)" do
-      assert Crank.Application.minimum_otp_release() == 27
-    end
-  end
-
-  describe "check_otp_version!/0" do
-    test "returns :ok on supported OTP" do
-      assert :ok = Crank.Application.check_otp_version!()
-    end
-  end
-
   describe "Crank.TaskSupervisor lifecycle" do
     test "Crank.TaskSupervisor is registered after application start" do
       pid = Process.whereis(Crank.TaskSupervisor)

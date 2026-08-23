@@ -36,7 +36,7 @@
           ~r"/deps/",
           ~r"/node_modules/",
           # Negative violation fixtures intentionally contain impure calls;
-          # excluding them keeps `Crank.Check.TurnPurity` from flagging the
+          # excluding them keeps `the removed Crank purity check` from flagging the
           # very patterns the fixtures exist to trigger.
           ~r"/test/fixtures/violations/"
         ]
@@ -46,7 +46,7 @@
       #
       plugins: [],
       #
-      # `Crank.Check.TurnPurity` is part of the compiled `:crank` lib, so
+      # `the removed Crank purity check` is part of the compiled `:crank` lib, so
       # Credo discovers it automatically via the loaded application — no
       # `requires:` entry needed here. Downstream projects depending on
       # `:crank` get the check the same way.
@@ -86,9 +86,6 @@
           {Credo.Check.Consistency.TabsOrSpaces, []},
 
           #
-          ## Crank-specific Checks
-          #
-          {Crank.Check.TurnPurity, []},
 
           #
           ## Design Checks

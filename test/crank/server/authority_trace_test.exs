@@ -2,8 +2,6 @@ defmodule Crank.Server.AuthorityTraceTest do
   @moduledoc false
   use ExUnit.Case, async: false
 
-  alias Crank.PurityTrace.Coordinator
-
   @return_trace [{:_, [], [{:return_trace}]}]
 
   @traced [
@@ -54,7 +52,7 @@ defmodule Crank.Server.AuthorityTraceTest do
     on_exit(fn -> if Process.alive?(pid), do: Crank.Server.stop(pid) end)
 
     with_session(fn session ->
-      Coordinator.exec(fn -> :trace.process(session, pid, true, [:call]) end)
+      exec(fn -> :trace.process(session, pid, true, [:call]) end)
       assert Crank.Server.turn(pid, :go) == :done
       events = flush_pids(session, [pid])
 
@@ -79,7 +77,7 @@ defmodule Crank.Server.AuthorityTraceTest do
     assert is_pid(sup)
 
     with_session(fn session ->
-      Coordinator.exec(fn ->
+      exec(fn ->
         :trace.process(session, sup, true, [:call, :set_on_spawn, :procs])
       end)
 
@@ -130,7 +128,7 @@ defmodule Crank.Server.AuthorityTraceTest do
     parent = self()
 
     session =
-      Coordinator.exec(fn ->
+      exec(fn ->
         s = :trace.session_create(name, parent, [])
 
         Enum.each(@traced, fn mfa ->
@@ -143,7 +141,7 @@ defmodule Crank.Server.AuthorityTraceTest do
     try do
       fun.(session)
     after
-      Coordinator.exec(fn -> :trace.session_destroy(session) end)
+      exec(fn -> :trace.session_destroy(session) end)
       _ = flush_mailbox_traces()
     end
   end
@@ -158,7 +156,7 @@ defmodule Crank.Server.AuthorityTraceTest do
         end
       end)
 
-    Coordinator.exec(fn ->
+    exec(fn ->
       :trace.process(session, helper, true, [:call, :set_on_spawn])
     end)
 
@@ -311,4 +309,10 @@ defmodule Crank.Server.AuthorityTraceTest do
       0 -> :ok
     end
   end
+
+  # Was `Crank.PurityTrace.Coordinator.exec/1`, which serialised every
+  # `:trace.*` call because concurrent callers silently drop trace events.
+  # This test is `async: false` and is the only tracer running, so calling
+  # directly is equivalent.
+  defp exec(fun) when is_function(fun, 0), do: fun.()
 end

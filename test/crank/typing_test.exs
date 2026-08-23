@@ -107,7 +107,7 @@ defmodule Crank.TypingTest do
       end
       """
 
-      assert_raise CompileError, ~r/CRANK_TYPE_002/, fn ->
+      assert_raise CompileError, ~r/forbidden type/, fn ->
         Code.eval_string(module_source)
       end
     after
@@ -128,7 +128,7 @@ defmodule Crank.TypingTest do
       end
       """
 
-      assert_raise CompileError, ~r/CRANK_TYPE_002/, fn ->
+      assert_raise CompileError, ~r/forbidden type/, fn ->
         Code.eval_string(module_source)
       end
     after
@@ -227,7 +227,7 @@ defmodule Crank.TypingTest do
       end
       """
 
-      assert_raise CompileError, ~r/CRANK_TYPE_003/, fn ->
+      assert_raise CompileError, ~r/not in the declared :states union/, fn ->
         Code.eval_string(module_source)
       end
     after

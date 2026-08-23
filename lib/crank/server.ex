@@ -64,11 +64,6 @@ defmodule Crank.Server do
   `{:global, term}`, and `{:local, atom}` are used as-is.
   """
 
-  use Boundary,
-    top_level?: true,
-    type: :strict,
-    deps: [Crank, Crank.Recovery],
-    exports: [Turns, EffectPlan, EffectProtocol]
 
   @typedoc "A pid, registered name, or `{name, node}` tuple."
   @type server :: GenServer.server()
@@ -437,7 +432,7 @@ defmodule Crank.Server.Adapter do
   # Translate a byte-denominated heap cap into BEAM words. The
   # `Process.flag(:max_heap_size, %{size: _})` API takes words, but our
   # public `:max_heap_size` option is documented in bytes (matching
-  # `Crank.PurityTrace`). Doing the conversion in one place keeps the two
+  # the pure core). Doing the conversion in one place keeps the two
   # paths in sync — see the regression test in
   # `test/crank/server_resource_limits_test.exs`.
   defp heap_size_words(bytes) when is_integer(bytes) and bytes > 0 do

@@ -29,8 +29,6 @@ defmodule CrankDev.Tidewave do
   `elixirc_paths/1` for `:dev` alone and is not in the package `files:` list.
   """
 
-  use Boundary, type: :relaxed, deps: [], exports: []
-
   @behaviour Plug
 
   @impl Plug
