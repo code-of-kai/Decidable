@@ -65,11 +65,49 @@ defmodule Crank.MixProject do
 
   defp tidewave(_args) do
     port = tidewave_port!()
+    assert_reload_wrapper!()
 
     Mix.Task.run("run", [
       "-e",
       "{:ok, pid} = Bandit.start_link(plug: CrankDev.Tidewave, port: #{port}, ip: {127, 0, 0, 1}); ref = Process.monitor(pid); receive do {:DOWN, ^ref, :process, ^pid, reason} -> exit(reason) end"
     ])
+  end
+
+  # CrankDev.Tidewave wraps the Tidewave plug to recompile before each request,
+  # because Tidewave only reloads when a Phoenix endpoint is present and this is
+  # not a Phoenix app (tidewave_phoenix#273). The wrapper composes at Tidewave's
+  # own Plug seam, so it breaks if that seam changes.
+  #
+  # Fail at boot rather than at read time. A wrapper that silently stops
+  # wrapping is worse than no wrapper: every answer stays confident and starts
+  # describing code that is no longer on disk, with nothing to signal it.
+  defp assert_reload_wrapper! do
+    Mix.Task.run("loadpaths")
+    Code.ensure_loaded!(Tidewave)
+    Code.ensure_loaded!(CrankDev.Tidewave)
+
+    for {mod, fun, arity} <- [
+          {Tidewave, :init, 1},
+          {Tidewave, :call, 2},
+          {CrankDev.Tidewave, :init, 1},
+          {CrankDev.Tidewave, :call, 2},
+          {CrankDev.Tidewave, :reload, 0}
+        ],
+        not function_exported?(mod, fun, arity) do
+      Mix.raise("""
+      Tidewave reload wrapper is broken: #{inspect(mod)}.#{fun}/#{arity} is missing.
+
+      CrankDev.Tidewave composes with Tidewave's Plug callbacks to recompile
+      before every request. If that contract changed, the wrapper may still
+      start but stop reloading, and every answer from the MCP node would
+      silently describe stale code.
+
+      Fix dev/crank_dev/tidewave.ex against the current Tidewave API, or drop
+      the wrapper if tidewave_phoenix#273 has landed and reload is native.
+      """)
+    end
+
+    :ok
   end
 
   defp tidewave_port! do
