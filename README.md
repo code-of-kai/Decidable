@@ -280,7 +280,7 @@ end
 
 Two machines. One test. No processes, no mailboxes, no `start_link`, no sleeping, no `eventually` helpers.
 
-Declare `transitions/0` on the module and Crank will fuzz it for you. `Crank.Transitions.event_sequence_generator/2` is a StreamData generator of legal event sequences derived from that table. `Crank.Transitions.assert_consistent/2` drives `turn/3` and flags declared transitions that cannot be exercised, plus reachable undeclared ones. Consistency is a test, not a compiler check. See the [property testing guide](guides/property-testing.md).
+Declare `transitions/0` on the module and Crank will fuzz it for you. `Crank.Transitions.event_sequence_generator/2` is a StreamData generator of legal event sequences derived from that table. `Crank.Transitions.assert_consistent/2` drives `turn/3` and flags declared transitions that cannot be exercised, plus reachable undeclared ones. Consistency is a test, not a compiler check.
 
 ## Composing work
 
@@ -337,24 +337,12 @@ end
 
 ## Documentation
 
-**To use Crank** (in order):
-
 - [Transitions and guards](guides/transitions-and-guards.md) — how UML statechart transitions map to `turn/3` clauses and `when` guards.
 - [Recovery](guides/recovery.md) — journal, snapshots, replay, deadlines.
-- [Composing Work](guides/composing-work.md) — `Crank.Wants`, `Crank.Turns`, multi-machine work.
-- [Hexagonal Architecture](guides/hexagonal-architecture.md) — wiring persistence, notifications, audit logging.
+- [Composing Work](guides/composing-work.md) — `Crank.Turns`, multi-machine work.
 - [Moore discipline](guides/moore.md) — `entered_via:` when a want seems to need the edge; telemetry as observation, not semantics.
 - [Hierarchy](guides/hierarchy.md) — shared handlers as fallthrough, not a nested-state engine.
-
-**To understand Crank** (the why):
-
-- [DESIGN.md](DESIGN.md) — full specification and design rationale.
-- [Typing state and memory](guides/typing-state-and-memory.md) — why struct-per-state, closed unions, and the macro form pay rent.
-- [ROADMAP.md](ROADMAP.md) — forward-looking work and known gaps.
-
-**Reference** (read on demand):
-
-- [Purity enforcement](guides/purity-enforcement.md) — what the `CRANK_*` errors mean and how to suppress them.
+- [DESIGN.md](DESIGN.md) — design rationale.
 - [CHANGELOG.md](CHANGELOG.md) — version history.
 
 ## License

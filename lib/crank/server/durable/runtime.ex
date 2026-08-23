@@ -1,6 +1,6 @@
 defmodule Crank.Server.Durable.Runtime do
   @moduledoc false
-  # Internal Durable timer/provenance compiler. Not a public Boundary export.
+  # Internal Durable timer/provenance compiler. Not part of the public API.
 
   alias Crank.Recovery.Store
 

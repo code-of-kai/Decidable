@@ -1,16 +1,12 @@
 defmodule Crank.Integration.ConsumerCompileTest do
   @moduledoc """
-  Regression test for the Credo-as-optional-dep guard.
+  A fresh mix project depending on `:crank` by path must compile.
 
-  Spins up a fresh mix project under `System.tmp_dir!()`, depends on
-  `:crank` via path, and asserts `mix compile` succeeds. Without the
-  `if Code.ensure_loaded?(Credo.Check)` guard around `Crank.Check.TurnPurity`,
-  this test fails because Credo is `only: [:dev, :test]` in Crank's
-  `mix.exs` and isn't pulled in for consumers — the module fails to
-  compile with `module Credo.Check is not loaded and could not be found`.
-
-  This is the bug that surfaced during Track A (Boundary integration) work
-  and would have caught the regression before any user did.
+  Guards the defect class where a dev-only dependency leaks into consumers.
+  It fired for real once: a module referencing `Credo.Check` compiled here,
+  where credo is `only: [:dev, :test]`, and broke every consumer, which does
+  not get credo at all. Anything crank compiles unconditionally must depend
+  only on runtime deps.
   """
   use ExUnit.Case, async: false
 

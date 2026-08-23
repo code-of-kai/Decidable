@@ -79,4 +79,13 @@ What you give up is the ability to inspect transitions as data — you can't ite
 
 Those purity guarantees are stronger than they might first appear. The Elixir compiler restricts guard expressions to a small allow-list of side-effect-free operations — comparison operators, boolean operators, type-check functions like `is_integer/1`, arithmetic, and a handful of others. Anything not on the list is rejected at compile time. But the BEAM goes further: guards aren't allowed to crash either. If a guard expression raises (say, `map_size/1` is called on a tuple), the guard silently fails and the dispatcher tries the next clause. A crash is itself a kind of side effect — if guards could crash, you'd have to specify when and in what order they execute, which would defeat the dispatch optimisations that pattern matching depends on. So the BEAM turns guards into total pure functions by removing both side effects and exceptions.
 
-This connects directly to the [hexagonal architecture guide](hexagonal-architecture.md): because guards are just `when` expressions, you cannot accidentally write one that hits a database, sends a message, or crashes the process. The compiler rejects the first two at compile time, because those operations aren't on the allow-list. The BEAM contains the third at runtime — even allowed operations that happen to raise (a type mismatch, a division by zero) silently fail the guard rather than crashing the dispatch. Compile-time rejection plus runtime containment together guarantee what the architecture requires.
+Because guards are just `when` expressions, you cannot accidentally write one
+that hits a database, sends a message, or crashes the process. This is Elixir's
+guarantee, not Crank's: the language admits only guard-safe expressions in a
+`when`, so a call to a repo or a `send/2` is a compile error before Crank sees
+it. The BEAM handles the third case at runtime — a guard that raises (a type
+mismatch, a division by zero) silently fails rather than crashing the dispatch.
+
+Worth knowing because it is load-bearing: this is why `turn/3` guards need no
+purity checking of their own. An earlier version of this guide credited a
+Crank allow-list for it, which was both wrong and weaker than the truth.

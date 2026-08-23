@@ -1,6 +1,6 @@
 defmodule Crank.Server.Durable.Transaction do
   @moduledoc false
-  # Internal Durable CAS/drain. Not a public Boundary export.
+  # Internal Durable CAS/drain. Not part of the public API.
 
   alias Crank.Recovery.Store
   alias Crank.Server.EffectPlan

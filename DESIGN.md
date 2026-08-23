@@ -195,17 +195,28 @@ Elixir's set-theoretic type system (introduced in v1.17, with inference expandin
   Idle.t() | Accepting.t() | Dispensing.t() | MakingChange.t() | OutOfStock.t()
 ```
 
-When the compiler can check this, unhandled variants in `turn/3` will produce warnings with zero code changes. `Crank.Examples.Submission` is written with this in mind. The macro form `use Crank, states: [...]` already declares the closed union; see the [typing-state-and-memory guide](guides/typing-state-and-memory.md) for how the macro form interacts with the future exhaustiveness check.
+When the compiler can check this, unhandled variants in `turn/3` will produce warnings with zero code changes.
 
-## Layered enforcement
+## Purity: enforced by shape, not by a checker
 
-The pure-core property is enforced by a layered system rather than a single check. Each layer catches a different category of violation, and the categories are documented as a detection matrix rather than as a uniform claim of soundness.
+`turn/3` can only return `{:next, state, memory}`, `{:stay, memory}`, `:stay`,
+or `{:stop, reason, memory}`. There is nowhere in that type to put an effect.
+Effects are declared by `wants/2` as inert data and interpreted by the shell.
+So a `turn/3` that wants to do something impure has nowhere to put it.
 
-- **Static call-site checks** — Credo (warning) and `@before_compile` (hard `CompileError`) walk every `turn/3` clause body and reject calls to known-impure modules. Shared blacklist lives in `Crank.Check.Blacklist`.
-- **Static topology checks** — [Boundary](https://github.com/sasa1977/boundary) post-compile graph check rejects domain-module → infrastructure-module references. Wired automatically by `mix crank.gen.config`.
-- **Runtime tracing** — `Crank.PurityTrace` runs `turn/3` in an isolated trace session (OTP 26+) and observes any blacklist match anywhere in the dynamic call graph. `Crank.PropertyTest.assert_pure_turn/3` integrates this with StreamData so every property test becomes a purity test.
-- **Type-level checks** — Closed state unions and tightly-typed memory structs activate native Elixir field-name validation (today) and Dialyzer warnings (today) and set-theoretic exhaustiveness (when the language work lands).
+Crank once carried four enforcement layers on top of this: AST checks on every
+callback body, a Credo check, Boundary topology, and a runtime tracer that
+watched the whole dynamic call graph. They were removed in 2026-08. The
+measurement that settled it: of seven ordinary impurities written directly into
+a `turn/3` body, six compiled clean — an aliased `DateTime`, `Enum.random`,
+`System.get_env`, `Task.start_link`, `Registry.lookup`, and a call to a private
+helper in the same module. Only the runtime tracer caught those, and it cost
+about 30% of the library, an OTP 27 floor, and a supervised process in every
+consumer's release.
 
-All four feed the same error-reporting pipeline (`Crank.Errors`) with stable codes and per-code doc pages. Suppression is layer-specific (source comments for AST checks, Boundary config for topology, programmatic `:allow` opt for runtime trace) — see the [Suppressions guide](guides/suppressions.md).
-
-The full detection matrix, non-detectable classes, and forward-looking gaps are documented in `plans/purity-enforcement.md` and the [ROADMAP](ROADMAP.md).
+The rejected alternative, recorded because it will look attractive again: fix
+the checkers rather than delete them. Alias and import resolution are handed to
+`@on_definition` for free in `env`, and intra-module reachability from the
+callbacks is a plain AST walk. That work is real and was scoped at roughly 500
+lines. It was not done because a declaration-based guarantee still needs an
+auditor to check the declarations are honest, and the auditor is what costs.

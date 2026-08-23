@@ -435,8 +435,8 @@ defmodule Crank.AdversarialTest do
       # and falsely report the event unhandled. The bad value is in memory
       # so the compiler cannot see a literal clash with buggy_helper/1.
       def turn(:go, :idle, %{bad: bad} = m) do
-        # crank-allow: CRANK_PURITY_002
-        # reason: adversarial fixture deliberately discards a helper return to provoke a nested FunctionClauseError
+        # Deliberately discards the helper return to provoke a nested
+        # FunctionClauseError inside turn/3.
         _ = buggy_helper(bad)
         {:stay, m}
       end

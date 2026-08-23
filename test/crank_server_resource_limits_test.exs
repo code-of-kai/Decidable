@@ -18,8 +18,6 @@ defmodule Crank.ServerResourceLimitsTest do
 
     @impl true
     def turn({:slow, ms}, :idle, memory) do
-      # crank-allow: CRANK_PURITY_005
-      # reason: fixture deliberately blocks inside turn/3 to drive the Mode-A turn-timeout kill path; matches the sibling TightLoopMachine suppression below
       Process.sleep(ms)
       {:next, :slow_done, %{memory | count: memory.count + 1}}
     end
@@ -35,8 +33,6 @@ defmodule Crank.ServerResourceLimitsTest do
 
     @impl true
     def turn(:loop, :idle, memory) do
-      # crank-allow: CRANK_PURITY_002
-      # reason: test fixture deliberately exercises a non-yielding loop to verify the heap/timeout kill path
       _ = tight_loop(0)
       {:next, :done, memory}
     end
@@ -180,11 +176,9 @@ defmodule Crank.ServerResourceLimitsTest do
 
   describe "max_heap_size unit conversion (regression)" do
     # `:max_heap_size` is documented as bytes in the public API; internally
-    # the BEAM expects words. The Server and PurityTrace must agree on the
-    # conversion so the same byte cap means the same effective heap on
-    # both paths. Pre-fix, Server passed bytes directly and produced caps
-    # ~8x tighter than configured on 64-bit BEAM.
-    test "byte-denominated cap matches PurityTrace's effective cap" do
+    # the BEAM expects words. Pre-fix, Server passed bytes straight through
+    # and produced caps ~8x tighter than configured on a 64-bit BEAM.
+    test "a byte-denominated cap becomes the right number of words" do
       bytes = 8 * 1024 * 1024
       wordsize = :erlang.system_info(:wordsize)
       expected_words = div(bytes, wordsize)

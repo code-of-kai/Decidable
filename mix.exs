@@ -108,7 +108,7 @@ defmodule Crank.MixProject do
         "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md"
       },
       files:
-        ~w(lib priv guides assets .formatter.exs mix.exs README.md LICENSE CHANGELOG.md DESIGN.md ROADMAP.md)
+        ~w(lib priv guides assets .formatter.exs mix.exs README.md LICENSE CHANGELOG.md DESIGN.md)
     ]
   end
 
@@ -119,17 +119,14 @@ defmodule Crank.MixProject do
       source_ref: "v#{@version}",
       extras: [
         "guides/composing-work.md",
-        "guides/hexagonal-architecture.md",
         "guides/transitions-and-guards.md",
         "guides/recovery.md",
         "guides/moore.md",
         "guides/hierarchy.md",
         "CHANGELOG.md",
-        "DESIGN.md",
-        "ROADMAP.md"
+        "DESIGN.md"
       ],
       groups_for_extras: [
-        Violations: ~r/guides\/violations\/.*/,
         Guides: ~r/guides\/.*/
       ],
       # Private, hidden, or historically removed names kept as code spans.

@@ -85,8 +85,6 @@ defmodule Crank.Server.Durable.AdapterSyncClockTest do
     def turn(:due, :wait, m), do: {:next, :nxt, m}
 
     def turn(:go, :nxt, m) do
-      # crank-allow: CRANK_PURITY_005
-      # reason: fixture deliberately blocks inside turn/3 so the test can observe Durable's behaviour while a callback is still unreturned; the impurity is the thing under test
       receive do
         :continue -> {:next, :done, m}
       end
