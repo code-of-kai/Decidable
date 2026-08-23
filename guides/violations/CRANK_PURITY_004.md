@@ -2,7 +2,7 @@
 
 ## What triggers this
 
-Any call to a non-deterministic stdlib function from inside `turn/3`. The blacklist covers `DateTime.utc_now`, `Date.utc_today`, `Time.utc_now`, `NaiveDateTime.utc_now`, `:rand.*`, `:random.*`, `System.os_time`, `System.system_time`, `System.monotonic_time`, `:erlang.system_time`, `:erlang.monotonic_time`, `:erlang.unique_integer`, `make_ref/0`, `self/0`, `node/0`.
+Any call to a non-deterministic stdlib function from inside `turn/3`. The blacklist covers `DateTime.utc_now`, `Date.utc_today`, `Time.utc_now`, `NaiveDateTime.utc_now`, `:rand.*`, `:random.*`, `:crypto.strong_rand_bytes/1`, `System.os_time`, `System.system_time`, `System.monotonic_time`, `System.time_offset`, `System.unique_integer`, their raw `:erlang` forms, `make_ref/0`, `Process.alias/0..1`, `self/0`, and `node/0..1`. Deterministic cryptographic operations such as `:crypto.hash/2` and `:crypto.mac/4` remain allowed.
 
 ```elixir
 def turn(:place, %Pending{}, memory) do

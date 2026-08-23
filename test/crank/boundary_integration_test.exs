@@ -38,7 +38,7 @@ defmodule Crank.BoundaryIntegrationTest do
       assert violation.metadata.boundary_error_type == :normal
     end
 
-    test "produces CRANK_DEP_001 for runtime references too" do
+    test ":runtime becomes CRANK_DEP_005 and names the compile-only grant" do
       error =
         {:invalid_reference,
          %{
@@ -55,10 +55,19 @@ defmodule Crank.BoundaryIntegrationTest do
          }}
 
       assert %Violation{} = violation = BoundaryIntegration.translate_error(error)
-      assert violation.code == "CRANK_DEP_001"
+
+      # Boundary reports `:runtime` only when the dependency IS declared, as
+      # `{SomeInfra, :compile}`. Calling that an infrastructure edge sends the
+      # reader to the wrong fix: the edge is granted, the mode is not.
+      assert violation.code == "CRANK_DEP_005"
+      assert violation.rule == :compile_only_dep_at_runtime
+      assert violation.context =~ ":compile"
+      assert violation.context =~ "runtime"
+      assert violation.metadata.boundary_error_type == :runtime
+      refute violation.context =~ "infrastructure"
     end
 
-    test "produces CRANK_DEP_001 for not_exported references" do
+    test ":not_exported becomes CRANK_DEP_004, not the infrastructure code" do
       error =
         {:invalid_reference,
          %{
@@ -74,7 +83,70 @@ defmodule Crank.BoundaryIntegrationTest do
          }}
 
       assert %Violation{} = violation = BoundaryIntegration.translate_error(error)
+
+      # The dependency is allowed; `OtherBoundary.Internal` is simply private
+      # to it. R6 control (2026-08-22): the old mapping labelled a private
+      # `Crank.PurityTrace.Coordinator` reference as an infrastructure edge.
+      assert violation.code == "CRANK_DEP_004"
+      assert violation.rule == :private_module_reference
+      assert violation.context =~ "does not export"
+      assert violation.context =~ "OtherBoundary.Internal"
+      assert violation.metadata.boundary_error_type == :not_exported
+      refute violation.context =~ "infrastructure"
+    end
+
+    test "NEGATIVE CONTROL: :normal is still the infrastructure edge" do
+      error =
+        {:invalid_reference,
+         %{
+           type: :normal,
+           from_boundary: SomeDomain,
+           to_boundary: SomeInfra,
+           reference: %{
+             from: SomeDomain,
+             to: SomeInfra.Repo,
+             file: "lib/some_domain.ex",
+             line: 3
+           }
+         }}
+
+      assert %Violation{} = violation = BoundaryIntegration.translate_error(error)
       assert violation.code == "CRANK_DEP_001"
+      assert violation.context =~ "infrastructure"
+    end
+
+    test "the three topology codes carry distinct Why and Fix text" do
+      types = [normal: "CRANK_DEP_001", not_exported: "CRANK_DEP_004", runtime: "CRANK_DEP_005"]
+
+      violations =
+        for {type, expected_code} <- types do
+          violation =
+            BoundaryIntegration.translate_error(
+              {:invalid_reference,
+               %{
+                 type: type,
+                 from_boundary: SomeDomain,
+                 to_boundary: SomeTarget,
+                 reference: %{
+                   from: SomeDomain,
+                   to: SomeTarget.Thing,
+                   file: "lib/some_domain.ex",
+                   line: 1
+                 }
+               }}
+            )
+
+          assert violation.code == expected_code
+          violation
+        end
+
+      whys = Enum.map(violations, & &1.why)
+      fixes = Enum.map(violations, & &1.fix.category)
+      contexts = Enum.map(violations, & &1.context)
+
+      assert whys == Enum.uniq(whys), "distinct codes must not share one Why: #{inspect(whys)}"
+      assert fixes == Enum.uniq(fixes), "distinct codes must not share one Fix: #{inspect(fixes)}"
+      assert contexts == Enum.uniq(contexts)
     end
   end
 

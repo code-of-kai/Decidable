@@ -62,11 +62,14 @@ defmodule Crank.Errors.CatalogTest do
   end
 
   describe "suppressible_by/1" do
-    test "Layer A covers static_call_site, type, and meta codes" do
+    test "Layer A covers source-anchored static and type codes, never meta codes" do
       codes = Catalog.suppressible_by(:layer_a)
       assert "CRANK_PURITY_001" in codes
       assert "CRANK_TYPE_001" in codes
-      assert "CRANK_META_001" in codes
+      refute "CRANK_META_001" in codes
+      refute "CRANK_META_002" in codes
+      refute "CRANK_META_003" in codes
+      refute "CRANK_META_004" in codes
       refute "CRANK_DEP_001" in codes
       refute "CRANK_PURITY_007" in codes
     end

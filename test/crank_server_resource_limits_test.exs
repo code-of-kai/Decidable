@@ -18,6 +18,8 @@ defmodule Crank.ServerResourceLimitsTest do
 
     @impl true
     def turn({:slow, ms}, :idle, memory) do
+      # crank-allow: CRANK_PURITY_005
+      # reason: fixture deliberately blocks inside turn/3 to drive the Mode-A turn-timeout kill path; matches the sibling TightLoopMachine suppression below
       Process.sleep(ms)
       {:next, :slow_done, %{memory | count: memory.count + 1}}
     end

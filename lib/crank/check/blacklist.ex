@@ -140,6 +140,11 @@ defmodule Crank.Check.Blacklist do
       code: "CRANK_PURITY_004",
       message: ":random.* inside turn/3 — pass random values in via the event"
     },
+    %{
+      matcher: {:mfa, {:crypto, :strong_rand_bytes, 1}},
+      code: "CRANK_PURITY_004",
+      message: ":crypto.strong_rand_bytes/1 inside turn/3 — pass random bytes in via the event"
+    },
 
     # ── Stdlib non-determinism: system time / unique integers ───────────────
     %{
@@ -158,6 +163,16 @@ defmodule Crank.Check.Blacklist do
       message: "System.monotonic_time inside turn/3 — pass time in via the event"
     },
     %{
+      matcher: {:mfa_any_arity, {System, :time_offset}},
+      code: "CRANK_PURITY_004",
+      message: "System.time_offset inside turn/3 — pass time in via the event"
+    },
+    %{
+      matcher: {:mfa_any_arity, {System, :unique_integer}},
+      code: "CRANK_PURITY_004",
+      message: "System.unique_integer inside turn/3 — pass identifiers in via the event"
+    },
+    %{
       matcher: {:mfa_any_arity, {:erlang, :system_time}},
       code: "CRANK_PURITY_004",
       message: ":erlang.system_time inside turn/3 — pass time in via the event"
@@ -168,9 +183,19 @@ defmodule Crank.Check.Blacklist do
       message: ":erlang.monotonic_time inside turn/3 — pass time in via the event"
     },
     %{
+      matcher: {:mfa_any_arity, {:erlang, :time_offset}},
+      code: "CRANK_PURITY_004",
+      message: ":erlang.time_offset inside turn/3 — pass time in via the event"
+    },
+    %{
       matcher: {:mfa_any_arity, {:erlang, :unique_integer}},
       code: "CRANK_PURITY_004",
       message: ":erlang.unique_integer inside turn/3 — pass identifiers in via the event"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:timer, :tc}},
+      code: "CRANK_PURITY_004",
+      message: ":timer.tc inside turn/3 — measure elapsed time at the boundary"
     },
 
     # ── Process / ambient state (CRANK_PURITY_006) ──────────────────────────
@@ -270,6 +295,11 @@ defmodule Crank.Check.Blacklist do
       message: "Process.flag inside turn/3 — process runtime configuration is ambient state"
     },
     %{
+      matcher: {:mfa_any_arity, {Process, :set_label}},
+      code: "CRANK_PURITY_006",
+      message: "Process.set_label inside turn/3 — process runtime metadata is ambient state"
+    },
+    %{
       matcher: {:mfa_any_arity, {:erlang, :is_process_alive}},
       code: "CRANK_PURITY_006",
       message: ":erlang.is_process_alive inside turn/3 — process liveness is ambient input"
@@ -318,6 +348,48 @@ defmodule Crank.Check.Blacklist do
       matcher: {:mfa_any_arity, {:erlang, :statistics}},
       code: "CRANK_PURITY_006",
       message: ":erlang.statistics inside turn/3 — VM scheduler state is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Node, :alive?}},
+      code: "CRANK_PURITY_006",
+      message: "Node.alive? inside turn/3 — distribution state is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Node, :list}},
+      code: "CRANK_PURITY_006",
+      message: "Node.list inside turn/3 — connected nodes are ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Node, :get_cookie}},
+      code: "CRANK_PURITY_006",
+      message: "Node.get_cookie inside turn/3 — distribution configuration is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Node, :set_cookie}},
+      code: "CRANK_PURITY_006",
+      message:
+        "Node.set_cookie inside turn/3 — distribution configuration belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :is_alive}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.is_alive inside turn/3 — distribution state is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :nodes}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.nodes inside turn/3 — connected nodes are ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :get_cookie}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.get_cookie inside turn/3 — distribution configuration is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :set_cookie}},
+      code: "CRANK_PURITY_006",
+      message:
+        ":erlang.set_cookie inside turn/3 — distribution configuration belongs at the boundary"
     },
     %{
       matcher: {:erlang, :ets},
@@ -394,6 +466,138 @@ defmodule Crank.Check.Blacklist do
       message: ":file.* inside turn/3 — file IO belongs in adapters"
     },
 
+    # ── Ports and standard IO (CRANK_PURITY_006) ────────────────────────────
+    %{
+      matcher: {:prefix, "Port"},
+      code: "CRANK_PURITY_006",
+      message: "Port.* inside turn/3 — external resources belong in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :open_port}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.open_port inside turn/3 — external resources belong in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :port_command}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.port_command inside turn/3 — port IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :port_connect}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.port_connect inside turn/3 — port topology belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :port_close}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.port_close inside turn/3 — port lifecycle belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :ports}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.ports inside turn/3 — the VM port set is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :port_info}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.port_info inside turn/3 — port runtime state is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :port_call}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.port_call inside turn/3 — port IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :port_control}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.port_control inside turn/3 — port IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :port_get_data}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.port_get_data inside turn/3 — port runtime state is ambient input"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :port_set_data}},
+      code: "CRANK_PURITY_006",
+      message: ":erlang.port_set_data inside turn/3 — port runtime state belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :binread}},
+      code: "CRANK_PURITY_006",
+      message: "IO.binread inside turn/3 — IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :binstream}},
+      code: "CRANK_PURITY_006",
+      message: "IO.binstream inside turn/3 — IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :binwrite}},
+      code: "CRANK_PURITY_006",
+      message: "IO.binwrite inside turn/3 — IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :each_binstream}},
+      code: "CRANK_PURITY_006",
+      message: "IO.each_binstream inside turn/3 — IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :each_stream}},
+      code: "CRANK_PURITY_006",
+      message: "IO.each_stream inside turn/3 — IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :getn}},
+      code: "CRANK_PURITY_006",
+      message: "IO.getn inside turn/3 — IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :gets}},
+      code: "CRANK_PURITY_006",
+      message: "IO.gets inside turn/3 — IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :inspect}},
+      code: "CRANK_PURITY_006",
+      message: "IO.inspect inside turn/3 — observability belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :puts}},
+      code: "CRANK_PURITY_006",
+      message: "IO.puts inside turn/3 — IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :read}},
+      code: "CRANK_PURITY_006",
+      message: "IO.read inside turn/3 — IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :stream}},
+      code: "CRANK_PURITY_006",
+      message: "IO.stream inside turn/3 — IO belongs in adapters"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :warn}},
+      code: "CRANK_PURITY_006",
+      message: "IO.warn inside turn/3 — observability belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :warn_once}},
+      code: "CRANK_PURITY_006",
+      message: "IO.warn_once inside turn/3 — observability belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {IO, :write}},
+      code: "CRANK_PURITY_006",
+      message: "IO.write inside turn/3 — IO belongs in adapters"
+    },
+    %{
+      matcher: {:erlang, :io},
+      code: "CRANK_PURITY_006",
+      message: ":io.* inside turn/3 — IO belongs in adapters"
+    },
+
     # ── Code evaluation (CRANK_PURITY_006) ──────────────────────────────────
     %{
       matcher: {:mfa_any_arity, {Code, :eval_string}},
@@ -465,6 +669,21 @@ defmodule Crank.Check.Blacklist do
       code: "CRANK_PURITY_004",
       message: ":erlang.node inside turn/3 — domain logic should not depend on node identity"
     },
+    %{
+      matcher: {:mfa_any_arity, {Node, :self}},
+      code: "CRANK_PURITY_004",
+      message: "Node.self inside turn/3 — domain logic should not depend on node identity"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :alias}},
+      code: "CRANK_PURITY_004",
+      message: "Process.alias inside turn/3 — pass identifiers in via the event"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :alias}},
+      code: "CRANK_PURITY_004",
+      message: ":erlang.alias inside turn/3 — pass identifiers in via the event"
+    },
 
     # ── Process communication (CRANK_PURITY_005) ────────────────────────────
     %{
@@ -473,9 +692,254 @@ defmodule Crank.Check.Blacklist do
       message: "send/2 inside turn/3 — declare via wants/2 with `{:send, dest, message}`"
     },
     %{
+      matcher: {:special_form, :receive},
+      code: "CRANK_PURITY_005",
+      message: "receive inside turn/3 — pass the message in as the event"
+    },
+    %{
+      matcher: {:special_form, :spawn_monitor},
+      code: "CRANK_PURITY_005",
+      message: "spawn_monitor inside turn/3 — process creation belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Kernel, :send}},
+      code: "CRANK_PURITY_005",
+      message: "Kernel.send inside turn/3 — declare the send as data via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Kernel, :spawn}},
+      code: "CRANK_PURITY_005",
+      message: "Kernel.spawn inside turn/3 — process creation belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Kernel, :spawn_link}},
+      code: "CRANK_PURITY_005",
+      message: "Kernel.spawn_link inside turn/3 — process creation belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Kernel, :spawn_monitor}},
+      code: "CRANK_PURITY_005",
+      message: "Kernel.spawn_monitor inside turn/3 — process creation belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :send}},
+      code: "CRANK_PURITY_005",
+      message: "Process.send inside turn/3 — declare the send as data via wants/2"
+    },
+    %{
       matcher: {:mfa_any_arity, {Process, :send_after}},
       code: "CRANK_PURITY_005",
       message: "Process.send_after inside turn/3 — declare via wants/2 with `{:after, ms, event}`"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :spawn}},
+      code: "CRANK_PURITY_005",
+      message: "Process.spawn inside turn/3 — process creation belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :monitor}},
+      code: "CRANK_PURITY_005",
+      message: "Process.monitor inside turn/3 — process topology belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :demonitor}},
+      code: "CRANK_PURITY_005",
+      message: "Process.demonitor inside turn/3 — process topology belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :link}},
+      code: "CRANK_PURITY_005",
+      message: "Process.link inside turn/3 — process topology belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :unlink}},
+      code: "CRANK_PURITY_005",
+      message: "Process.unlink inside turn/3 — process topology belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :exit}},
+      code: "CRANK_PURITY_005",
+      message: "Process.exit inside turn/3 — process signalling belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :read_timer}},
+      code: "CRANK_PURITY_005",
+      message: "Process.read_timer inside turn/3 — pass timer state in via the event"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :cancel_timer}},
+      code: "CRANK_PURITY_005",
+      message: "Process.cancel_timer inside turn/3 — declare timer effects via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :unalias}},
+      code: "CRANK_PURITY_005",
+      message: "Process.unalias inside turn/3 — process addressing belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :sleep}},
+      code: "CRANK_PURITY_005",
+      message: "Process.sleep inside turn/3 — model elapsed time as an event"
+    },
+    %{
+      matcher: {:mfa_any_arity, {Process, :hibernate}},
+      code: "CRANK_PURITY_005",
+      message: "Process.hibernate inside turn/3 — process lifecycle belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :send}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.send inside turn/3 — declare the send as data via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :send_after}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.send_after inside turn/3 — declare the timer as data via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :start_timer}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.start_timer inside turn/3 — declare the timer as data via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :spawn}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.spawn inside turn/3 — process creation belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :spawn_link}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.spawn_link inside turn/3 — process creation belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :spawn_monitor}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.spawn_monitor inside turn/3 — process creation belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :spawn_opt}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.spawn_opt inside turn/3 — process creation belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :monitor}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.monitor inside turn/3 — process topology belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :demonitor}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.demonitor inside turn/3 — process topology belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :link}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.link inside turn/3 — process topology belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :unlink}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.unlink inside turn/3 — process topology belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa, {:erlang, :exit, 2}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.exit inside turn/3 — process signalling belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :read_timer}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.read_timer inside turn/3 — pass timer state in via the event"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :cancel_timer}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.cancel_timer inside turn/3 — declare timer effects via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :unalias}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.unalias inside turn/3 — process addressing belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:timer, :apply_after}},
+      code: "CRANK_PURITY_005",
+      message: ":timer.apply_after inside turn/3 — declare timer effects via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:timer, :apply_interval}},
+      code: "CRANK_PURITY_005",
+      message: ":timer.apply_interval inside turn/3 — declare timer effects via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:timer, :apply_repeatedly}},
+      code: "CRANK_PURITY_005",
+      message: ":timer.apply_repeatedly inside turn/3 — declare timer effects via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:timer, :cancel}},
+      code: "CRANK_PURITY_005",
+      message: ":timer.cancel inside turn/3 — timer lifecycle belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:timer, :exit_after}},
+      code: "CRANK_PURITY_005",
+      message: ":timer.exit_after inside turn/3 — declare timer effects via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:timer, :kill_after}},
+      code: "CRANK_PURITY_005",
+      message: ":timer.kill_after inside turn/3 — declare timer effects via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:timer, :send_after}},
+      code: "CRANK_PURITY_005",
+      message: ":timer.send_after inside turn/3 — declare timer effects via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:timer, :send_interval}},
+      code: "CRANK_PURITY_005",
+      message: ":timer.send_interval inside turn/3 — declare timer effects via wants/2"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:timer, :sleep}},
+      code: "CRANK_PURITY_005",
+      message: ":timer.sleep inside turn/3 — model elapsed time as an event"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:timer, :start}},
+      code: "CRANK_PURITY_005",
+      message: ":timer.start inside turn/3 — timer lifecycle belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:timer, :start_link}},
+      code: "CRANK_PURITY_005",
+      message: ":timer.start_link inside turn/3 — timer lifecycle belongs at the boundary"
+    },
+    %{
+      matcher: {:prefix, "Node"},
+      code: "CRANK_PURITY_005",
+      message: "Node.* inside turn/3 — distributed process topology belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :disconnect_node}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.disconnect_node inside turn/3 — node topology belongs at the boundary"
+    },
+    %{
+      matcher: {:mfa_any_arity, {:erlang, :monitor_node}},
+      code: "CRANK_PURITY_005",
+      message: ":erlang.monitor_node inside turn/3 — node topology belongs at the boundary"
+    },
+    %{
+      matcher: {:erlang, :net_kernel},
+      code: "CRANK_PURITY_005",
+      message: ":net_kernel.* inside turn/3 — distribution belongs at the boundary"
+    },
+    %{
+      matcher: {:erlang, :net_adm},
+      code: "CRANK_PURITY_005",
+      message: ":net_adm.* inside turn/3 — distribution belongs at the boundary"
     },
     %{
       matcher: {:mfa_any_arity, {GenServer, :cast}},
@@ -526,8 +990,8 @@ defmodule Crank.Check.Blacklist do
   # matchers either map to atoms already in that list or aren't
   # traceable. Sub-namespaces (e.g. `Ecto.Query`) need to be loaded
   # for their own trace patterns to fire; we commit to the canonical
-  # atoms here and let users extend via `:forbidden_modules` for
-  # specific submodule coverage.
+  # atoms here and let users extend via `:additional_forbidden_modules` for
+  # application-specific coverage.
   @runtime_module_targets Enum.map(@entries, fn
                             %{matcher: {:module, name}} -> Module.concat([name])
                             %{matcher: {:prefix, name}} -> Module.concat([name])
@@ -550,8 +1014,9 @@ defmodule Crank.Check.Blacklist do
   **Caveat:** prefix-matched infra modules with user-aliased names
   (`MyApp.Repo`) are not covered by this default — only the canonical
   module name (`Repo`, `Ecto`, etc.). Boundary catches the topology
-  side; users who need runtime tracing of aliased modules pass them
-  via `:forbidden_modules`.
+  side; users who need runtime tracing of aliased modules add them via
+  `:additional_forbidden_modules`. `:forbidden_modules` is an intentional
+  full replacement and disables the default cold-prefix tracker.
   """
   @spec runtime_module_targets() :: [module()]
   def runtime_module_targets, do: @runtime_module_targets
@@ -565,7 +1030,7 @@ defmodule Crank.Check.Blacklist do
   # Codex review #28 (2026-05-08): prior `runtime_module_targets/0`
   # collapsed prefixes to a single root atom (`Ecto`), so calls into
   # `Ecto.Query.from/2` were not caught by default — only manual
-  # `:forbidden_modules` opt-in, which contradicts the documented
+  # explicit target opt-in, which contradicts the documented
   # alignment between static and runtime layers.
   @runtime_prefix_targets Enum.map(@entries, fn
                             %{matcher: {:prefix, name}} -> name
@@ -624,6 +1089,42 @@ defmodule Crank.Check.Blacklist do
         {:violation, entry.code, entry.message, catalog_entry.doc_url}
       end
     end)
+  end
+
+  @typedoc """
+  Where a blacklisted call was found.
+
+  `:turn` is a `turn/3` clause body. `:domain_pure` is any function body in
+  a `use Crank.Domain.Pure` helper; the two-element form additionally names
+  the enclosing function (e.g. `"timestamp/0"`), which the compile-time
+  check knows and the Credo check does not.
+  """
+  @type scope :: :turn | :domain_pure | {:domain_pure, function_label :: binary()}
+
+  @doc false
+  @spec diagnostic_parts(binary(), binary(), scope()) ::
+          {why :: binary(), fix :: binary()}
+  def diagnostic_parts(code, message, scope) when is_binary(code) and is_binary(message) do
+    scoped_message = scope_message(message, scope)
+
+    case String.split(scoped_message, " — ", parts: 2) do
+      [why, fix] -> {why, fix}
+      [why] -> {why, Catalog.fetch!(code).fix_category}
+    end
+  end
+
+  defp scope_message(message, :turn), do: message
+
+  defp scope_message(message, :domain_pure) do
+    String.replace(message, "inside turn/3", "inside a `Crank.Domain.Pure` function")
+  end
+
+  defp scope_message(message, {:domain_pure, label}) when is_binary(label) do
+    String.replace(
+      message,
+      "inside turn/3",
+      "inside a `Crank.Domain.Pure` function (#{label})"
+    )
   end
 
   # ── Matcher predicates ────────────────────────────────────────────────────

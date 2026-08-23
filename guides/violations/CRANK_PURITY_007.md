@@ -21,7 +21,7 @@ The trace fires `CRANK_PURITY_007` naming the observed `:erlang.unique_integer/0
 
 ## Why it's wrong
 
-The transitive case is the one most likely to slip past code review. `MyApp.IdGen.next/0` looks pure at the call site; only by stepping into the helper does the impurity become visible. `Crank.PurityTrace` mechanises that check for configured calls that the BEAM exposes to call tracing on the executed path.
+The transitive case is the one most likely to slip past code review. `MyApp.IdGen.next/0` looks pure at the call site; only by stepping into the helper does the impurity become visible. `Crank.PurityTrace` mechanises that check for configured calls that the BEAM exposes on the exact worker's executed call stack. Calls made only in spawned child processes are outside that trace session.
 
 The fix has the same shape as the static-layer fixes: lift the impurity out of the helper, or mark the helper with `use Crank.Domain.Pure` and fix the impurity inside it (so the static layer catches it at compile time too). Runtime tracing is not a sandbox: compiler-inlined BIFs can emit no call event, which is why transitive helpers should also opt into the static contract wherever you control their source.
 

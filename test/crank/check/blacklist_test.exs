@@ -194,6 +194,177 @@ defmodule Crank.Check.BlacklistTest do
       assert {:violation, "CRANK_PURITY_006", _, _} = Blacklist.match_call(ast)
     end
 
+    test "matches System time offsets and unique integers at every public arity" do
+      calls = [
+        quote(do: System.time_offset()),
+        quote(do: System.time_offset(:millisecond)),
+        quote(do: System.unique_integer()),
+        quote(do: System.unique_integer([:positive])),
+        quote(do: :erlang.time_offset()),
+        quote(do: :erlang.time_offset(:millisecond))
+      ]
+
+      for ast <- calls do
+        assert {:violation, "CRANK_PURITY_004", _, _} = Blacklist.match_call(ast)
+      end
+
+      assert Blacklist.match_call(quote(do: System.convert_time_unit(1, :second, :millisecond))) ==
+               nil
+    end
+
+    test "matches cryptographic entropy without rejecting deterministic crypto" do
+      assert {:violation, "CRANK_PURITY_004", _, _} =
+               Blacklist.match_call(quote(do: :crypto.strong_rand_bytes(16)))
+
+      assert Blacklist.match_call(quote(do: :crypto.hash(:sha256, "payload"))) == nil
+
+      assert Blacklist.match_call(quote(do: :crypto.mac(:hmac, :sha256, "key", "payload"))) == nil
+    end
+
+    test "matches every direct process communication and topology family" do
+      receive_ast =
+        quote do
+          receive do
+            :message -> :ok
+          after
+            0 -> :timeout
+          end
+        end
+
+      calls = [
+        quote(do: send(self(), :message)),
+        quote(do: Kernel.send(self(), :message)),
+        quote(do: Process.send(self(), :message, [])),
+        quote(do: spawn(fn -> :ok end)),
+        quote(do: Kernel.spawn(fn -> :ok end)),
+        quote(do: Process.spawn(fn -> :ok end, [])),
+        quote(do: spawn_link(fn -> :ok end)),
+        quote(do: spawn_monitor(fn -> :ok end)),
+        quote(do: Process.monitor(self())),
+        quote(do: Process.demonitor(make_ref())),
+        quote(do: Process.link(self())),
+        quote(do: Process.unlink(self())),
+        quote(do: Process.exit(self(), :normal)),
+        quote(do: Process.send_after(self(), :message, 1)),
+        quote(do: Process.read_timer(make_ref())),
+        quote(do: Process.cancel_timer(make_ref())),
+        quote(do: Process.unalias(make_ref())),
+        quote(do: Process.sleep(0)),
+        quote(do: Process.hibernate(Kernel, :self, [])),
+        quote(do: :erlang.send(self(), :message)),
+        quote(do: :erlang.spawn(fn -> :ok end)),
+        quote(do: :erlang.spawn_link(fn -> :ok end)),
+        quote(do: :erlang.spawn_monitor(fn -> :ok end)),
+        quote(do: :erlang.spawn_opt(fn -> :ok end, [])),
+        quote(do: :erlang.monitor(:process, self())),
+        quote(do: :erlang.demonitor(make_ref())),
+        quote(do: :erlang.link(self())),
+        quote(do: :erlang.unlink(self())),
+        quote(do: :erlang.exit(self(), :normal)),
+        quote(do: :erlang.send_after(1, self(), :message)),
+        quote(do: :erlang.start_timer(1, self(), :message)),
+        quote(do: :erlang.read_timer(make_ref())),
+        quote(do: :erlang.cancel_timer(make_ref())),
+        quote(do: :erlang.unalias(make_ref())),
+        receive_ast
+      ]
+
+      for ast <- calls do
+        assert {:violation, "CRANK_PURITY_005", _, _} = Blacklist.match_call(ast)
+      end
+    end
+
+    test "classifies process aliases as identity and labels as ambient state" do
+      for ast <- [
+            quote(do: Process.alias()),
+            quote(do: Process.alias([:reply])),
+            quote(do: :erlang.alias()),
+            quote(do: :erlang.alias([:reply]))
+          ] do
+        assert {:violation, "CRANK_PURITY_004", _, _} = Blacklist.match_call(ast)
+      end
+
+      assert {:violation, "CRANK_PURITY_006", _, _} =
+               Blacklist.match_call(quote(do: Process.set_label(:domain_turn)))
+    end
+
+    test "does not classify deterministic callback exit/1 as process signalling" do
+      assert Blacklist.match_call(quote(do: exit(:expected))) == nil
+      assert Blacklist.match_call(quote(do: :erlang.exit(:expected))) == nil
+    end
+
+    test "matches node, port, and IO effects without rejecting pure IO conversion" do
+      for ast <- [
+            quote(do: Node.list()),
+            quote(do: Node.alive?()),
+            quote(do: Node.get_cookie()),
+            quote(do: :erlang.nodes()),
+            quote(do: :erlang.is_alive()),
+            quote(do: Port.list()),
+            quote(do: Port.info(port)),
+            quote(do: :erlang.ports()),
+            quote(do: :erlang.port_info(port)),
+            quote(do: :erlang.port_call(port, 0)),
+            quote(do: :erlang.port_call(port, 0, <<>>)),
+            quote(do: :erlang.port_control(port, 0, <<>>)),
+            quote(do: :erlang.port_get_data(port)),
+            quote(do: :erlang.port_set_data(port, :data)),
+            quote(do: IO.write("message")),
+            # credo:disable-for-next-line Credo.Check.Warning.IoInspect
+            quote(do: IO.inspect(value)),
+            quote(do: :io.put_chars(:standard_io, "message"))
+          ] do
+        assert {:violation, "CRANK_PURITY_006", _, _} = Blacklist.match_call(ast)
+      end
+
+      for ast <- [
+            quote(do: Node.connect(:peer@host)),
+            quote(do: Node.spawn(:peer@host, fn -> :ok end)),
+            quote(do: :erlang.disconnect_node(:peer@host)),
+            quote(do: :erlang.monitor_node(:peer@host, true))
+          ] do
+        assert {:violation, "CRANK_PURITY_005", _, _} = Blacklist.match_call(ast)
+      end
+
+      for ast <- [
+            quote(do: IO.iodata_to_binary(["a", "b"])),
+            quote(do: IO.iodata_length(["a", "b"])),
+            quote(do: IO.chardata_to_string(~c"ab"))
+          ] do
+        assert Blacklist.match_call(ast) == nil
+      end
+
+      assert Blacklist.match_call(quote(do: :erlang.port_to_list(port))) == nil
+    end
+
+    test "matches timer effects without rejecting duration conversion" do
+      for ast <- [
+            quote(do: :timer.tc(fn -> :ok end)),
+            quote(do: :timer.sleep(0)),
+            quote(do: :timer.apply_after(1, fn -> :ok end)),
+            quote(do: :timer.apply_interval(1, fn -> :ok end)),
+            quote(do: :timer.apply_repeatedly(1, fn -> :ok end)),
+            quote(do: :timer.cancel(ref)),
+            quote(do: :timer.exit_after(1, :timeout)),
+            quote(do: :timer.kill_after(1)),
+            quote(do: :timer.send_after(1, :message)),
+            quote(do: :timer.send_interval(1, :message))
+          ] do
+        assert {:violation, code, _, _} = Blacklist.match_call(ast)
+        assert code in ["CRANK_PURITY_004", "CRANK_PURITY_005"]
+      end
+
+      for ast <- [
+            quote(do: :timer.hours(1)),
+            quote(do: :timer.minutes(1)),
+            quote(do: :timer.seconds(1)),
+            quote(do: :timer.hms(1, 2, 3)),
+            quote(do: :timer.now_diff({1, 2, 3}, {1, 2, 2}))
+          ] do
+        assert Blacklist.match_call(ast) == nil
+      end
+    end
+
     test "does not match String.to_existing_atom/1 (not on list — safe variant)" do
       ast = quote do: String.to_existing_atom("foo")
       assert Blacklist.match_call(ast) == nil

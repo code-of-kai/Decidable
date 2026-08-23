@@ -681,6 +681,13 @@ defmodule Crank.PurityTrace.Vault do
     :trace.function(session, {:erlang, :whereis, arity}, true, [:local])
   end
 
+  defp arm_pattern({:erlang, function, arity}, session)
+       when function in [:monitor, :demonitor] do
+    # Local tracing emits :return_to, allowing Session to distinguish a
+    # callback-owned process effect from code_server's cold-load bookkeeping.
+    :trace.function(session, {:erlang, function, arity}, true, [:local])
+  end
+
   defp arm_pattern(mod, session) when is_atom(mod) do
     :trace.function(session, {mod, :_, :_}, true, [])
   end

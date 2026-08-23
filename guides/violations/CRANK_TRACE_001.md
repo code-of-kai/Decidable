@@ -2,9 +2,9 @@
 
 ## What triggers this
 
-A traced `turn/3` created a new atom that did not exist before the turn began. `Crank.PurityTrace` snapshots `:erlang.system_info(:atom_count)` before and after the turn; any positive delta fires this code.
+A traced `turn/3` created a new atom while the opt-in `atom_table_check: true` diagnostic was enabled. `Crank.PurityTrace` snapshots `:erlang.system_info(:atom_count)` before and after the turn; any positive delta fires this code.
 
-The static-call-site checks (`CRANK_PURITY_006`) catch the obvious culprits — `String.to_atom`, `:erlang.list_to_atom`, `:erlang.binary_to_atom`. `CRANK_TRACE_001` is the runtime backstop that catches transitive cases the AST walk missed: a helper that builds atoms, a pattern from third-party code, an inadvertent `String.to_atom/1` deep in a serialiser. Severity is `:warning` rather than `:error` because some legitimate libraries do this — see the suppression mechanism below.
+The static-call-site checks (`CRANK_PURITY_006`) catch the obvious culprits — `String.to_atom`, `:erlang.list_to_atom`, `:erlang.binary_to_atom`. `CRANK_TRACE_001` is an opt-in runtime backstop for transitive cases the AST walk missed: a helper that builds atoms, a pattern from third-party code, or an inadvertent `String.to_atom/1` deep in a serialiser. Severity is `:warning` because the VM-global measurement can include unrelated concurrent atom creation; the outcome is still not suppressible.
 
 ```elixir
 def turn({:lookup, key_string}, %Idle{}, memory) do

@@ -16,6 +16,7 @@ defmodule Crank.PurityTrace.Session do
   @default_timeout 1_000
   @default_max_heap_size_bytes 10_000_000
   @flush_timeout_ms 5_000
+  @guardian_join_timeout_ms 5_000
   @default_prefix_tracker :crank_default_prefix_tracker
   @required_target :crank_required_trace_target
   @unobservable_exact_targets [
@@ -133,13 +134,23 @@ defmodule Crank.PurityTrace.Session do
     fn -> step.(current, event) end
   end
 
+  # The Coordinator is started on first use rather than booted with the
+  # application — see `Crank.PurityTrace.Coordinator.ensure_started/0` and the
+  # "What is deliberately not started" section of `Crank.Application`.
   defp required_coordinator! do
-    case Process.whereis(Coordinator) do
-      pid when is_pid(pid) ->
+    case Coordinator.ensure_started() do
+      {:ok, pid} ->
         pid
 
-      _ ->
-        raise ArgumentError, "PurityTrace Coordinator is not running"
+      {:error, :crank_not_started} ->
+        raise ArgumentError,
+              "the :crank application is not started, so PurityTrace cannot run. " <>
+                "Add :crank to your application list, or call " <>
+                "Application.ensure_all_started(:crank) first."
+
+      {:error, reason} ->
+        raise ArgumentError,
+              "the PurityTrace Coordinator could not be started: #{inspect(reason)}"
     end
   end
 
@@ -183,35 +194,88 @@ defmodule Crank.PurityTrace.Session do
   end
 
   defp join_committed(guardian, gmon) do
-    if Process.alive?(guardian) do
-      try do
-        GenServer.stop(guardian, :normal, :infinity)
-      catch
-        :exit, _ -> :ok
-      end
-    end
+    {reason, forced?} = stop_and_join_committed(guardian, gmon)
 
-    receive do
-      {:DOWN, ^gmon, :process, ^guardian, :killed} ->
+    case {reason, forced?} do
+      {:killed, _forced?} ->
+        # A DOWN reason has no sender provenance. Even after this process sends
+        # :kill, an external killer can win the race, so accepting :killed as
+        # self-owned would be a false clean. Cleanup is complete, but the trace
+        # verdict must fail closed.
         exit(:killed)
 
-      {:DOWN, ^gmon, :process, ^guardian, {:shutdown, :coordinator_down}} ->
+      {{:shutdown, :coordinator_down}, _forced?} ->
         :ok
 
-      {:DOWN, ^gmon, :process, ^guardian, reason} when reason in [:normal, :shutdown] ->
+      {reason, _forced?} when reason in [:normal, :shutdown] ->
         :ok
 
-      {:DOWN, ^gmon, :process, ^guardian, reason} ->
+      {reason, _forced?} ->
         exit({:guardian_down, reason})
     end
   end
 
-  defp await_failed_close(guardian, gmon, original) do
+  defp stop_and_join_committed(guardian, gmon) do
+    stop_outcome =
+      if Process.alive?(guardian) do
+        try do
+          :ok = GenServer.stop(guardian, :normal, @guardian_join_timeout_ms)
+          :stopped
+        catch
+          :exit, reason -> {:stop_exit, reason}
+        end
+      else
+        :already_down
+      end
+
+    case receive_guardian_down(guardian, gmon, 0) do
+      {:down, reason} ->
+        {reason, false}
+
+      :timeout when stop_outcome == :stopped ->
+        {await_guardian_down!(guardian, gmon, :stopped), false}
+
+      :timeout ->
+        force_and_join_guardian(guardian, gmon)
+    end
+  end
+
+  defp force_and_join_guardian(guardian, gmon) do
+    if Process.alive?(guardian) do
+      Process.exit(guardian, :kill)
+      {await_guardian_down!(guardian, gmon, :forced), true}
+    else
+      {await_guardian_down!(guardian, gmon, :already_down), false}
+    end
+  end
+
+  defp await_guardian_down!(guardian, gmon, phase) do
+    case receive_guardian_down(guardian, gmon, @guardian_join_timeout_ms) do
+      {:down, reason} -> reason
+      :timeout -> exit({:guardian_join_timeout, phase})
+    end
+  end
+
+  defp receive_guardian_down(guardian, gmon, timeout) do
     receive do
-      {:DOWN, ^gmon, :process, ^guardian, {:shutdown, :coordinator_down}} ->
+      {:DOWN, ^gmon, :process, ^guardian, reason} -> {:down, reason}
+    after
+      timeout -> :timeout
+    end
+  end
+
+  defp await_failed_close(guardian, gmon, original) do
+    {reason, _forced?} =
+      case receive_guardian_down(guardian, gmon, @guardian_join_timeout_ms) do
+        {:down, reason} -> {reason, false}
+        :timeout -> force_and_join_guardian(guardian, gmon)
+      end
+
+    case reason do
+      {:shutdown, :coordinator_down} ->
         exit({:guardian_down, {:shutdown, :coordinator_down}})
 
-      {:DOWN, ^gmon, :process, ^guardian, _reason} ->
+      _reason ->
         exit({:close_failed, original})
     end
   end
@@ -388,6 +452,75 @@ defmodule Crank.PurityTrace.Session do
   defp normalize_forbidden_target!({Kernel, :throw, 1}),
     do: normalize_forbidden_target!({:erlang, :throw, 1})
 
+  # These Node functions remain observable wrapper calls. Keep their public
+  # identity instead of normalizing them to guard BIFs that do not emit the
+  # same call event.
+  defp normalize_forbidden_target!({Node, function, arity} = target)
+       when {function, arity} in [
+              {:alive?, 0},
+              {:self, 0},
+              {:get_cookie, 0},
+              {:set_cookie, 1},
+              {:set_cookie, 2},
+              {:monitor, 2},
+              {:monitor, 3}
+            ],
+       do: target
+
+  defp normalize_forbidden_target!({Node, :list, arity}) when arity in [0, 1],
+    do: normalize_forbidden_target!({:erlang, :nodes, arity})
+
+  defp normalize_forbidden_target!({Node, :list, :_}),
+    do: normalize_forbidden_target!({:erlang, :nodes, :_})
+
+  defp normalize_forbidden_target!({Node, :disconnect, 1}),
+    do: normalize_forbidden_target!({:erlang, :disconnect_node, 1})
+
+  defp normalize_forbidden_target!({Node, :spawn, 2}),
+    do: normalize_forbidden_target!({:erlang, :spawn, 2})
+
+  defp normalize_forbidden_target!({Node, :spawn, 3}),
+    do: normalize_forbidden_target!({:erlang, :spawn_opt, 3})
+
+  defp normalize_forbidden_target!({Node, :spawn, 4}),
+    do: normalize_forbidden_target!({:erlang, :spawn, 4})
+
+  defp normalize_forbidden_target!({Node, :spawn, 5}),
+    do: normalize_forbidden_target!({:erlang, :spawn_opt, 5})
+
+  defp normalize_forbidden_target!({Node, :spawn, :_} = target),
+    do: reject_ambiguous_target!(target, [2, 3, 4, 5])
+
+  defp normalize_forbidden_target!({Node, :spawn_link, arity}) when arity in [2, 4],
+    do: normalize_forbidden_target!({:erlang, :spawn_link, arity})
+
+  defp normalize_forbidden_target!({Node, :spawn_monitor, arity}) when arity in [2, 4],
+    do: normalize_forbidden_target!({:erlang, :spawn_monitor, arity})
+
+  defp normalize_forbidden_target!({Port, :close, 1}),
+    do: normalize_forbidden_target!({:erlang, :port_close, 1})
+
+  defp normalize_forbidden_target!({Port, :command, arity}) when arity in [2, 3],
+    do: normalize_forbidden_target!({:erlang, :port_command, arity})
+
+  defp normalize_forbidden_target!({Port, :connect, 2}),
+    do: normalize_forbidden_target!({:erlang, :port_connect, 2})
+
+  defp normalize_forbidden_target!({Port, :info, arity}) when arity in [1, 2],
+    do: normalize_forbidden_target!({:erlang, :port_info, arity})
+
+  defp normalize_forbidden_target!({Port, :list, 0}),
+    do: normalize_forbidden_target!({:erlang, :ports, 0})
+
+  defp normalize_forbidden_target!({Port, :monitor, 1}),
+    do: normalize_forbidden_target!({:erlang, :monitor, 2})
+
+  defp normalize_forbidden_target!({Port, :demonitor, arity}) when arity in [1, 2],
+    do: normalize_forbidden_target!({:erlang, :demonitor, arity})
+
+  defp normalize_forbidden_target!({Port, :open, 2}),
+    do: normalize_forbidden_target!({:erlang, :open_port, 2})
+
   defp normalize_forbidden_target!({Process, :get, 0}),
     do: normalize_forbidden_target!({:erlang, :get, 0})
 
@@ -412,8 +545,14 @@ defmodule Crank.PurityTrace.Session do
   defp normalize_forbidden_target!({Process, :unregister, arity}),
     do: normalize_forbidden_target!({:erlang, :unregister, arity})
 
-  defp normalize_forbidden_target!({Process, :info, arity}),
-    do: normalize_forbidden_target!({:erlang, :process_info, arity})
+  # Trace the public wrapper rather than raw process_info. Rescue, throw, and
+  # caught-exit bookkeeping can call raw process_info/2, so normalizing this
+  # alias would misclassify deterministic callback control flow. Callers can
+  # still request the raw Erlang MFA explicitly when that high-noise scope is
+  # intentional.
+  defp normalize_forbidden_target!({Process, :info, arity} = target)
+       when arity in [1, 2, :_],
+       do: target
 
   defp normalize_forbidden_target!({Process, :group_leader, arity}),
     do: normalize_forbidden_target!({:erlang, :group_leader, arity})
@@ -453,8 +592,8 @@ defmodule Crank.PurityTrace.Session do
   defp normalize_forbidden_target!({Process, :monitor, :_} = target),
     do: reject_ambiguous_target!(target, [1, 2])
 
-  defp normalize_forbidden_target!({Process, :demonitor, 2}),
-    do: normalize_forbidden_target!({:erlang, :demonitor, 2})
+  defp normalize_forbidden_target!({Process, :demonitor, arity}) when arity in [1, 2],
+    do: normalize_forbidden_target!({:erlang, :demonitor, arity})
 
   defp normalize_forbidden_target!({Process, :spawn, 2}),
     do: normalize_forbidden_target!({:erlang, :spawn_opt, 2})
@@ -907,6 +1046,13 @@ defmodule Crank.PurityTrace.Session do
          {loader, _function, _return_arity}
        )
        when loader in [:code_server, :erl_prim_loader, :error_handler],
+       do: rest
+
+  defp reconcile_return_to(
+         [{:call, {:erlang, function, arity}} | rest],
+         {:code_server, :call, 1}
+       )
+       when function in [:monitor, :demonitor] and arity == 2,
        do: rest
 
   defp reconcile_return_to(trace, _return_mfa), do: trace

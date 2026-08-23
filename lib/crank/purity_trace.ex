@@ -43,6 +43,67 @@ defmodule Crank.PurityTrace.Coordinator do
     GenServer.start_link(__MODULE__, opts, name: @name)
   end
 
+  @doc false
+  # Started on FIRST USE, not booted with the application.
+  #
+  # Purity tracing is a test-time facility: `Crank.Server`'s runtime path uses
+  # only `Crank.TaskSupervisor` and never touches this process. A library has no
+  # business booting a process in every consumer's release that its own runtime
+  # never uses — that is a cost and an audit burden imposed on people who will
+  # never call `trace_pure/2`.
+  #
+  # Once started it is an ordinary supervised child of `Crank.Supervisor`,
+  # restarted on crash like any other, so nothing about its runtime behaviour
+  # changes; only the moment it appears does.
+  @spec ensure_started() :: {:ok, pid()} | {:error, term()}
+  def ensure_started do
+    case Process.whereis(@name) do
+      pid when is_pid(pid) -> {:ok, pid}
+      nil -> start_under_supervisor()
+    end
+  end
+
+  defp start_under_supervisor do
+    case Supervisor.start_child(Crank.Supervisor, __MODULE__) do
+      {:ok, pid} ->
+        {:ok, pid}
+
+      # Another caller won the race between the whereis and the start.
+      {:error, {:already_started, pid}} ->
+        {:ok, pid}
+
+      # The spec is known to the supervisor but the child is stopped.
+      {:error, :already_present} ->
+        restart_present_child()
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  catch
+    # `Crank.Supervisor` is absent: the :crank application is not started.
+    :exit, {:noproc, _} -> {:error, :crank_not_started}
+    :exit, {:shutdown, _} -> {:error, :crank_not_started}
+  end
+
+  defp restart_present_child do
+    case Supervisor.restart_child(Crank.Supervisor, __MODULE__) do
+      {:ok, pid} when is_pid(pid) ->
+        {:ok, pid}
+
+      {:ok, pid, _info} when is_pid(pid) ->
+        {:ok, pid}
+
+      {:error, :running} ->
+        case Process.whereis(@name) do
+          pid when is_pid(pid) -> {:ok, pid}
+          nil -> {:error, :restart_race}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
   @doc "Execute `fun` serially with respect to all other coordinator calls."
   @spec exec((-> term()), timeout()) :: term()
   def exec(fun, timeout \\ 30_000) when is_function(fun, 0) do
@@ -817,10 +878,12 @@ defmodule Crank.PurityTrace do
 
   Unlike the static call-site checks (`Crank.Check.TurnPurity`,
   `Crank.Check.CompileTime`), this module catches configured,
-  runtime-call-traceable **transitive** impurity:
-  a `turn/3` clause that delegates to a helper which itself calls a forbidden
-  function (e.g. `:rand.uniform/0`, `Repo.insert!/1`, `:ets.lookup/2`).
-  Static checks cannot follow user helpers; runtime tracing can.
+  runtime-call-traceable **transitive** impurity on the exact worker's call
+  stack: a `turn/3` clause that delegates to a helper which itself calls a
+  forbidden function (e.g. `:rand.uniform/0`, `Repo.insert!/1`,
+  `:ets.lookup/2`). Static checks cannot follow user helpers; runtime tracing
+  can. Calls made only by child processes are outside this trace session;
+  static checks remain responsible for spawn sites.
 
   ## Usage
 
@@ -876,10 +939,11 @@ defmodule Crank.PurityTrace do
       runtime-call-traceable surface; compiler-inlined functions are outside
       that promise. The default list (see `default_forbidden_targets/0`)
       covers stdlib non-determinism, ambient state, code evaluation,
-      atom-table mutation, and `Logger`. It does **not** include
-      `:erlang.send`/`spawn` because Crank's worker lifecycle uses them.
-      Because this is a complete override, it also disables the default
-      canonical-prefix cold-module tracker.
+      atom-table mutation, process communication, and `Logger`. For raw
+      `:erlang.send/2`, the trace session masks only its authenticated
+      result-transport message; callback sends remain observable. Because this
+      is a complete override, it also disables the default canonical-prefix
+      cold-module tracker.
     * `:additional_forbidden_modules` — adds required targets to the default
       list while retaining its session-scoped cold-module tracking. Added
       targets are strict: an entry that cannot be loaded or matches no
@@ -923,7 +987,9 @@ defmodule Crank.PurityTrace do
   Trace events are normalised tuples of the form `{:call, {module, function,
   arity}}`. Order in the trace mirrors the order messages arrived but is
   scheduler-dependent; do not rely on it. The deduplicated set of MFAs is
-  deterministic given the same `fun` and the same `:forbidden_modules`.
+  deterministic only under equivalent loaded-code and ambient runtime state,
+  a deterministic `fun`, non-binding limits, and (when enabled) a sequential
+  atom-table check. Trace order itself is scheduler-dependent.
 
   ## Why OTP 27+
 
@@ -973,12 +1039,28 @@ defmodule Crank.PurityTrace do
   Returns the default list of trace targets used when `:forbidden_modules`
   is not provided.
 
-  The runtime list intentionally omits `:erlang.send/2`, `:erlang.spawn/_`,
-  and similar BIFs that the runtime layer cannot distinguish from the
-  worker's own lifecycle traffic. It also omits compiled BIF forms such as
+  The runtime list includes raw send, spawn, monitor, topology, timer, and
+  process-addressing families. The session masks only the exact authenticated
+  `:erlang.send/2` used to return the worker result, so callback sends remain
+  observable without turning protocol traffic into a false positive.
+
+  It omits compiled BIF forms such as
   `:erlang.get/1`, `:erlang.self/0`, and `:erlang.node/0..1` that do not emit
   call-trace events on the supported OTP baseline. Those are caught by the
   static checks (`CRANK_PURITY_004..006`) at compile time.
+
+  Raw `:erlang.process_info/1..2` is omitted for a **different** reason, and the
+  distinction matters because the two are easy to conflate. It does emit trace
+  events — the runtime itself calls it while building stacktraces for `rescue`,
+  `throw`, and caught exits, so arming the raw BIF would report a callback's own
+  deterministic error handling as impurity. The default therefore traces the
+  `Process.info/1..2` wrapper, which only user code calls, while the static
+  blacklist covers the raw form at compile time. A test that genuinely wants
+  that high-noise scope opts in:
+
+      Crank.PurityTrace.trace_pure(fun,
+        additional_forbidden_modules: [{:erlang, :process_info, :_}]
+      )
 
   Application-named infrastructure modules (Repo, Ecto, HTTPoison, Tesla,
   Finch, Req, Swoosh, Bamboo, Mailer, Oban, etc.) are derived from
@@ -991,10 +1073,11 @@ defmodule Crank.PurityTrace do
   runs. Thus canonical submodules such as `Ecto.Query`, `Ecto.Multi`, and
   `Swoosh.Mailer.*` are covered whether warm or cold on that path.
 
-  User-aliased names (`MyApp.Repo`) are NOT covered by default — pass
-  them via `:forbidden_modules` from the test that knows the
-  application's surface, or rely on Boundary's topology check for
-  that case.
+  User-aliased names (`MyApp.Repo`) are NOT covered by default — add them via
+  `:additional_forbidden_modules` from the test that knows the application's
+  surface, or rely on Boundary's topology check for that case. Reserve
+  `:forbidden_modules` for an intentional complete replacement; it disables
+  the default cold-prefix tracker.
   """
   @spec default_forbidden_targets() :: [forbidden_target()]
   def default_forbidden_targets do
@@ -1008,6 +1091,7 @@ defmodule Crank.PurityTrace do
       # Randomness (CRANK_PURITY_004)
       :rand,
       :random,
+      {:crypto, :strong_rand_bytes, 1},
 
       # System time / unique integers (CRANK_PURITY_004)
       {System, :os_time, :_},
@@ -1015,7 +1099,9 @@ defmodule Crank.PurityTrace do
       {System, :monotonic_time, :_},
       {:erlang, :system_time, :_},
       {:erlang, :monotonic_time, :_},
+      {:erlang, :time_offset, :_},
       {:erlang, :unique_integer, :_},
+      {:timer, :tc, :_},
 
       # Process / ambient state (CRANK_PURITY_006)
       {Process, :get, 1},
@@ -1026,8 +1112,7 @@ defmodule Crank.PurityTrace do
       {:erlang, :get_keys, 1},
       {:erlang, :erase, 0},
       {:erlang, :erase, 1},
-      {:erlang, :process_info, 1},
-      {:erlang, :process_info, 2},
+      {Process, :info, :_},
       {:erlang, :group_leader, 0},
       {:erlang, :group_leader, 2},
       {:erlang, :is_process_alive, 1},
@@ -1037,14 +1122,60 @@ defmodule Crank.PurityTrace do
       {:erlang, :register, 2},
       {:erlang, :unregister, 1},
       {:erlang, :process_flag, 3},
+      {Process, :set_label, :_},
       {:erlang, :system_info, 1},
       {:erlang, :memory, 0},
       {:erlang, :memory, 1},
       {:erlang, :statistics, 1},
+      Node,
+      {:erlang, :is_alive, :_},
+      {:erlang, :nodes, :_},
+      {:erlang, :get_cookie, :_},
+      {:erlang, :set_cookie, :_},
       :ets,
       :persistent_term,
       :atomics,
       :counters,
+
+      # Process communication (CRANK_PURITY_005). The Vault masks only the
+      # exact authenticated result send used by the worker protocol.
+      {:erlang, :send, :_},
+      {:erlang, :send_after, :_},
+      {:erlang, :start_timer, :_},
+      {:erlang, :spawn, :_},
+      {:erlang, :spawn_link, :_},
+      {:erlang, :spawn_monitor, :_},
+      {:erlang, :spawn_opt, :_},
+      {:erlang, :monitor, :_},
+      {:erlang, :demonitor, :_},
+      {:erlang, :link, :_},
+      {:erlang, :unlink, :_},
+      {:erlang, :exit, 2},
+      {:erlang, :read_timer, :_},
+      {:erlang, :cancel_timer, :_},
+      {:erlang, :alias, :_},
+      {:erlang, :unalias, :_},
+      {:erlang, :disconnect_node, :_},
+      {:erlang, :monitor_node, :_},
+      :net_kernel,
+      :net_adm,
+      {:timer, :apply_after, :_},
+      {:timer, :apply_interval, :_},
+      {:timer, :apply_repeatedly, :_},
+      {:timer, :cancel, :_},
+      {:timer, :exit_after, :_},
+      {:timer, :kill_after, :_},
+      {:timer, :send_after, :_},
+      {:timer, :send_interval, :_},
+      {:timer, :sleep, :_},
+      {:timer, :start, :_},
+      {:timer, :start_link, :_},
+      {Process, :sleep, :_},
+      {Process, :hibernate, :_},
+      {GenServer, :cast, :_},
+      {GenServer, :call, :_},
+      {Task, :start, :_},
+      {Task, :async, :_},
 
       # Configuration (CRANK_PURITY_006)
       {Application, :get_env, :_},
@@ -1057,6 +1188,32 @@ defmodule Crank.PurityTrace do
       :os,
       File,
       :file,
+      Port,
+      {:erlang, :open_port, :_},
+      {:erlang, :port_command, :_},
+      {:erlang, :port_connect, :_},
+      {:erlang, :port_close, :_},
+      {:erlang, :ports, :_},
+      {:erlang, :port_info, :_},
+      {:erlang, :port_call, :_},
+      {:erlang, :port_control, :_},
+      {:erlang, :port_get_data, :_},
+      {:erlang, :port_set_data, :_},
+      {IO, :binread, :_},
+      {IO, :binstream, :_},
+      {IO, :binwrite, :_},
+      {IO, :each_binstream, :_},
+      {IO, :each_stream, :_},
+      {IO, :getn, :_},
+      {IO, :gets, :_},
+      {IO, :inspect, :_},
+      {IO, :puts, :_},
+      {IO, :read, :_},
+      {IO, :stream, :_},
+      {IO, :warn, :_},
+      {IO, :warn_once, :_},
+      {IO, :write, :_},
+      :io,
 
       # Code evaluation (CRANK_PURITY_006)
       {Code, :eval_string, :_},

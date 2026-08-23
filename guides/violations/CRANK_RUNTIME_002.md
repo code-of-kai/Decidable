@@ -4,7 +4,7 @@
 
 A traced or supervised `turn/3` ran longer than the configured timeout.
 
-- In `Crank.PurityTrace` (test/dev): the worker exceeds `:timeout` (default 1000ms) and `Process.monitor/1` reports a timeout.
+- In `Crank.PurityTrace` (test/dev): an independent Guardian deadline sentinel kills the exact worker generation after `:timeout` (default 1000ms), and terminal deadline evidence determines the outcome.
 - In `Crank.Server` Mode B (`turn_timeout` configured): `Task.yield(task, turn_timeout)` returns `nil`, `Task.shutdown(task, :brutal_kill)` fires, the gen_statem reports `CRANK_RUNTIME_002` and crashes.
 
 The Mode B path is the one that justifies the out-of-process worker design: a same-process timer can't preempt a non-yielding callback, so the worker must be killable from outside.

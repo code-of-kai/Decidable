@@ -110,6 +110,22 @@ defmodule Crank.SuppressionsTest do
       [violation] = Enum.filter(meta, &(&1.code == "CRANK_META_004"))
       assert violation.message =~ ":allow"
     end
+
+    test "all meta codes reject attempts to suppress the suppression rules" do
+      for code <- ~w(CRANK_META_001 CRANK_META_002 CRANK_META_003 CRANK_META_004) do
+        source = """
+        # crank-allow: #{code}
+        # reason: trying to disable suppression hygiene
+        do_something()
+        """
+
+        {table, meta} = Suppressions.parse(source)
+
+        assert table == %{}
+        assert [%{code: "CRANK_META_004", message: message}] = meta
+        assert message =~ "not suppressible"
+      end
+    end
   end
 
   describe "suppressed?/2" do
@@ -148,6 +164,27 @@ defmodule Crank.SuppressionsTest do
         rule: :turn_purity_process_comm,
         location: %{file: "x.ex", line: 3},
         fix: %{category: "x", doc_url: "x"}
+      }
+
+      refute Suppressions.suppressed?(violation, table)
+    end
+
+    test "rejects a fabricated table that names a meta code" do
+      violation = %Violation{
+        code: "CRANK_META_001",
+        severity: :error,
+        rule: :suppression_missing_reason,
+        location: %{file: "x.ex", line: 3},
+        fix: %{category: "x", doc_url: "x"}
+      }
+
+      table = %{
+        3 => %{
+          codes: MapSet.new(["CRANK_META_001"]),
+          reason: "fabricated",
+          annotation_line: 1,
+          suppressed_line: 3
+        }
       }
 
       refute Suppressions.suppressed?(violation, table)

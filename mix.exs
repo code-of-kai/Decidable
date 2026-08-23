@@ -8,7 +8,11 @@ defmodule Crank.MixProject do
     [
       app: :crank,
       version: @version,
-      elixir: "~> 1.15",
+      # OTP 27 is a hard runtime requirement (`Crank.Application.check_otp_version!/0`,
+      # CRANK_SETUP_002), and OTP 27 support begins at Elixir 1.17. A default runtime
+      # trace target also uses `Process.set_label/1`, added in 1.17. Declaring ~> 1.15
+      # promised an installation that could not run.
+      elixir: "~> 1.17",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       # Self-host topology uses raw :boundary in :dev/:test only.
@@ -51,6 +55,9 @@ defmodule Crank.MixProject do
   end
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]
+  # `dev/` holds the Tidewave reload wrapper only. Never packaged: the
+  # `files:` list in package/0 ships `lib` and friends, not `dev`.
+  defp elixirc_paths(:dev), do: ["lib", "dev"]
   defp elixirc_paths(_), do: ["lib"]
 
   defp aliases do
@@ -68,7 +75,7 @@ defmodule Crank.MixProject do
 
     Mix.Task.run("run", [
       "-e",
-      "{:ok, pid} = Bandit.start_link(plug: Tidewave, port: #{port}, ip: {127, 0, 0, 1}); ref = Process.monitor(pid); receive do {:DOWN, ^ref, :process, ^pid, reason} -> exit(reason) end"
+      "{:ok, pid} = Bandit.start_link(plug: CrankDev.Tidewave, port: #{port}, ip: {127, 0, 0, 1}); ref = Process.monitor(pid); receive do {:DOWN, ^ref, :process, ^pid, reason} -> exit(reason) end"
     ])
   end
 
@@ -140,6 +147,8 @@ defmodule Crank.MixProject do
         "guides/violations/CRANK_DEP_001.md",
         "guides/violations/CRANK_DEP_002.md",
         "guides/violations/CRANK_DEP_003.md",
+        "guides/violations/CRANK_DEP_004.md",
+        "guides/violations/CRANK_DEP_005.md",
         "guides/violations/CRANK_TYPE_001.md",
         "guides/violations/CRANK_TYPE_002.md",
         "guides/violations/CRANK_TYPE_003.md",

@@ -9,7 +9,7 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
   alias Crank.PurityTrace.Vault
   alias Crank.PurityTraceTest.DestroyObserver
 
-  @public_tail_sha256 "73110646626c6d0bd4b046ed2c7d827d9afbb974c35a214e61d840e6dde2bf20"
+  @public_tail_sha256 "fd91550ca86ae055881fb80289ecad0ff1f5ebb6d666689fa9ddce7e411a9677"
   @arm_failure_forbidden [{DateTime, :utc_now, "0"}]
 
   setup context do
@@ -29,6 +29,11 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
                )
       end)
     end
+
+    # The Coordinator is started on first use rather than booted with the
+    # application. This file pokes it directly instead of going through
+    # `trace_pure/2`, so it has to ask for it.
+    {:ok, _pid} = Coordinator.ensure_started()
 
     :ok
   end
@@ -1630,7 +1635,7 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
 
   @tag :coordinator_kill
   @tag timeout: 15_000
-  test "Coordinator-loss terminator hard-kills a Guardian suspended past its control bound" do
+  test "Coordinator-loss sentinel retains teardown ownership if its terminator dies" do
     coordinator = running_coordinator!()
     baseline = crank_sessions()
     heap = div(10_000_000, :erlang.system_info(:wordsize))
@@ -1676,10 +1681,14 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
         end
 
       terminator_mon = Process.monitor(terminator)
-      assert_receive {:DOWN, ^sentinel_mon, :process, ^sentinel, :normal}, 1_000
+      await_process_function(terminator, {:gen, :do_call, 4})
+      assert {:links, []} = Process.info(terminator, :links)
+      Process.exit(terminator, :kill)
+      assert_receive {:DOWN, ^terminator_mon, :process, ^terminator, :killed}, 1_000
+
       successor = await_coordinator_restart(coordinator)
-      assert_receive {:DOWN, ^guardian_mon, :process, ^guardian, :killed}, 7_000
-      assert_receive {:DOWN, ^terminator_mon, :process, ^terminator, :normal}, 1_000
+      assert_receive {:DOWN, ^guardian_mon, :process, ^guardian, :killed}, 1_000
+      assert_receive {:DOWN, ^sentinel_mon, :process, ^sentinel, :killed}, 1_000
       refute Process.alive?(guardian)
       refute Process.alive?(terminator)
       assert_idle_state(successor)
@@ -1893,9 +1902,9 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
 
       terminator_mon = Process.monitor(terminator)
       assert_receive {:DOWN, ^worker_mon, :process, ^worker, :killed}, 1_000
-      assert_receive {:DOWN, ^sentinel_mon, :process, ^sentinel, :normal}, 1_000
 
       true = :erlang.resume_process(guardian)
+      assert_receive {:DOWN, ^sentinel_mon, :process, ^sentinel, :normal}, 1_000
 
       assert_receive {:DOWN, ^guardian_mon, :process, ^guardian, {:shutdown, :coordinator_down}},
                      1_000
@@ -2283,11 +2292,12 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
       Process.exit(coordinator, :kill)
       assert_receive {:DOWN, ^coordinator_mon, :process, ^coordinator, :killed}, 1_000
       assert_receive {:DOWN, ^worker_mon, :process, ^worker, :killed}, 1_000
-      assert_receive {:DOWN, ^sentinel_mon, :process, ^sentinel, :normal}, 1_000
       successor = await_coordinator_restart(coordinator)
       assert_idle_state(successor)
       assert Process.alive?(guardian)
+      refute_receive {:open_result, _result}, 100
       true = :erlang.resume_process(guardian)
+      assert_receive {:DOWN, ^sentinel_mon, :process, ^sentinel, :normal}, 1_000
       assert_receive {:open_result, {:exit, reason}}, 2_000
       assert coordinator_down_exit?(reason)
       refute coordinator_open_exit?(reason, coordinator)
@@ -3814,6 +3824,258 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
     end
   end
 
+  @tag timeout: 15_000
+  test "a committed close hard-joins a suspended Guardian and fails closed" do
+    coordinator = running_coordinator!()
+    baseline = crank_sessions()
+    parent = self()
+
+    caller =
+      spawn(fn ->
+        outcome =
+          try do
+            {:returned,
+             Session.trace(
+               fn ->
+                 send(parent, {:bounded_join_worker_ready, self()})
+
+                 receive do
+                   :finish -> :ok
+                 end
+               end,
+               timeout: :infinity,
+               forbidden_modules: [:rand]
+             )}
+          catch
+            kind, reason -> {:caught, kind, reason}
+          end
+
+        send(parent, {:bounded_join_outcome, self(), outcome})
+      end)
+
+    caller_mon = Process.monitor(caller)
+
+    assert_receive {:bounded_join_worker_ready, worker}, 2_000
+    [{op_ref, %{guardian: guardian}}] = Map.to_list(:sys.get_state(coordinator).ops)
+    %{deadline: %{sentinel: sentinel}} = :sys.get_state(guardian)
+    guardian_mon = Process.monitor(guardian)
+    worker_mon = Process.monitor(worker)
+    sentinel_mon = Process.monitor(sentinel)
+
+    try do
+      true = :erlang.suspend_process(caller)
+      send(worker, :finish)
+      assert %{status: :awaiting_retire} = await_guardian_status(guardian, :awaiting_retire)
+
+      true = :erlang.suspend_process(coordinator)
+      true = :erlang.resume_process(caller)
+
+      _messages =
+        await_guardian_messages(coordinator, fn messages ->
+          Enum.any?(messages, fn
+            {:"$gen_call", {^caller, _tag}, {:close, ^op_ref, ^guardian}} -> true
+            _other -> false
+          end)
+        end)
+
+      true = :erlang.suspend_process(guardian)
+      true = :erlang.resume_process(coordinator)
+
+      assert_receive {:bounded_join_outcome, ^caller, {:caught, :exit, :killed}}, 7_000
+      assert_receive {:DOWN, ^caller_mon, :process, ^caller, :normal}, 1_000
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 1_000
+      assert_receive {:DOWN, ^guardian_mon, :process, ^guardian, :killed}, 1_000
+      assert_receive {:DOWN, ^sentinel_mon, :process, ^sentinel, _reason}, 1_000
+
+      refute Process.alive?(guardian)
+      refute Process.alive?(sentinel)
+      assert_idle_state(coordinator)
+      assert crank_sessions() == baseline
+    after
+      resume_hard_suspended(coordinator)
+      resume_hard_suspended(guardian)
+      resume_hard_suspended(caller)
+      if Process.alive?(caller), do: Process.exit(caller, :kill)
+      cleanup(guardian, worker, baseline)
+    end
+  end
+
+  @tag timeout: 10_000
+  test "an external Guardian kill after close commit is not mistaken for timeout cleanup" do
+    coordinator = running_coordinator!()
+    baseline = crank_sessions()
+    parent = self()
+
+    caller =
+      spawn(fn ->
+        outcome =
+          try do
+            {:returned,
+             Session.trace(
+               fn ->
+                 send(parent, {:external_kill_worker_ready, self()})
+
+                 receive do
+                   :finish -> :ok
+                 end
+               end,
+               timeout: :infinity,
+               forbidden_modules: [:rand]
+             )}
+          catch
+            kind, reason -> {:caught, kind, reason}
+          end
+
+        send(parent, {:external_kill_outcome, self(), outcome})
+      end)
+
+    caller_mon = Process.monitor(caller)
+
+    assert_receive {:external_kill_worker_ready, worker}, 2_000
+    [{op_ref, %{guardian: guardian}}] = Map.to_list(:sys.get_state(coordinator).ops)
+    %{deadline: %{sentinel: sentinel}} = :sys.get_state(guardian)
+    guardian_mon = Process.monitor(guardian)
+    worker_mon = Process.monitor(worker)
+    sentinel_mon = Process.monitor(sentinel)
+
+    try do
+      true = :erlang.suspend_process(caller)
+      send(worker, :finish)
+      assert %{status: :awaiting_retire} = await_guardian_status(guardian, :awaiting_retire)
+
+      true = :erlang.suspend_process(coordinator)
+      true = :erlang.resume_process(caller)
+
+      _messages =
+        await_guardian_messages(coordinator, fn messages ->
+          Enum.any?(messages, fn
+            {:"$gen_call", {^caller, _tag}, {:close, ^op_ref, ^guardian}} -> true
+            _other -> false
+          end)
+        end)
+
+      true = :erlang.suspend_process(caller)
+      true = :erlang.resume_process(coordinator)
+      :ok = barrier()
+
+      Process.exit(guardian, :kill)
+      assert_receive {:DOWN, ^guardian_mon, :process, ^guardian, :killed}, 1_000
+      assert_receive {:DOWN, ^sentinel_mon, :process, ^sentinel, _reason}, 1_000
+
+      true = :erlang.resume_process(caller)
+
+      assert_receive {:external_kill_outcome, ^caller, {:caught, :exit, :killed}}, 2_000
+      assert_receive {:DOWN, ^caller_mon, :process, ^caller, :normal}, 1_000
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 1_000
+      assert_idle_state(coordinator)
+      assert crank_sessions() == baseline
+    after
+      resume_hard_suspended(coordinator)
+      resume_hard_suspended(guardian)
+      resume_hard_suspended(caller)
+      if Process.alive?(caller), do: Process.exit(caller, :kill)
+      cleanup(guardian, worker, baseline)
+    end
+  end
+
+  @tag timeout: 15_000
+  test "a killed Guardian inside committed-close force arbitration stays a failure" do
+    with_local_spawn_gate(fn ->
+      coordinator = running_coordinator!()
+      baseline = crank_sessions()
+      parent = self()
+
+      caller =
+        spawn(fn ->
+          Process.flag(:scheduler, 1)
+          Process.flag(:priority, :low)
+
+          outcome =
+            try do
+              {:returned,
+               Session.trace(
+                 fn ->
+                   send(parent, {:force_race_worker_ready, self()})
+
+                   receive do
+                     :finish -> :ok
+                   end
+                 end,
+                 timeout: :infinity,
+                 forbidden_modules: [:rand]
+               )}
+            catch
+              kind, reason -> {:caught, kind, reason}
+            end
+
+          send(parent, {:force_race_outcome, self(), outcome})
+        end)
+
+      caller_mon = Process.monitor(caller)
+      assert_receive {:force_race_worker_ready, worker}, 2_000
+      [{op_ref, %{guardian: guardian}}] = Map.to_list(:sys.get_state(coordinator).ops)
+      %{deadline: %{sentinel: sentinel}} = :sys.get_state(guardian)
+      guardian_mon = Process.monitor(guardian)
+      worker_mon = Process.monitor(worker)
+      sentinel_mon = Process.monitor(sentinel)
+      trace_session = :trace.session_create(:crank_committed_close_force_race, self(), [])
+
+      try do
+        true = :erlang.suspend_process(caller)
+        send(worker, :finish)
+        assert %{status: :awaiting_retire} = await_guardian_status(guardian, :awaiting_retire)
+
+        true = :erlang.suspend_process(coordinator)
+        true = :erlang.resume_process(caller)
+
+        _messages =
+          await_guardian_messages(coordinator, fn messages ->
+            Enum.any?(messages, fn
+              {:"$gen_call", {^caller, _tag}, {:close, ^op_ref, ^guardian}} -> true
+              _other -> false
+            end)
+          end)
+
+        true = :erlang.suspend_process(guardian)
+        1 = :trace.process(trace_session, caller, true, [:call, :monotonic_timestamp])
+
+        1 =
+          :trace.function(
+            trace_session,
+            {Session, :force_and_join_guardian, 2},
+            true,
+            [:local]
+          )
+
+        true = :erlang.resume_process(coordinator)
+
+        assert_receive {:trace_ts, ^caller, :call,
+                        {Session, :force_and_join_guardian, [^guardian, _gmon]}, _timestamp},
+                       7_000
+
+        # Entering the force branch is the semantic boundary: regardless of
+        # whether this external kill or Session's own signal wins, a :killed
+        # DOWN has no provenance and must never become a clean verdict.
+        if Process.alive?(guardian), do: Process.exit(guardian, :kill)
+
+        assert_receive {:DOWN, ^guardian_mon, :process, ^guardian, :killed}, 1_000
+        assert_receive {:DOWN, ^sentinel_mon, :process, ^sentinel, _reason}, 1_000
+        assert_receive {:force_race_outcome, ^caller, {:caught, :exit, :killed}}, 2_000
+        assert_receive {:DOWN, ^caller_mon, :process, ^caller, :normal}, 1_000
+        assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 1_000
+        assert_idle_state(coordinator)
+        assert crank_sessions() == baseline
+      after
+        _ = :trace.session_destroy(trace_session)
+        resume_hard_suspended(coordinator)
+        resume_hard_suspended(guardian)
+        resume_hard_suspended(caller)
+        if Process.alive?(caller), do: Process.exit(caller, :kill)
+        cleanup(guardian, worker, baseline)
+      end
+    end)
+  end
+
   test "50 pure and 50 impure traces leave no residue" do
     coordinator = running_coordinator!()
     baseline = crank_sessions()
@@ -3842,12 +4104,12 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
   end
 
   defp running_coordinator! do
-    case Process.whereis(Coordinator) do
-      pid when is_pid(pid) ->
+    case Coordinator.ensure_started() do
+      {:ok, pid} ->
         pid
 
-      _ ->
-        flunk("Coordinator is not running")
+      other ->
+        flunk("Coordinator could not be started: #{inspect(other)}")
     end
   end
 
@@ -4206,6 +4468,25 @@ defmodule Crank.PurityTrace.CoordinatorLedgerTest do
 
   defp await_sentinel_prepare_wait(guardian, 0),
     do: flunk("Guardian #{inspect(guardian)} never entered sentinel prepare wait")
+
+  defp await_process_function(pid, expected, remaining \\ 2_000)
+
+  defp await_process_function(pid, expected, remaining) when remaining > 0 do
+    case Process.info(pid, :current_function) do
+      {:current_function, ^expected} ->
+        :ok
+
+      nil ->
+        flunk("process #{inspect(pid)} died before entering #{inspect(expected)}")
+
+      _other ->
+        Process.sleep(1)
+        await_process_function(pid, expected, remaining - 1)
+    end
+  end
+
+  defp await_process_function(pid, expected, 0),
+    do: flunk("process #{inspect(pid)} never entered #{inspect(expected)}")
 
   defp collect_guardian_sends(guardian, acc \\ []) do
     receive do

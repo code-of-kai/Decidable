@@ -647,8 +647,7 @@ defmodule Crank.PurityTraceTest do
             {:erlang, :get_keys, 1},
             {:erlang, :erase, 0},
             {:erlang, :erase, 1},
-            {:erlang, :process_info, 1},
-            {:erlang, :process_info, 2},
+            {Process, :info, :_},
             {:erlang, :group_leader, 0},
             {:erlang, :group_leader, 2}
           ] do
@@ -661,11 +660,40 @@ defmodule Crank.PurityTraceTest do
     test "process metadata and group-leader reads are runtime impurities" do
       assert {:impurity, _violations, trace} =
                PurityTrace.trace_pure(fn ->
-                 {:erlang.process_info(self(), :status), Process.group_leader()}
+                 {Process.info(self(), :status), Process.group_leader()}
                end)
 
-      assert {:call, {:erlang, :process_info, 2}} in trace
+      assert {:call, {Process, :info, 2}} in trace
       assert {:call, {:erlang, :group_leader, 0}} in trace
+    end
+
+    test "system time offsets are observed by the default runtime targets" do
+      assert {:impurity, _violations, trace} =
+               PurityTrace.trace_pure(fn ->
+                 {System.time_offset(), System.time_offset(:millisecond)}
+               end)
+
+      assert {:call, {:erlang, :time_offset, 0}} in trace
+      assert {:call, {:erlang, :time_offset, 1}} in trace
+    end
+
+    test "cryptographic entropy is impure while deterministic crypto stays pure" do
+      assert {:impurity, _violations, trace} =
+               PurityTrace.trace_pure(fn -> :crypto.strong_rand_bytes(16) end)
+
+      assert {:call, {:crypto, :strong_rand_bytes, 1}} in trace
+
+      assert {:ok, digest, []} =
+               PurityTrace.trace_pure(fn -> :crypto.hash(:sha256, "payload") end)
+
+      assert digest == :crypto.hash(:sha256, "payload")
+
+      assert {:ok, mac, []} =
+               PurityTrace.trace_pure(fn ->
+                 :crypto.mac(:hmac, :sha256, "key", "payload")
+               end)
+
+      assert mac == :crypto.mac(:hmac, :sha256, "key", "payload")
     end
 
     test "process registry and VM state are runtime impurities" do
@@ -750,6 +778,17 @@ defmodule Crank.PurityTraceTest do
              fn ->
                Process.read_timer(make_ref())
              end},
+            {{Process, :demonitor, 1}, {:erlang, :demonitor, 1},
+             fn ->
+               self()
+               |> Process.monitor()
+               |> Process.demonitor()
+             end},
+            {{Node, :alive?, 0}, {Node, :alive?, 0}, fn -> Node.alive?() end},
+            {{Node, :self, 0}, {Node, :self, 0}, fn -> Node.self() end},
+            {{Node, :get_cookie, 0}, {Node, :get_cookie, 0}, fn -> Node.get_cookie() end},
+            {{Node, :list, 0}, {:erlang, :nodes, 0}, fn -> Node.list() end},
+            {{Port, :list, 0}, {:erlang, :ports, 0}, fn -> Port.list() end},
             {{Kernel, :send, 2}, {:erlang, :send, 2}, fn -> send(self(), :probe) end},
             {{Kernel, :spawn_link, 1}, {:erlang, :spawn_link, 1},
              fn ->
@@ -1052,18 +1091,215 @@ defmodule Crank.PurityTraceTest do
       end
     end
 
-    test "default list does not include :erlang.send (worker uses send for lifecycle)" do
-      # The worker exits with a tuple reason — no send is needed. The default
-      # list intentionally omits :erlang.send, :erlang.spawn, :erlang.exit so
-      # users with default opts don't get false positives from worker plumbing.
+    test "default process-effect targets mask only authenticated result transport" do
       defaults = PurityTrace.default_forbidden_targets()
 
-      refute Enum.any?(defaults, fn
-               {:erlang, :send, _} -> true
-               {:erlang, :spawn, _} -> true
-               {:erlang, :exit, _} -> true
-               _ -> false
-             end)
+      for target <- [
+            {:erlang, :send, :_},
+            {:erlang, :spawn, :_},
+            {:erlang, :spawn_link, :_},
+            {:erlang, :spawn_monitor, :_},
+            {:erlang, :spawn_opt, :_},
+            {:erlang, :monitor, :_},
+            {:erlang, :exit, 2}
+          ] do
+        assert target in defaults
+      end
+
+      assert {:ok, :pure_value, []} = PurityTrace.trace_pure(fn -> :pure_value end)
+    end
+
+    test "default targets preserve caught raise, throw, and exit control flow" do
+      callbacks = [
+        fn ->
+          try do
+            raise "expected"
+          rescue
+            RuntimeError -> :caught
+          end
+        end,
+        fn ->
+          try do
+            throw(:expected)
+          catch
+            :throw, :expected -> :caught
+          end
+        end,
+        fn ->
+          try do
+            exit(:expected)
+          catch
+            :exit, :expected -> :caught
+          end
+        end
+      ]
+
+      for callback <- callbacks do
+        assert {:ok, :caught, []} = PurityTrace.trace_pure(callback)
+      end
+    end
+
+    test "default traces Process.info without misclassifying raw exception bookkeeping" do
+      assert {:impurity, _violations, trace} =
+               PurityTrace.trace_pure(fn -> Process.info(self(), :messages) end)
+
+      assert {:call, {Process, :info, 2}} in trace
+      refute {:call, {:erlang, :process_info, 2}} in trace
+
+      assert {:ok, {:messages, _messages}, []} =
+               PurityTrace.trace_pure(fn -> :erlang.process_info(self(), :messages) end)
+
+      assert {:impurity, _violations, raw_trace} =
+               PurityTrace.trace_pure(
+                 fn -> :erlang.process_info(self(), :messages) end,
+                 forbidden_modules: [{:erlang, :process_info, 2}]
+               )
+
+      assert {:call, {:erlang, :process_info, 2}} in raw_trace
+    end
+
+    test "default observes node, port, IO, and timer effects by emitted identity" do
+      assert {:impurity, _violations, trace} =
+               PurityTrace.trace_pure(fn ->
+                 nodes = Node.list()
+                 ports = Port.list()
+                 raw_ports = :erlang.ports()
+                 :ok = IO.write("")
+                 :ok = :timer.sleep(0)
+                 {nodes, ports, raw_ports}
+               end)
+
+      assert {:call, {:erlang, :nodes, 0}} in trace
+      assert {:call, {:erlang, :ports, 0}} in trace
+      assert {:call, {IO, :write, 1}} in trace
+      assert Enum.any?(trace, &match?({:call, {:io, :put_chars, _}}, &1))
+      assert {:call, {:timer, :sleep, 1}} in trace
+
+      invalid_port = :not_a_port
+
+      assert {:impurity, _violations, raw_port_trace} =
+               PurityTrace.trace_pure(fn ->
+                 for call <- [
+                       fn -> :erlang.port_call(invalid_port, 0) end,
+                       fn -> :erlang.port_call(invalid_port, 0, <<>>) end,
+                       fn -> :erlang.port_control(invalid_port, 0, <<>>) end,
+                       fn -> :erlang.port_get_data(invalid_port) end,
+                       fn -> :erlang.port_set_data(invalid_port, :data) end
+                     ] do
+                   try do
+                     call.()
+                   catch
+                     :error, :badarg -> :caught
+                   end
+                 end
+               end)
+
+      for target <- [
+            {:erlang, :port_call, 2},
+            {:erlang, :port_call, 3},
+            {:erlang, :port_control, 3},
+            {:erlang, :port_get_data, 1},
+            {:erlang, :port_set_data, 2}
+          ] do
+        assert {:call, target} in raw_port_trace
+      end
+
+      assert {:ok, {2, "ab", "ab", 2_000}, []} =
+               PurityTrace.trace_pure(fn ->
+                 {
+                   IO.iodata_length(["a", "b"]),
+                   IO.iodata_to_binary(["a", "b"]),
+                   IO.chardata_to_string(~c"ab"),
+                   :timer.seconds(2)
+                 }
+               end)
+    end
+
+    test "default list observes raw process effects on the callback worker" do
+      parent = self()
+
+      assert {:impurity, _violations, trace} =
+               PurityTrace.trace_pure(fn ->
+                 alias_ref = Process.alias()
+                 monitor_ref = Process.monitor(parent)
+                 true = Process.demonitor(monitor_ref)
+                 dynamic_monitor = :erlang.apply(:erlang, :monitor, [:process, parent])
+                 true = :erlang.apply(:erlang, :demonitor, [dynamic_monitor, []])
+                 :ok = raw_monitor_pair(parent)
+                 true = Process.link(parent)
+                 true = Process.unlink(parent)
+                 timer_ref = Process.send_after(self(), :later, 60_000)
+                 _remaining = Process.read_timer(timer_ref)
+                 _ = Process.cancel_timer(timer_ref)
+                 erlang_timer = :erlang.start_timer(60_000, self(), :later)
+                 _ = :erlang.cancel_timer(erlang_timer)
+                 send(parent, {:process_effect_probe, self()})
+                 Process.send(parent, {:process_send_probe, self()}, [])
+                 _ = spawn(fn -> :ok end)
+                 _ = spawn_link(fn -> :ok end)
+                 {_child, _child_mon} = spawn_monitor(fn -> :ok end)
+                 _ = Process.spawn(fn -> :ok end, [])
+                 doomed = spawn(fn -> receive do: (:never -> :ok) end)
+                 true = Process.exit(doomed, :kill)
+                 true = Process.unalias(alias_ref)
+                 Process.sleep(0)
+                 :done
+               end)
+
+      assert_receive {:process_effect_probe, _worker}
+      assert_receive {:process_send_probe, _worker}
+
+      for target <- [
+            {:erlang, :alias, 0},
+            {:erlang, :monitor, 2},
+            {:erlang, :demonitor, 1},
+            {:erlang, :link, 1},
+            {:erlang, :unlink, 1},
+            {:erlang, :send_after, 3},
+            {:erlang, :read_timer, 1},
+            {:erlang, :cancel_timer, 1},
+            {:erlang, :start_timer, 3},
+            {:erlang, :send, 2},
+            {:erlang, :send, 3},
+            {:erlang, :spawn, 1},
+            {:erlang, :spawn_link, 1},
+            {:erlang, :spawn_monitor, 1},
+            {:erlang, :spawn_opt, 2},
+            {:erlang, :exit, 2},
+            {:erlang, :unalias, 1},
+            {Process, :sleep, 1}
+          ] do
+        assert {:call, target} in trace
+      end
+
+      assert Enum.count(trace, &(&1 == {:call, {:erlang, :monitor, 2}})) >= 3
+      assert Enum.count(trace, &(&1 == {:call, {:erlang, :demonitor, 2}})) >= 2
+    end
+
+    test "default list observes traceable process-communication wrappers" do
+      agent = start_supervised!({Agent, fn -> :agent_state end})
+
+      assert {:impurity, _violations, trace} =
+               PurityTrace.trace_pure(fn ->
+                 timer = Process.send_after(self(), :later, 60_000)
+                 :ok = GenServer.cast(self(), :probe)
+                 :agent_state = Agent.get(agent, & &1)
+                 {:ok, starter} = Task.start(fn -> :started end)
+                 task = Task.async(fn -> :async_result end)
+                 :async_result = Task.await(task)
+                 _ = Process.cancel_timer(timer)
+                 starter
+               end)
+
+      for target <- [
+            {:erlang, :send_after, 3},
+            {GenServer, :cast, 2},
+            {GenServer, :call, 3},
+            {Task, :start, 1},
+            {Task, :async, 1}
+          ] do
+        assert {:call, target} in trace
+      end
     end
 
     test "default list aligns with static blacklist on canonical infra module names" do
@@ -1323,6 +1559,12 @@ defmodule Crank.PurityTraceTest do
     _ = :code.purge(module)
     _ = :code.delete(module)
     _ = :code.purge(module)
+    :ok
+  end
+
+  defp raw_monitor_pair(destination) do
+    monitor = :erlang.monitor(:process, destination)
+    true = :erlang.demonitor(monitor, [:flush])
     :ok
   end
 end

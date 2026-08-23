@@ -66,6 +66,92 @@ defmodule Crank.Integration.Dep001Test do
            "did not expect CleanDomain to fire CRANK_DEP_*, got:\n#{compile_output}"
   end
 
+  test "nested Domain.Pure dependency failures explain the ancestor requirement" do
+    crank_root = Path.expand(Path.join(__DIR__, "../.."))
+    project_dir = stage_nested_domain_project!(crank_root, parent_grant: :none)
+
+    on_exit(fn -> archive_dir(project_dir) end)
+
+    assert_deps_get!(project_dir)
+
+    {compile_output, exit_code} = compile_project(project_dir)
+
+    refute exit_code == 0,
+           "expected the forbidden nested dependency to fail compilation, got:\n#{compile_output}"
+
+    assert compile_output =~ "Crank can't be listed as a dependency",
+           "expected the rejected dependency to be named, got:\n#{compile_output}"
+
+    assert compile_output =~ "Why:",
+           "expected an explanation of Boundary's ancestor rule, got:\n#{compile_output}"
+
+    assert compile_output =~ "Fix:",
+           "expected an actionable parent-boundary fix, got:\n#{compile_output}"
+
+    refute compile_output =~ "%{line:",
+           "Boundary's internal error map must never be the user-facing message:\n#{compile_output}"
+  end
+
+  test "nested Domain.Pure compiles when its parent grants {Crank, :compile}" do
+    crank_root = Path.expand(Path.join(__DIR__, "../.."))
+    project_dir = stage_nested_domain_project!(crank_root, parent_grant: :compile)
+
+    on_exit(fn -> archive_dir(project_dir) end)
+
+    assert_deps_get!(project_dir)
+
+    {compile_output, exit_code} = compile_project(project_dir)
+
+    # The whole point of the compile-only default: the minimal ancestor grant
+    # — compile-time Crank, nothing more — is enough to host a pure helper.
+    assert exit_code == 0,
+           "expected the compile-time ancestor grant to compile cleanly, got:\n#{compile_output}"
+
+    refute compile_output =~ "can't be listed as a dependency"
+  end
+
+  test "a runtime-only ancestor grant does NOT cover the helper's compile-time dep" do
+    crank_root = Path.expand(Path.join(__DIR__, "../.."))
+    project_dir = stage_nested_domain_project!(crank_root, parent_grant: :runtime)
+
+    on_exit(fn -> archive_dir(project_dir) end)
+
+    assert_deps_get!(project_dir)
+
+    {compile_output, exit_code} = compile_project(project_dir)
+
+    # Boundary matches ancestor deps by exact `{name, mode}` tuple, so a parent
+    # that grants runtime `Crank` does not cover a nested `{Crank, :compile}`.
+    # That is surprising enough that the diagnostic has to say it outright.
+    refute exit_code == 0,
+           "expected the mode mismatch to fail compilation, got:\n#{compile_output}"
+
+    assert compile_output =~ "Crank can't be listed as a dependency",
+           "expected the rejected dependency to be named, got:\n#{compile_output}"
+
+    assert compile_output =~ "matching the mode exactly",
+           "expected the fix to name the mode requirement, got:\n#{compile_output}"
+
+    assert compile_output =~ "{Crank, :compile}",
+           "expected the required ancestor spelling to be shown, got:\n#{compile_output}"
+  end
+
+  test "an ancestor granting both modes covers helpers and FSMs together" do
+    crank_root = Path.expand(Path.join(__DIR__, "../.."))
+    project_dir = stage_nested_domain_project!(crank_root, parent_grant: :both)
+
+    on_exit(fn -> archive_dir(project_dir) end)
+
+    assert_deps_get!(project_dir)
+
+    {compile_output, exit_code} = compile_project(project_dir)
+
+    assert exit_code == 0,
+           "expected the both-modes ancestor grant to compile cleanly, got:\n#{compile_output}"
+
+    refute compile_output =~ "can't be listed as a dependency"
+  end
+
   # ── helpers ────────────────────────────────────────────────────────────────
 
   defp stage_project!(crank_root) do
@@ -143,6 +229,86 @@ defmodule Crank.Integration.Dep001Test do
     """)
 
     dir
+  end
+
+  defp stage_nested_domain_project!(crank_root, opts) do
+    parent_grant = Keyword.fetch!(opts, :parent_grant)
+
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "crank_nested_domain_#{System.unique_integer([:positive])}"
+      )
+
+    File.mkdir_p!(Path.join(dir, "lib"))
+
+    File.write!(Path.join(dir, "mix.exs"), """
+    defmodule NestedDomain.MixProject do
+      use Mix.Project
+
+      def project do
+        [
+          app: :nested_domain,
+          version: "0.1.0",
+          elixir: "~> 1.15",
+          compilers: [:crank] ++ Mix.compilers(),
+          deps: [{:crank, path: #{inspect(crank_root)}}]
+        ]
+      end
+
+      def application, do: [extra_applications: [:logger]]
+    end
+    """)
+
+    parent_deps =
+      case parent_grant do
+        :none -> "[NestedDomain.Value]"
+        :runtime -> "[NestedDomain.Value, Crank]"
+        :compile -> "[NestedDomain.Value, {Crank, :compile}]"
+        :both -> "[NestedDomain.Value, Crank, {Crank, :compile}]"
+      end
+
+    File.write!(Path.join(dir, "lib/nested_domain.ex"), """
+    defmodule NestedDomain.Value do
+      use Boundary, exports: [Data]
+    end
+
+    defmodule NestedDomain.Value.Data do
+      defstruct [:value]
+    end
+
+    defmodule NestedDomain.ToolEvent.Draft do
+      use Crank.Domain.Pure, boundary_deps: [NestedDomain.Value]
+
+      def valid?(%NestedDomain.Value.Data{}), do: true
+      def valid?(_), do: false
+    end
+
+    defmodule NestedDomain.ToolEvent do
+      use Boundary, deps: #{parent_deps}, exports: [Draft]
+    end
+    """)
+
+    dir
+  end
+
+  defp assert_deps_get!(project_dir) do
+    {output, exit_code} =
+      System.cmd("mix", ["deps.get"],
+        cd: project_dir,
+        env: [{"MIX_ENV", "test"}],
+        stderr_to_stdout: true
+      )
+
+    assert exit_code == 0, "mix deps.get failed: #{output}"
+  end
+
+  defp compile_project(project_dir) do
+    System.cmd("mix", ["compile", "--force", "--warnings-as-errors"],
+      cd: project_dir,
+      env: [{"MIX_ENV", "test"}],
+      stderr_to_stdout: true
+    )
   end
 
   defp archive_dir(dir) do

@@ -24,7 +24,12 @@ defmodule Crank.Check.CompileTime do
     module = env.module
     file = env.file
 
-    turn_bodies = Module.get_attribute(module, :__crank_turn_bodies__) || []
+    scope =
+      if Module.get_attribute(module, :__crank_domain_pure__),
+        do: :domain_pure,
+        else: :turn
+
+    bodies = captured_bodies(module, scope)
 
     {suppressions, meta_violations} =
       case File.read(file) do
@@ -42,7 +47,7 @@ defmodule Crank.Check.CompileTime do
           {%{}, []}
       end
 
-    violations = meta_violations ++ check_turn_bodies(turn_bodies, file, suppressions)
+    violations = meta_violations ++ check_bodies(bodies, file, suppressions, scope)
 
     case violations do
       [] ->
@@ -59,38 +64,110 @@ defmodule Crank.Check.CompileTime do
   `@on_definition` callback. Called by Elixir for every function defined
   in a module that registers `@on_definition Crank.Check.CompileTime`.
 
+  Also captures `defmacro`/`defmacrop` bodies in domain-pure modules: a macro
+  body is the module's own AST, and wrapping a blacklisted call in a local macro
+  would otherwise walk straight past every static check.
+
   Captures the body AST when the definition is `turn/3`, so the
   `@before_compile` hook can walk it for blacklisted calls. For modules
-  marked `@__crank_domain_pure__`, every public/private function body is
-  captured (since pure helpers must themselves be pure).
+  marked `@__crank_domain_pure__`, every `def` and `defp` body is captured
+  (since pure helpers must themselves be pure), paired with its
+  `{name, arity}` in `:__crank_domain_pure_bodies__` so the diagnostic can
+  name the offending helper. `turn/3` bodies stay bare in
+  `:__crank_turn_bodies__`, which `Crank.Typing` consumes with that shape.
 
   Elixir's `@on_definition` protocol calls `__on_definition__/6` (not the
   underscore-stripped name).
   """
-  def __on_definition__(env, _kind, :turn, args, _guards, body) when length(args) == 3 do
-    existing = Module.get_attribute(env.module, :__crank_turn_bodies__) || []
-    Module.put_attribute(env.module, :__crank_turn_bodies__, [body | existing])
-    :ok
-  end
+  def __on_definition__(env, kind, name, args, _guards, body)
+      when kind in [:def, :defp, :defmacro, :defmacrop] do
+    args = args || []
+    arity = length(args)
 
-  def __on_definition__(env, kind, _name, _args, _guards, body)
-      when kind in [:def, :defp] do
-    if Module.get_attribute(env.module, :__crank_domain_pure__) do
-      existing = Module.get_attribute(env.module, :__crank_turn_bodies__) || []
-      Module.put_attribute(env.module, :__crank_turn_bodies__, [body | existing])
+    cond do
+      Module.get_attribute(env.module, :__crank_domain_pure__) ->
+        capture(
+          env.module,
+          :__crank_domain_pure_bodies__,
+          {{body, argument_defaults(args)}, {name, arity}}
+        )
+
+      kind in [:def, :defp] and name == :turn and arity == 3 ->
+        capture(env.module, :__crank_turn_bodies__, body)
+
+      true ->
+        :ok
     end
 
     :ok
   end
 
+  # A macro-defined `turn/3` is unusual but was captured before the
+  # def/defp split above; keep walking it rather than silently dropping it.
+  def __on_definition__(env, _kind, :turn, args, _guards, body) when length(args) == 3 do
+    capture(env.module, :__crank_turn_bodies__, body)
+    :ok
+  end
+
   def __on_definition__(_env, _kind, _name, _args, _guards, _body), do: :ok
 
-  # ── turn/3 body checks ────────────────────────────────────────────────────
-
-  defp check_turn_bodies(bodies, file, suppressions) do
-    bodies
-    |> Enum.flat_map(fn body -> walk_for_violations(body, file, suppressions) end)
+  defp capture(module, attribute, entry) do
+    existing = Module.get_attribute(module, attribute) || []
+    Module.put_attribute(module, attribute, [entry | existing])
+    :ok
   end
+
+  # A default argument is evaluated on every call that omits it, but it lives in
+  # the definition HEAD, not the body — so walking the body alone misses
+  # `def expire(item, now \\ DateTime.utc_now())`, which is the standard
+  # clock-injection idiom and therefore the most likely way a real impurity
+  # reaches a module marked `Crank.Domain.Pure`.
+  defp argument_defaults(args) do
+    Enum.flat_map(args, fn
+      {:\\, _meta, [_arg, default]} -> [default]
+      _other -> []
+    end)
+  end
+
+  # ── body checks ───────────────────────────────────────────────────────────
+
+  # `:__crank_turn_bodies__` holds bare `turn/3` bodies because
+  # `Crank.Typing.__before_compile__/1` consumes that exact shape.
+  # Domain-pure helper bodies carry their `{name, arity}` alongside, so a
+  # violation can name the function it was found in. A domain-pure module is
+  # walked from both attributes: the second is empty unless a macro-defined
+  # `turn/3` landed there.
+  defp captured_bodies(module, :domain_pure) do
+    domain_pure = Module.get_attribute(module, :__crank_domain_pure_bodies__) || []
+    domain_pure ++ captured_bodies(module, :turn)
+  end
+
+  defp captured_bodies(module, :turn) do
+    module
+    |> Module.get_attribute(:__crank_turn_bodies__)
+    |> Kernel.||([])
+    |> Enum.map(&{{&1, []}, nil})
+  end
+
+  defp check_bodies(bodies, file, suppressions, scope) do
+    Enum.flat_map(bodies, fn {{body, defaults}, identity} ->
+      scope = scope_with_identity(scope, identity)
+
+      # Defaults first: they run before the body does.
+      Enum.flat_map(defaults ++ [body], &walk_for_violations(&1, file, suppressions, scope))
+    end)
+  end
+
+  # The diagnostic scope carries the enclosing function for domain-pure
+  # helpers. `turn/3` modules keep the bare `:turn` scope: the blacklist
+  # message already says "inside turn/3", so the identity is not new
+  # information there.
+  defp scope_with_identity(:domain_pure, {name, arity})
+       when is_atom(name) and is_integer(arity) do
+    {:domain_pure, "#{name}/#{arity}"}
+  end
+
+  defp scope_with_identity(scope, _identity), do: scope
 
   # The historical `register_*` API is kept as no-ops for any external code
   # that referenced them. The actual capture path is now `on_definition/6`.
@@ -101,10 +178,10 @@ defmodule Crank.Check.CompileTime do
   @doc false
   def register_module_ref(_module, _ref_ast), do: :ok
 
-  defp walk_for_violations(ast, file, suppressions) do
+  defp walk_for_violations(ast, file, suppressions, scope) do
     {_, violations} =
       Macro.prewalk(ast, [], fn node, acc ->
-        case detect_violation(node, file) do
+        case detect_violation(node, file, scope) do
           nil -> {node, acc}
           violation -> {node, accumulate_violation(violation, acc, suppressions)}
         end
@@ -113,14 +190,16 @@ defmodule Crank.Check.CompileTime do
     Enum.reverse(violations)
   end
 
-  defp detect_violation(node, file) do
+  defp detect_violation(node, file, scope) do
     case Blacklist.match_call(node) do
       {:violation, code, message, _doc_url} ->
         line = call_line(node) || 0
+        {why, fix} = Blacklist.diagnostic_parts(code, message, scope)
 
         Errors.build(code,
-          location: %{file: file, line: line},
-          fix_category: message,
+          location: location(file, line, scope),
+          why: why,
+          fix_category: fix,
           violating_call: extract_call_info(node)
         )
 
@@ -131,7 +210,8 @@ defmodule Crank.Check.CompileTime do
             # inside `turn/3`. Side-effect intent is the only reason to
             # discard a pure return; flag it for review.
             Errors.build("CRANK_PURITY_002",
-              location: %{file: file, line: line},
+              location: location(file, line, scope),
+              why: discarded_call_why(scope),
               fix_category:
                 "remove the discarded call or move it behind wants/2 — discarding a return signals side-effect intent",
               violating_call: info
@@ -178,6 +258,24 @@ defmodule Crank.Check.CompileTime do
   end
 
   defp discard_form(_), do: :no
+
+  defp discarded_call_why(:turn), do: "A return value is discarded inside turn/3."
+
+  defp discarded_call_why(:domain_pure),
+    do: "A return value is discarded inside a `Crank.Domain.Pure` function."
+
+  defp discarded_call_why({:domain_pure, label}) when is_binary(label),
+    do: "A return value is discarded inside a `Crank.Domain.Pure` function (#{label})."
+
+  defp location(file, line, scope) do
+    case function_label(scope) do
+      nil -> %{file: file, line: line}
+      label -> %{file: file, line: line, function: label}
+    end
+  end
+
+  defp function_label({:domain_pure, label}) when is_binary(label), do: label
+  defp function_label(_scope), do: nil
 
   # ── helpers ──────────────────────────────────────────────────────────────
 

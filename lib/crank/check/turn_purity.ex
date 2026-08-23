@@ -11,12 +11,17 @@
 if Code.ensure_loaded?(Credo.Check) and not Code.ensure_loaded?(Crank.Check.TurnPurity) do
   defmodule Crank.Check.TurnPurity do
     @moduledoc """
-    Credo check that flags impure calls inside `turn/3` clause bodies.
+    Credo check that flags impure calls inside `turn/3` clause bodies, and
+    inside every `def`/`defp` body of a `use Crank.Domain.Pure` helper.
 
     Warning-level early signal — runs at editor save time / `mix credo` time.
     The `@before_compile` hook in `Crank.Check.CompileTime` covers the same
     ground at compile time and produces hard `CompileError`s; both share the
-    blacklist via `Crank.Check.Blacklist`.
+    blacklist via `Crank.Check.Blacklist` and walk the same set of bodies.
+
+    Scope is decided by the enclosing `defmodule`: `use Crank` means only
+    `turn/3` is domain code, `use Crank.Domain.Pure` means the whole module
+    is. A module that uses neither is not Crank's business and is skipped.
 
     Suppression: source-adjacent `# crank-allow:` comments (Layer A; see
     `Crank.Suppressions`).
@@ -80,7 +85,8 @@ if Code.ensure_loaded?(Credo.Check) and not Code.ensure_loaded?(Crank.Check.Turn
 
     # ── Visitor ─────────────────────────────────────────────────────────────
 
-    # Only inspect defmodule blocks that `use Crank`.
+    # Only inspect defmodule blocks that `use Crank` or
+    # `use Crank.Domain.Pure`, and walk each according to its own scope.
     defp visit(
            {:defmodule, _meta, [_name, [do: body]]} = ast,
            issues,
@@ -89,12 +95,14 @@ if Code.ensure_loaded?(Credo.Check) and not Code.ensure_loaded?(Crank.Check.Turn
            meta,
            issue_meta
          ) do
-      if uses_crank?(body) do
-        meta_issues = build_meta_issues(meta, issue_meta)
-        new_issues = collect_turn_issues(body, source_file, suppressions, issue_meta)
-        {ast, issues ++ meta_issues ++ new_issues}
-      else
-        {ast, issues}
+      case crank_scope(body) do
+        nil ->
+          {ast, issues}
+
+        scope ->
+          meta_issues = build_meta_issues(meta, issue_meta)
+          new_issues = collect_issues(body, scope, source_file, suppressions, issue_meta)
+          {ast, issues ++ meta_issues ++ new_issues}
       end
     end
 
@@ -102,43 +110,78 @@ if Code.ensure_loaded?(Credo.Check) and not Code.ensure_loaded?(Crank.Check.Turn
 
     # ── `use Crank` detector ────────────────────────────────────────────────
 
-    defp uses_crank?({:__block__, _, stmts}), do: Enum.any?(stmts, &uses_crank?/1)
-    defp uses_crank?({:use, _, [{:__aliases__, _, [:Crank]} | _]}), do: true
-    defp uses_crank?({:use, _, [{:__aliases__, _, [:Crank, :Domain, :Pure]} | _]}), do: true
-    defp uses_crank?(_), do: false
-
-    # ── `turn/3` clause walker ──────────────────────────────────────────────
-
-    defp collect_turn_issues({:__block__, _, stmts}, source_file, suppressions, issue_meta) do
-      Enum.flat_map(stmts, &collect_turn_issues(&1, source_file, suppressions, issue_meta))
+    # `use Crank.Domain.Pure` is checked first: a module can only be one or
+    # the other, and the alias path is the only thing that distinguishes
+    # them in source.
+    defp crank_scope(body) do
+      cond do
+        uses?(body, [:Crank, :Domain, :Pure]) -> :domain_pure
+        uses?(body, [:Crank]) -> :turn
+        true -> nil
+      end
     end
 
-    defp collect_turn_issues(
-           {:def, _meta, [{:turn, _, args}, [do: body]]},
-           source_file,
-           suppressions,
-           issue_meta
-         )
-         when length(args) == 3 do
-      find_impure_calls(body, source_file, suppressions, issue_meta)
+    defp uses?({:__block__, _, stmts}, alias_path),
+      do: Enum.any?(stmts, &uses?(&1, alias_path))
+
+    defp uses?({:use, _, [{:__aliases__, _, path} | _]}, alias_path), do: path == alias_path
+    defp uses?(_ast, _alias_path), do: false
+
+    # ── Definition walker ───────────────────────────────────────────────────
+
+    defp collect_issues({:__block__, _, stmts}, scope, source_file, suppressions, issue_meta) do
+      Enum.flat_map(stmts, &collect_issues(&1, scope, source_file, suppressions, issue_meta))
     end
 
-    # Also walk `def` clauses inside `Crank.Domain.Pure` modules (every public
-    # function in a domain-pure module is subject to the same blacklist).
-    defp collect_turn_issues(
-           {:def, _meta, [{_fun, _, _args}, [do: body]]},
-           source_file,
-           suppressions,
-           issue_meta
-         ) do
-      if Process.get(:__crank_domain_pure_walk__, false) do
-        find_impure_calls(body, source_file, suppressions, issue_meta)
+    # `body` is the definition's keyword body (`[do: ...]`, plus any
+    # `rescue:`/`catch:`/`after:`/`else:` clauses), all of which run inside
+    # the function and so are all walked.
+    defp collect_issues({kind, _meta, [head, body]}, scope, source_file, suppressions, issue_meta)
+         when kind in [:def, :defp, :defmacro, :defmacrop] and is_list(body) do
+      if walk?(kind, definition_identity(head), scope) do
+        # The head is walked alongside the body: a default argument is evaluated
+        # on every call that omits it, and it lives in the head.
+        find_impure_calls(head_defaults(head) ++ [body], source_file, suppressions, issue_meta)
       else
         []
       end
     end
 
-    defp collect_turn_issues(_, _source_file, _suppressions, _issue_meta), do: []
+    defp collect_issues(_ast, _scope, _source_file, _suppressions, _issue_meta), do: []
+
+    # In a `use Crank` FSM only `turn/3` is domain code — the module's other
+    # functions are its shell. In a domain-pure helper the whole module is
+    # domain code, private functions included. This mirrors exactly what
+    # `Crank.Check.CompileTime.__on_definition__/6` captures.
+    defp walk?(_kind, {:turn, 3}, :turn), do: true
+
+    # Macros are walked in domain-pure modules: a macro body is the module's own
+    # AST, so wrapping a blacklisted call in a local `defmacrop` would otherwise
+    # be invisible to every static check.
+    defp walk?(kind, {_name, _arity}, :domain_pure)
+         when kind in [:def, :defp, :defmacro, :defmacrop],
+         do: true
+
+    defp walk?(_kind, _identity, _scope), do: false
+
+    defp head_defaults({:when, _meta, [head | _guards]}), do: head_defaults(head)
+
+    defp head_defaults({_name, _meta, args}) when is_list(args) do
+      Enum.flat_map(args, fn
+        {:\\, _meta, [_arg, default]} -> [default]
+        _other -> []
+      end)
+    end
+
+    defp head_defaults(_head), do: []
+
+    defp definition_identity({:when, _meta, [head | _guards]}), do: definition_identity(head)
+
+    defp definition_identity({name, _meta, args}) when is_atom(name) and is_list(args),
+      do: {name, length(args)}
+
+    defp definition_identity({name, _meta, nil}) when is_atom(name), do: {name, 0}
+    defp definition_identity(_head), do: nil
 
     # ── Per-call AST walk ───────────────────────────────────────────────────
 

@@ -2,7 +2,7 @@
 
 ## What triggers this
 
-A `# crank-allow:` annotation references a code that the source-comment layer cannot suppress. Layer A handles `:static_call_site`, `:type`, and `:meta` codes only. Topology codes (`CRANK_DEP_*`) use Boundary configuration. Runtime call-MFA code `CRANK_PURITY_007` uses Layer C `:allow`; resource and state-diff runtime outcomes (`CRANK_RUNTIME_*`, `CRANK_TRACE_*`) are not suppressible.
+A `# crank-allow:` annotation references a code that the source-comment layer cannot suppress. Layer A handles `:static_call_site` and `:type` codes only. Topology codes (`CRANK_DEP_*`) use Boundary configuration. Runtime call-MFA code `CRANK_PURITY_007` uses Layer C `:allow`; resource and state-diff runtime outcomes (`CRANK_RUNTIME_*`, `CRANK_TRACE_*`) are not suppressible. Meta codes (`CRANK_META_*`) protect the suppression mechanism and are not suppressible either.
 
 ```elixir
 # crank-allow: CRANK_DEP_001               # CRANK_META_004 — DEP_001 is Layer B

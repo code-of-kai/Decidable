@@ -2,10 +2,12 @@
 
 ## What triggers this
 
-A traced or supervised `turn/3` allocated past the configured `:max_heap_size` cap. The BEAM kills the process; Crank reports the violation.
+A traced or Mode-B supervised `turn/3` allocated past the configured `:max_heap_size` cap. The BEAM kills the worker and Crank reports the violation.
 
 - In `Crank.PurityTrace` (test/dev): the worker process the trace runs in hits its heap limit.
 - In `Crank.Server` (Mode B, `turn_timeout` configured): the worker spawned by `Crank.TaskSupervisor` hits its heap limit and exits, the gen_statem reports `CRANK_RUNTIME_001` and crashes.
+
+In `Crank.Server` Mode A (`max_heap_size` without `turn_timeout`), the cap is on the gen_statem process itself. The BEAM kills that process directly; there is no surviving observer that can translate the death into a structured `CRANK_RUNTIME_001` report.
 
 ```elixir
 def turn(:expand, %Building{}, memory) do

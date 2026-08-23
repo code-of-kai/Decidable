@@ -159,7 +159,10 @@ defmodule Crank do
   # ──────────────────────────────────────────────────────────────────────────
 
   defmacro __using__(opts) do
-    boundary_opts = Pure.build_boundary_opts(opts)
+    # `:runtime`: an FSM runs inside Crank and legitimately calls its runtime
+    # API (`Crank.Turns`, `Crank.Wants`, the `%Crank{}` struct). A pure helper
+    # does not, so `Crank.Domain.Pure` defaults to a compile-time grant.
+    boundary_opts = Pure.build_boundary_opts(opts, :runtime)
 
     states = expand_states(Keyword.get(opts, :states), __CALLER__)
     memory_struct = expand_alias(Keyword.get(opts, :memory), __CALLER__)

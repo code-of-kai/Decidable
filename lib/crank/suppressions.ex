@@ -62,6 +62,11 @@ defmodule Crank.Suppressions do
 
   @max_lookahead 3
 
+  # Layer A is allowed to suppress codes whose layer is in this set. Keep this
+  # check at both table construction and consumption so fabricated or stale
+  # tables cannot suppress the meta rules that protect this mechanism.
+  @layer_a_codes MapSet.new(Catalog.suppressible_by(:layer_a))
+
   @doc """
   Parses a source file (binary or path) and returns the suppression table
   plus any meta-level violations encountered during parsing.
@@ -99,8 +104,11 @@ defmodule Crank.Suppressions do
   def suppressed?(%Crank.Errors.Violation{code: code, location: %{line: line}}, table)
       when is_integer(line) and is_map(table) do
     case Map.get(table, line) do
-      nil -> false
-      %{codes: codes} -> MapSet.member?(codes, code)
+      nil ->
+        false
+
+      %{codes: codes} ->
+        MapSet.member?(@layer_a_codes, code) and MapSet.member?(codes, code)
     end
   end
 
@@ -147,9 +155,6 @@ defmodule Crank.Suppressions do
   end
 
   # ── Parser implementation ──────────────────────────────────────────────────
-
-  # Layer A is allowed to suppress codes whose layer is in this set.
-  @layer_a_codes MapSet.new(Catalog.suppressible_by(:layer_a))
 
   defp parse_lines([], table, meta_violations),
     do: {table, Enum.reverse(meta_violations)}
@@ -357,6 +362,7 @@ defmodule Crank.Suppressions do
     case entry.layer do
       :static_topology -> "Boundary configuration `:exceptions` entry"
       :runtime -> runtime_mechanism_hint(code)
+      :meta -> "a corrected suppression annotation; CRANK_META_* codes are not suppressible"
       _ -> "the appropriate suppression mechanism for this layer"
     end
   end

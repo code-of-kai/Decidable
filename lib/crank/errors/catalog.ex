@@ -87,7 +87,7 @@ defmodule Crank.Errors.Catalog do
       layer: :runtime,
       short: "Runtime trace observed a configured forbidden call.",
       fix_category:
-        "remove the impurity from the helper or move it behind a Crank.Domain.Pure marker"
+        "move the effect to an adapter; mark controlled helpers with Crank.Domain.Pure for static checks"
     },
 
     # ── Phase 1.4 — topology violations (Boundary) ──────────────────────────
@@ -114,6 +114,24 @@ defmodule Crank.Errors.Catalog do
       layer: :static_topology,
       short: "Domain module calls a third-party app not classified in Boundary config.",
       fix_category: "add the app to `:third_party_pure` or `:third_party_impure`"
+    },
+    %{
+      code: "CRANK_DEP_004",
+      rule: :private_module_reference,
+      severity: :error,
+      layer: :static_topology,
+      short: "Reference to a module the target boundary does not export.",
+      fix_category:
+        "call the target boundary's public API, or add the module to that boundary's `exports:`"
+    },
+    %{
+      code: "CRANK_DEP_005",
+      rule: :compile_only_dep_at_runtime,
+      severity: :error,
+      layer: :static_topology,
+      short: "Runtime reference to a boundary that is declared as a compile-time dependency.",
+      fix_category:
+        "declare the dependency for runtime use (`deps: [ThatBoundary]`), or keep the reference compile-time"
     },
 
     # ── Phase 1.6 / 1.7 — type-level violations ─────────────────────────────
@@ -272,14 +290,15 @@ defmodule Crank.Errors.Catalog do
   @doc """
   Returns codes whose layer can be suppressed by the given suppression mechanism.
 
-  Layer A (source-adjacent comments) suppresses `:static_call_site`, `:type`, and
-  some `:meta` codes. Layer B covers topology exceptions. Layer C's
+  Layer A (source-adjacent comments) suppresses `:static_call_site` and `:type`
+  codes. Meta codes protect the suppression mechanism and are not suppressible.
+  Layer B covers topology exceptions. Layer C's
   programmatic `:allow` entries match runtime call-trace MFAs, so they suppress
   `CRANK_PURITY_007` only; resource and state-diff outcomes are not call MFAs.
   """
   @spec suppressible_by(:layer_a | :layer_b | :layer_c) :: [binary()]
   def suppressible_by(:layer_a),
-    do: codes_for_layers([:static_call_site, :type, :meta])
+    do: codes_for_layers([:static_call_site, :type])
 
   def suppressible_by(:layer_b),
     do: codes_for_layers([:static_topology])

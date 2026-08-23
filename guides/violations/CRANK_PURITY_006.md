@@ -2,7 +2,7 @@
 
 ## What triggers this
 
-A read or write of process-wide or VM-wide state from `turn/3`. The blacklist covers `Process.put/2`, `Process.get/0..2`, `Process.get_keys/0`, `Process.delete/1`, the raw `:erlang` process-dictionary BIFs, `Process.info/1..2`, `Process.group_leader/0..2`, their raw `:erlang` forms, `:ets.*`, `:persistent_term.*`, `:atomics.*`, `:counters.*`, `Application.get_env`, `Application.fetch_env`, `Application.fetch_env!`, `:os.*`, `File.*`, `:file.*`, `Code.eval_string`, `Code.eval_quoted`, `Code.compile_string`, `String.to_atom`, `:erlang.list_to_atom`, and `:erlang.binary_to_atom`.
+A read or write of process-wide, node-wide, or VM-wide state from `turn/3`. The blacklist covers `Process.put/2`, `Process.get/0..2`, `Process.get_keys/0`, `Process.delete/1`, `Process.info/1..2`, `Process.group_leader/0..2`, `Process.set_label/1`, the corresponding raw `:erlang` forms, node/distribution state, ports and standard IO, `:ets.*`, `:persistent_term.*`, `:atomics.*`, `:counters.*`, application configuration, filesystem and OS access, runtime code evaluation, and atom-table mutation.
 
 ```elixir
 def turn(:start, %Idle{}, memory) do
@@ -22,6 +22,18 @@ calls, including compiled `:erlang.get/1`, to instructions that emit no
 runtime call-trace event. `Crank.PurityTrace` catches the observable forms and
 state mutations; it is not a replacement for marking the source with
 `Crank.Domain.Pure`.
+
+The runtime default traces the public `Process.info/1..2` wrapper, not raw
+`:erlang.process_info/1..2`. Elixir's rescue, throw, and caught-exit
+bookkeeping can invoke raw `:erlang.process_info/2`; tracing it by default
+would falsely label deterministic callback control flow as ambient access.
+Literal raw calls remain statically forbidden and can be selected explicitly
+as a high-noise runtime target.
+
+The runtime tracer also sees monitor/demonitor calls made by the code loader
+when a pure callback first loads a module. Crank uses local return-target
+tracing to remove only the pairs that return to the loader; raw monitor calls
+owned by the callback remain violations.
 
 ## How to fix
 

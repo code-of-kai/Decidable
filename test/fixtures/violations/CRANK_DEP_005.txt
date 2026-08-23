@@ -1,0 +1,17 @@
+CRANK_DEP_005 — runtime reference to a compile-time-only dependency.
+
+Produced by Boundary's post-compile graph check (`{:invalid_reference, %{type:
+:runtime}}`), which fires when the referencing boundary declares the target as
+`{Target, :compile}` and the reference itself runs at runtime. Translated by
+`Crank.BoundaryIntegration.translate_error/2` and surfaced by
+`mix compile.crank`.
+
+`use Crank.Domain.Pure` injects `{Crank, :compile}`, so a pure helper that calls
+into Crank at runtime lands here until it declares `deps: [Crank]` explicitly.
+
+Exercised by:
+- test/crank/boundary_integration_test.exs — ":runtime becomes CRANK_DEP_005 and
+  names the compile-only grant".
+- test/integration/dep_001_test.exs — packed-consumer control: the compile-only
+  default is enough for `use Crank.Domain.Pure`, and a runtime call into Crank
+  from the same helper fails for this reason.

@@ -26,6 +26,8 @@ Post-compile graph check delegated to Boundary. Wired automatically by `mix cran
 | [CRANK_DEP_001](CRANK_DEP_001.md) | dependency-direction | Domain module references infrastructure module. |
 | [CRANK_DEP_002](CRANK_DEP_002.md) | unmarked-domain-helper | Domain module calls unmarked first-party helper (strict mode). |
 | [CRANK_DEP_003](CRANK_DEP_003.md) | unclassified-external-dep | Domain module calls a third-party app not classified in Boundary config. |
+| [CRANK_DEP_004](CRANK_DEP_004.md) | private-module-reference | Reference to a module the target boundary does not export. |
+| [CRANK_DEP_005](CRANK_DEP_005.md) | compile-only-dep-at-runtime | Runtime reference to a boundary declared as a compile-time dependency. |
 
 ## Type-level (Layer A — source-comment suppressible)
 

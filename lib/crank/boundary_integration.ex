@@ -201,11 +201,24 @@ defmodule Crank.BoundaryIntegration do
     end
   end
 
-  defp code_for_invalid_reference(:not_exported, _info, _opts), do: "CRANK_DEP_001"
+  # Boundary reports four structurally different failures through the same
+  # `:invalid_reference` tuple, and they have different remedies:
+  #
+  #   * `:not_exported` — the dependency IS declared and allowed; the
+  #     specific module is private to the target boundary. Calling it
+  #     "an infrastructure reference" is wrong and sends the reader to the
+  #     wrong fix (CRANK_DEP_004).
+  #   * `:runtime` — the dependency is declared as `{Boundary, :compile}`
+  #     and this reference runs at runtime (CRANK_DEP_005).
+  #   * `:normal` — the target boundary is not a declared dependency at all;
+  #     this is the classic domain → infrastructure edge (CRANK_DEP_001).
+  #   * `:invalid_external_dep_call` — a cross-app reference, split below by
+  #     the app's declared classification.
+  defp code_for_invalid_reference(:not_exported, _info, _opts), do: "CRANK_DEP_004"
 
-  defp code_for_invalid_reference(type, _info, _opts) when type in [:normal, :runtime] do
-    "CRANK_DEP_001"
-  end
+  defp code_for_invalid_reference(:runtime, _info, _opts), do: "CRANK_DEP_005"
+
+  defp code_for_invalid_reference(:normal, _info, _opts), do: "CRANK_DEP_001"
 
   defp code_for_invalid_reference(_type, _info, _opts), do: "CRANK_DEP_001"
 
@@ -238,6 +251,16 @@ defmodule Crank.BoundaryIntegration do
 
   defp context_for_reference(info, "CRANK_DEP_002") do
     "Domain boundary #{inspect(Map.get(info, :from_boundary))} calls unmarked first-party helper #{inspect(get_in(info, [:reference, :to]))}."
+  end
+
+  defp context_for_reference(info, "CRANK_DEP_004") do
+    "Boundary #{inspect(Map.get(info, :from_boundary))} references #{inspect(get_in(info, [:reference, :to]))}, which boundary #{inspect(Map.get(info, :to_boundary))} does not export. The dependency is allowed; this module is private to it."
+  end
+
+  defp context_for_reference(info, "CRANK_DEP_005") do
+    to_boundary = inspect(Map.get(info, :to_boundary))
+
+    "Boundary #{inspect(Map.get(info, :from_boundary))} declares #{to_boundary} as `{#{to_boundary}, :compile}`, but #{inspect(get_in(info, [:reference, :to]))} is referenced at runtime."
   end
 
   defp context_for_reference(info, "CRANK_DEP_003") do

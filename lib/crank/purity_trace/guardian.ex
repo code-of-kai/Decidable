@@ -14,6 +14,7 @@ defmodule Crank.PurityTrace.Guardian do
 
   @call_timeout :infinity
   @sentinel_control_timeout_ms 5_000
+  @sentinel_teardown_timeout_ms 10_000
 
   @spec start(pid(), pid()) :: {:ok, pid(), reference()} | {:error, term()}
   def start(caller, coordinator) when is_pid(caller) and is_pid(coordinator) do
@@ -741,7 +742,7 @@ defmodule Crank.PurityTrace.Guardian do
 
       {:DOWN, ^coordinator_mon, :process, ^coordinator, _reason} ->
         kill_monitored(worker, worker_mon)
-        terminate_for_coordinator_loss(guardian)
+        terminate_for_coordinator_loss(sentinel)
 
       {:DOWN, ^worker_mon, :process, ^worker, _reason} ->
         send_sentinel_outcome(sentinel, :worker_down)
@@ -775,7 +776,7 @@ defmodule Crank.PurityTrace.Guardian do
 
       {:DOWN, ^coordinator_mon, :process, ^coordinator, _reason} ->
         kill_monitored(worker, worker_mon)
-        terminate_for_coordinator_loss(guardian)
+        terminate_for_coordinator_loss(sentinel)
     end
   end
 
@@ -810,7 +811,7 @@ defmodule Crank.PurityTrace.Guardian do
 
       {:DOWN, ^coordinator_mon, :process, ^coordinator, _reason} ->
         kill_monitored(worker, worker_mon)
-        terminate_for_coordinator_loss(guardian)
+        terminate_for_coordinator_loss(sentinel)
     after
       deadline_wait_ms(expires_at) ->
         send_sentinel_outcome(sentinel, :expired)
@@ -842,19 +843,42 @@ defmodule Crank.PurityTrace.Guardian do
         terminate_for_caller_loss(sentinel)
 
       {:DOWN, ^coordinator_mon, :process, ^coordinator, _reason} ->
-        terminate_for_coordinator_loss(guardian)
+        terminate_for_coordinator_loss(sentinel)
     end
   end
 
-  defp terminate_for_coordinator_loss(guardian) do
+  defp terminate_for_coordinator_loss(%{guardian: guardian, token: token} = sentinel) do
     # A sentinel can observe Coordinator loss while Guardian is synchronously
     # waiting for that same sentinel to arm or retire. Calling :sys.terminate/3
-    # here would then form a cycle: Guardian waits for sentinel DOWN while the
-    # sentinel waits for Guardian's system-message reply. Let the sentinel exit
-    # immediately and perform the structured shutdown from an independent
-    # one-shot process instead.
-    _ =
-      spawn(fn ->
+    # here would form a cycle. A monitored helper performs the structured
+    # shutdown, while the sentinel retains causal ownership until Guardian is
+    # known dead. If the helper disappears or stalls, the sentinel hard-kills
+    # Guardian instead of returning and orphaning it.
+    case spawn_coordinator_loss_terminator(guardian) do
+      {:ok, terminator, terminator_mon} ->
+        receive do
+          {:retire_deadline_sentinel, ^token} ->
+            # :sys.terminate reached Guardian. Its exact retirement token is
+            # the ownership handoff: Guardian now waits for this sentinel and
+            # will complete the structured shutdown after we return.
+            :ok
+
+          {:DOWN, ^terminator_mon, :process, ^terminator, _reason} ->
+            if Process.alive?(guardian), do: hard_kill_join_guardian(sentinel)
+        after
+          @sentinel_teardown_timeout_ms ->
+            Process.exit(terminator, :kill)
+            hard_kill_join_guardian(sentinel)
+        end
+
+      :error ->
+        hard_kill_join_guardian(sentinel)
+    end
+  end
+
+  defp spawn_coordinator_loss_terminator(guardian) do
+    {terminator, terminator_mon} =
+      spawn_monitor(fn ->
         Process.flag(:priority, :max)
 
         try do
@@ -868,12 +892,28 @@ defmodule Crank.PurityTrace.Guardian do
         end
       end)
 
-    :ok
+    {:ok, terminator, terminator_mon}
+  catch
+    _kind, _reason -> :error
+  end
+
+  defp hard_kill_join_guardian(%{guardian: guardian, guardian_mon: guardian_mon}) do
+    # Send the untrappable signal while the link still protects the ownership
+    # chain, then unlink so this sentinel can join the existing monitor and
+    # prove the Guardian is gone before returning normally.
+    Process.exit(guardian, :kill)
+    Process.unlink(guardian)
+
+    receive do
+      {:DOWN, ^guardian_mon, :process, ^guardian, _reason} -> exit(:killed)
+    after
+      @sentinel_control_timeout_ms -> exit({:guardian_unjoinable, guardian})
+    end
   end
 
   defp terminate_for_caller_loss(sentinel) do
     if sentinel_coordinator_down?(sentinel) do
-      terminate_for_coordinator_loss(sentinel.guardian)
+      terminate_for_coordinator_loss(sentinel)
     else
       Process.exit(sentinel.guardian, :kill)
     end

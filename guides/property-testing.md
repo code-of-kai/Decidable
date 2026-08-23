@@ -8,7 +8,7 @@ Crank's enforcement story has three layers:
 
 1. **Static call-site checks** — Credo (warning) and `@before_compile` (error) walk every `turn/3` body and reject calls to known-impure modules.
 2. **Topology checks** — Boundary rejects domain → infrastructure references at the dependency-graph level.
-3. **Runtime tracing** — `Crank.PurityTrace` watches configured calls that the BEAM exposes to call tracing and reports matches in the executed dynamic call graph.
+3. **Runtime tracing** — `Crank.PurityTrace` watches configured calls that the BEAM exposes to call tracing on the exact worker's executed call stack. Calls made only by spawned children are outside that session.
 
 The first two are static. They miss everything that depends on values computed at runtime — dynamic dispatch, calls into helpers whose body the static checks don't see, and side effects buried two levels deep in third-party code.
 
@@ -86,9 +86,9 @@ The helper:
 4. Attaches the exact worker before the Guardian arms its deadline and admits the event sequence.
 5. Runs the events through `Crank.turn/2` synchronously inside the worker.
 6. Requires worker death, confirmed trace delivery, and a terminal deadline outcome before accepting the verdict.
-7. Destroys the session and joins its owners unconditionally, then returns the final `%Crank{}` so the caller can chain state assertions.
+7. Before a normal return, closes the ledger entry, destroys the owned session, and joins the per-call Guardian; cleanup failure fails closed. The Coordinator and Vault are long-lived services.
 
-Each call is independent. Parallel property tests use separate OTP 27+ trace sessions, and Crank serialises the trace-control operations that OTP does not make concurrency-safe. The concurrency stress tests verify that contract.
+Each call has a separately owned session and ledger entry. Parallel property tests use separate OTP 27+ trace sessions, and Crank serialises the trace-control operations that OTP does not make concurrency-safe. VM-global atom-count observation and ambient code loading are not isolated, so use the opt-in atom check sequentially and interpret cold-loading evidence accordingly.
 
 ## Reading a failure
 
@@ -97,7 +97,7 @@ When `assert_pure_turn/3` fails, the failure message is a `Crank.Errors` pretty-
 ```
 error: [CRANK_PURITY_007] Crank purity-enforcement violation
 
-  Why: remove the impurity from the helper or move it behind a Crank.Domain.Pure marker
+  Why: move the effect to an adapter; mark controlled helpers with Crank.Domain.Pure for static checks
   Context: Runtime trace observed :erlang.unique_integer/0 during traced turn
 
   Fix: telemetry-as-want or wants/2 declaration
@@ -117,9 +117,9 @@ The relevant pieces:
 
 ## Determinism and shrinking
 
-StreamData is deterministic on its seed: same seed, same generator, same input sequence. Crank's contract is that the *verdict* and the *shrunk input* are equally deterministic across runs. Trace contents (timestamps, intermediate frames, scheduler-dependent ordering) are not asserted — those vary between runs and would produce flaky CI without improving the signal.
+StreamData reproduces the generated input from the same seed and generator. Crank expects the same verdict and shrunk input only when the callback is deterministic, the loaded-code and ambient runtime state are equivalent, configured limits are non-binding, and any VM-global atom check runs sequentially. Trace ordering remains scheduler-dependent and is not part of the contract.
 
-If you see different shrunk inputs across runs in a single test, that's a bug to report. If you see different verdicts (sometimes pass, sometimes fail), there's a genuine non-determinism somewhere in your code — that's the whole reason the discipline exists.
+If equivalent controlled runs produce different verdicts or shrunk inputs, report it. Otherwise first rule out callback nondeterminism, timeout pressure, concurrent atom creation, and cold code loading rather than attributing every variation to Crank or to the machine alone.
 
 ## Per-machine generator patterns
 
@@ -193,7 +193,14 @@ Crank.PropertyTest.assert_pure_turn(machine, events,
 
 Each entry is `{module, function, arity, opts}`; `:_` matches any value. The `:reason` opt is required — see [Suppressions](suppressions.md) for the full mechanism.
 
-For supported exact `System`, `Process`, and `Kernel` wrapper entries, Crank normalises both the forbidden target and the suppression to the MFA emitted by the VM. For example, `{System, :system_time, 0}` matches `{:erlang, :system_time, 0}`. Known exact targets that compile without a call event are rejected before the callback runs. Whole-module and wildcard entries cover only functions that remain call-traceable after compilation; they are not a purity proof.
+For supported exact `System`, `Process`, `Kernel`, `Node`, and `Port` wrapper entries, Crank normalises both the forbidden target and the suppression to the MFA emitted by the VM. For example, `{System, :system_time, 0}` matches `{:erlang, :system_time, 0}`, and `Port.list/0` matches `:erlang.ports/0`. Wrappers that remain observable as wrappers keep their public identity; notably, `Process.info/1..2` is not collapsed into the high-noise raw `:erlang.process_info/1..2` target. Known exact targets that compile without a call event are rejected before the callback runs. Whole-module and wildcard entries cover only functions that remain call-traceable after compilation; they are not a purity proof.
+
+The default runtime set includes observable send, spawn, monitor, topology,
+timer, and process-addressing calls. Crank masks only the authenticated
+`:erlang.send/2` that returns the worker result; sends made by the callback
+remain visible. The `receive` special form emits no call-MFA event and is
+therefore enforced only by the static `Crank.Domain.Pure` and `use Crank`
+checks.
 
 Layer C declarations are scoped per-call. They do not leak into other tests or modify global state. Matching calls remain in the returned trace; only violation creation is filtered. `[:crank, :suppression]` telemetry records each active declaration per traced step, whether or not a matching call occurs.
 
@@ -203,7 +210,7 @@ The default `:forbidden_modules` list is derived from `Crank.Check.Blacklist` an
 
 Two ways to close this gap:
 
-1. **Rely on Boundary** (preferred). Configure `:third_party_impure` in your project's `:boundary` keyword. Boundary's compile-time check rejects domain → `MyApp.Repo` references topologically, so the runtime trace doesn't have to catch every site.
+1. **Rely on Boundary** (preferred). Keep first-party adapters such as `MyApp.Repo` in the application's `:infrastructure` boundary while the `:domain` boundary remains closed. Boundary then rejects domain → `MyApp.Repo` references topologically, so the runtime trace does not have to catch every site. `:third_party_impure` is for external OTP applications, not first-party modules.
 
 2. **Add required runtime targets per test**:
 

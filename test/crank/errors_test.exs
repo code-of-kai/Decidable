@@ -38,6 +38,23 @@ defmodule Crank.ErrorsTest do
       assert pretty =~ "https://hexdocs.pm/crank/CRANK_PURITY_004"
     end
 
+    test "renders distinct reason and remedy sections" do
+      v =
+        Errors.build("CRANK_PURITY_004",
+          location: %{file: "lib/order.ex", line: 17},
+          why: "DateTime.utc_now/0 is ambient time inside a declared pure function",
+          fix_category: "pass the timestamp in via the event payload"
+        )
+
+      pretty = Errors.format_pretty(v)
+
+      assert pretty =~
+               "Why: DateTime.utc_now/0 is ambient time inside a declared pure function"
+
+      assert pretty =~ "Fix: pass the timestamp in via the event payload"
+      refute pretty =~ "Why: pass the timestamp in via the event payload"
+    end
+
     test "renders before/after fix snippets when present" do
       v =
         Errors.build("CRANK_PURITY_001",
@@ -69,6 +86,7 @@ defmodule Crank.ErrorsTest do
       assert structured["code"] == "CRANK_DEP_001"
       assert structured["severity"] == "error"
       assert structured["rule"] == "dependency_direction"
+      assert is_binary(structured["why"])
       assert structured["location"]["file"] == "lib/order.ex"
       assert structured["location"]["line"] == 5
       assert structured["violating_call"]["module"] == "MyApp.Repo"

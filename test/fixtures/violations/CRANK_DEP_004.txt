@@ -1,0 +1,13 @@
+CRANK_DEP_004 — reference to a module the target boundary does not export.
+
+Produced by Boundary's post-compile graph check (`{:invalid_reference, %{type:
+:not_exported}}`), translated by `Crank.BoundaryIntegration.translate_error/2`
+and surfaced by `mix compile.crank`. The dependency itself is allowed; only the
+referenced module is private to the boundary that owns it.
+
+Exercised by:
+- test/crank/boundary_integration_test.exs — ":not_exported becomes CRANK_DEP_004,
+  not the infrastructure code", including the negative control that the context
+  does not claim an infrastructure edge.
+- test/integration/dep_001_test.exs — packed-consumer control: a Domain.Pure
+  helper reaching into a private module of a declared dependency.

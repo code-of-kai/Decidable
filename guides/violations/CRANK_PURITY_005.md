@@ -2,7 +2,7 @@
 
 ## What triggers this
 
-A call from `turn/3` to anything that sends, spawns, or talks to another process. The blacklist covers `send/2`, `Process.send_after/3`, `GenServer.cast/2`, `GenServer.call/2`, `Task.start/1`, `Task.async/1`, `spawn/1`, `spawn_link/1`.
+A call from `turn/3` that receives, sends, spawns, signals, waits on, or changes its relationship with another process. The blacklist covers `receive`; the Kernel and raw Erlang send/spawn families; `Process.send/3`, timers, monitors, links, exit signalling, sleep, hibernation, and aliases; plus `GenServer.call/cast` and `Task.start/async`. User `exit/1`, raise, throw, and error remain callback control-flow outcomes; only `Process.exit/2` is classified as external signalling.
 
 ```elixir
 def turn({:coin, n}, %Accepting{} = state, memory) do

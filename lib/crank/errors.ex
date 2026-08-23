@@ -37,7 +37,7 @@ defmodule Crank.Errors do
       header_line(v),
       location_line(v),
       "",
-      "  Why: #{v.fix.category}",
+      "  Why: #{v.why || Catalog.fetch!(v.code).short}",
       v.context && "  Context: #{v.context}",
       "",
       fix_section(v),
@@ -61,9 +61,19 @@ defmodule Crank.Errors do
 
   defp location_line(%Violation{location: %{file: file, line: line} = loc})
        when is_binary(file) and is_integer(line) do
-    case Map.get(loc, :column) do
-      nil -> "  #{file}:#{line}"
-      col when is_integer(col) -> "  #{file}:#{line}:#{col}"
+    position =
+      case Map.get(loc, :column) do
+        nil -> "  #{file}:#{line}"
+        col when is_integer(col) -> "  #{file}:#{line}:#{col}"
+      end
+
+    # The enclosing function, when the check knows it. Elixir's own
+    # compiler prints the same `file:line: fun/arity` shape, and it is the
+    # only part of the diagnostic that survives a message whose text does
+    # not mention the scope.
+    case Map.get(loc, :function) do
+      fun when is_binary(fun) -> "#{position}: #{fun}"
+      _ -> position
     end
   end
 
@@ -108,6 +118,7 @@ defmodule Crank.Errors do
       "code" => v.code,
       "severity" => Atom.to_string(v.severity),
       "rule" => Atom.to_string(v.rule),
+      "why" => v.why || Catalog.fetch!(v.code).short,
       "location" => format_location(v.location),
       "violating_call" => format_call(v.violating_call),
       "context" => v.context,
@@ -205,6 +216,7 @@ defmodule Crank.Errors do
       code: code,
       severity: Keyword.get(opts, :severity, entry.severity),
       rule: Keyword.get(opts, :rule, entry.rule),
+      why: Keyword.get(opts, :why, entry.short),
       location: Keyword.get(opts, :location, %{file: nil, line: nil}),
       violating_call: Keyword.get(opts, :violating_call),
       context: Keyword.get(opts, :context),

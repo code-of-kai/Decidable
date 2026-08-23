@@ -8,7 +8,7 @@ This guide documents all three side-by-side, explains when each fires, and shows
 
 | Layer | Where violations originate | Suppression mechanism | Codes |
 |---|---|---|---|
-| **A** | AST walk (Credo, `@before_compile`) | Source-adjacent `# crank-allow:` comment | `CRANK_PURITY_001..006`, `CRANK_TYPE_001..003`, `CRANK_META_001..004` |
+| **A** | AST walk (Credo, `@before_compile`) | Source-adjacent `# crank-allow:` comment | `CRANK_PURITY_001..006`, `CRANK_TYPE_001..003` |
 | **B** | Boundary post-compile graph check | Boundary config `:exceptions` entry | `CRANK_DEP_001..003` |
 | **C** | Runtime call trace (`Crank.PurityTrace`) | Programmatic `:allow` opt | `CRANK_PURITY_007` |
 
@@ -32,6 +32,7 @@ For violations that have a single source line — a Credo issue, a `@before_comp
 - The suppression applies to the **next non-comment code line** within 3 lines. Beyond that, raises `CRANK_META_003` (orphaned).
 - The referenced code must be in the catalog. Unknown codes raise `CRANK_META_002`.
 - The referenced code must be suppressible by Layer A. Topology codes (`CRANK_DEP_*`) and runtime codes (`CRANK_PURITY_007`, `CRANK_RUNTIME_*`, `CRANK_TRACE_*`) raise `CRANK_META_004` with a pointer to the right mechanism.
+- Meta codes (`CRANK_META_*`) protect the suppression mechanism itself and cannot be suppressed; attempting to name one also raises `CRANK_META_004`.
 - Multiple codes can be listed on one annotation: `# crank-allow: CRANK_PURITY_004, CRANK_PURITY_005`.
 - Each suppression emits a `[:crank, :suppression]` telemetry event with `layer: :a` so projects can audit how often each suppression fires.
 

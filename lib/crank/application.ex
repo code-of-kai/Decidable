@@ -14,6 +14,19 @@ defmodule Crank.Application do
       worker tasks that can be killed from outside on timeout. Always
       available wherever Crank is loaded; users do not need to add it to
       their own supervision tree.
+
+  ## What is deliberately not started
+
+  `Crank.PurityTrace.Coordinator` is **not** a child here, even though it is
+  part of Crank. Purity tracing is a test-time facility: the runtime path
+  (`Crank.Server`, `Crank.Server.Durable`, `Crank.Recovery`) never references
+  it. Booting it would put a process in every consumer's production release
+  that their application will never call, which is a cost and an audit burden
+  imposed for nothing.
+
+  It is started on first use by `Crank.PurityTrace.Coordinator.ensure_started/0`
+  — from `Crank.PurityTrace.trace_pure/2` and `Crank.PropertyTest` — and from
+  that moment it is an ordinary supervised child of `Crank.Supervisor`.
   """
 
   use Application
@@ -25,8 +38,7 @@ defmodule Crank.Application do
     :ok = check_otp_version!()
 
     children = [
-      {Task.Supervisor, name: Crank.TaskSupervisor, max_children: 10_000},
-      Crank.PurityTrace.Coordinator
+      {Task.Supervisor, name: Crank.TaskSupervisor, max_children: 10_000}
     ]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Crank.Supervisor)

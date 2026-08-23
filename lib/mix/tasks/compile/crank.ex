@@ -282,15 +282,105 @@ defmodule Mix.Tasks.Compile.Crank do
     }
   end
 
-  defp boundary_native_diagnostic({_kind, info}) when is_map(info) do
-    %Mix.Task.Compiler.Diagnostic{
-      compiler_name: "boundary",
-      severity: :warning,
-      file: Map.get(info, :file),
-      position: Map.get(info, :line),
-      message: inspect(info),
-      details: nil
-    }
+  defp boundary_native_diagnostic({:unknown_dep, info}) when is_map(info) do
+    boundary_diagnostic(
+      "unknown boundary #{inspect(Map.get(info, :name))} is listed as a dependency",
+      info
+    )
+  end
+
+  defp boundary_native_diagnostic({:check_in_false_dep, info}) when is_map(info) do
+    boundary_diagnostic(
+      "boundary #{inspect(Map.get(info, :name))} can't be a dependency because it has check.in set to false",
+      info
+    )
+  end
+
+  # Boundary emits `:forbidden_dep` for two distinct situations, and the
+  # error map (`%{name, file, line}`) does not say which: a boundary listing
+  # *itself* as a dep, and a boundary listing one that is neither a sibling,
+  # a parent, nor a dep already declared by an ancestor. Nesting is the
+  # common cause, not the only one, so the message must not assert it.
+  defp boundary_native_diagnostic({:forbidden_dep, info}) when is_map(info) do
+    dependency = inspect(Map.get(info, :name))
+
+    boundary_diagnostic(
+      "#{dependency} can't be listed as a dependency by this boundary.\n" <>
+        "  Why: Boundary permits a dependency only on a sibling, on a parent, or on a boundary an ancestor already declares at the same mode — and never on the boundary itself. #{dependency} is none of those here.\n" <>
+        "  Fix: if this boundary is nested, add #{dependency} to the nearest ancestor boundary's `deps:` list, matching the mode exactly — `{#{dependency}, :compile}` and a plain runtime `#{dependency}` are different entries, and an ancestor granting one does not cover a nested boundary declaring the other. Otherwise move this module outside that ancestor. If #{dependency} names this boundary itself, drop the self-reference — a boundary always reaches its own modules.",
+      info
+    )
+  end
+
+  defp boundary_native_diagnostic({:unknown_export, info}) when is_map(info) do
+    boundary_diagnostic(
+      "unknown module #{inspect(Map.get(info, :name))} is listed as an export",
+      info
+    )
+  end
+
+  defp boundary_native_diagnostic({:export_not_in_boundary, info}) when is_map(info) do
+    boundary_diagnostic(
+      "module #{inspect(Map.get(info, :name))} can't be exported because it isn't part of this boundary",
+      info
+    )
+  end
+
+  defp boundary_native_diagnostic({:unknown_boundary, info}) when is_map(info) do
+    boundary_diagnostic("unknown boundary #{inspect(Map.get(info, :name))}", info)
+  end
+
+  defp boundary_native_diagnostic({:cant_reclassify, info}) when is_map(info) do
+    boundary_diagnostic("only a Mix task or protocol implementation can be reclassified", info)
+  end
+
+  defp boundary_native_diagnostic({:unknown_option, info}) when is_map(info) do
+    boundary_diagnostic("unknown Boundary option #{inspect(Map.get(info, :name))}", info)
+  end
+
+  defp boundary_native_diagnostic({:deps_in_check_out_false, info}) when is_map(info) do
+    boundary_diagnostic("dependencies can't be listed when check.out is false", info)
+  end
+
+  defp boundary_native_diagnostic({:apps_in_check_out_false, info}) when is_map(info) do
+    boundary_diagnostic("checked applications can't be listed when check.out is false", info)
+  end
+
+  defp boundary_native_diagnostic({:exports_in_check_in_false, info}) when is_map(info) do
+    boundary_diagnostic("modules can't be exported when check.in is false", info)
+  end
+
+  defp boundary_native_diagnostic({:invalid_type, info}) when is_map(info) do
+    boundary_diagnostic("invalid Boundary type", info)
+  end
+
+  defp boundary_native_diagnostic({:invalid_ignores, info}) when is_map(info) do
+    boundary_diagnostic("checks can't be disabled in a nested boundary", info)
+  end
+
+  defp boundary_native_diagnostic({:ancestor_with_ignored_checks, boundary, ancestor})
+       when is_map(boundary) and is_map(ancestor) do
+    boundary_diagnostic(
+      "sub-boundary is inside #{inspect(Map.get(ancestor, :name))}, which has disabled checks",
+      boundary
+    )
+  end
+
+  defp boundary_native_diagnostic({:unused_dirty_xref, boundary, xref})
+       when is_map(boundary) do
+    boundary_diagnostic(
+      "#{inspect(xref)} doesn't need to be included in the `dirty_xrefs` list for #{inspect(Map.get(boundary, :name))}",
+      boundary
+    )
+  end
+
+  defp boundary_native_diagnostic({kind, info}) when is_atom(kind) and is_map(info) do
+    subject = Map.get(info, :name, Map.get(info, :value))
+
+    boundary_diagnostic(
+      "Boundary configuration error #{inspect(kind)} involving #{inspect(subject)}",
+      info
+    )
   end
 
   defp boundary_native_diagnostic(other) do
@@ -300,6 +390,17 @@ defmodule Mix.Tasks.Compile.Crank do
       file: nil,
       position: nil,
       message: inspect(other),
+      details: nil
+    }
+  end
+
+  defp boundary_diagnostic(message, info) do
+    %Mix.Task.Compiler.Diagnostic{
+      compiler_name: "boundary",
+      severity: :warning,
+      file: Map.get(info, :file),
+      position: Map.get(info, :line),
+      message: message,
       details: nil
     }
   end
