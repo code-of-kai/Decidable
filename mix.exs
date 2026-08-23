@@ -124,7 +124,6 @@ defmodule Crank.MixProject do
         "guides/recovery.md",
         "guides/moore.md",
         "guides/hierarchy.md",
-        "guides/typing-state-and-memory.md",
         "CHANGELOG.md",
         "DESIGN.md",
         "ROADMAP.md"

@@ -64,7 +64,6 @@ defmodule Crank.Server do
   `{:global, term}`, and `{:local, atom}` are used as-is.
   """
 
-
   @typedoc "A pid, registered name, or `{name, node}` tuple."
   @type server :: GenServer.server()
 

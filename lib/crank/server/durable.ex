@@ -24,7 +24,6 @@ defmodule Crank.Server.Durable do
   running and a `:transient` supervisor does not restart the child.
   """
 
-
   alias Crank.Recovery.Store
   alias Crank.Server.Durable.Adapter
   alias Crank.Server.Durable.Child
